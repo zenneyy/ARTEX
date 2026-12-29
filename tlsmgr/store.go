@@ -109,8 +109,8 @@ func (m *Manager) installPair(certPEM, keyPEM []byte, source string) (CertInfo, 
 // 失败后再也不重试（一直服务自签证书却显示 ACME）。
 // 返回 nil 表示回滚后的证书可用；否则返回原始错误。
 func (m *Manager) rollbackPair(prevSource string, cause error) error {
-	restoreBackup(m.path("key.pem"))
-	restoreBackup(m.path("cert.pem"))
+	restoreBackup(m.path("key.pem"), 0o600)
+	restoreBackup(m.path("cert.pem"), 0o644)
 	m.writeMeta(prevSource, cause.Error())
 	if rerr := m.Load(); rerr != nil {
 		return cause
@@ -125,7 +125,7 @@ func (m *Manager) saveCA(certPEM, keyPEM []byte) error {
 		return err
 	}
 	if err := atomicWrite(m.path("ca.pem"), certPEM, 0o644); err != nil {
-		restoreBackup(m.path("ca.key"))
+		restoreBackup(m.path("ca.key"), 0o600)
 		return err
 	}
 	m.mu.Lock()
@@ -135,10 +135,10 @@ func (m *Manager) saveCA(certPEM, keyPEM []byte) error {
 }
 
 // restoreBackup 把 <path>.bak 复制回 <path>（存在时）。
-func restoreBackup(path string) {
+func restoreBackup(path string, mode os.FileMode) {
 	b, err := os.ReadFile(path + ".bak")
 	if err != nil {
 		return
 	}
-	_ = atomicWrite(path, b, 0o600)
+	_ = atomicWrite(path, b, mode)
 }

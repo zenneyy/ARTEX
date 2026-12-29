@@ -176,8 +176,9 @@ func (m *Manager) InstallFromFile(src string) (InstallResult, error) {
 	if !st.Mode().IsRegular() {
 		return InstallResult{}, fmt.Errorf("不是普通文件: %s", resolved)
 	}
-	if st.Size() > downloadLimit {
-		return InstallResult{}, fmt.Errorf("安装包超过 %dMB 限制", downloadLimit>>20)
+	dlLimit := effectiveDownloadLimit()
+	if st.Size() > dlLimit {
+		return InstallResult{}, fmt.Errorf("安装包超过 %dMB 限制", dlLimit>>20)
 	}
 	data, err := os.ReadFile(resolved)
 	if err != nil {
@@ -245,6 +246,7 @@ func (m *Manager) InstallFromURL(ctx context.Context, rawURL, wantSHA, proxyURL 
 func downloadResumable(ctx context.Context, client *http.Client, rawURL, dst string) ([]byte, error) {
 	var lastErr error
 	zeroStreak := 0 // 连续「一个字节都没下到」的次数：对黑洞地址快速失败，别让用户等 6 轮
+	dlLimit := effectiveDownloadLimit()
 	for attempt := 1; attempt <= installMaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -253,7 +255,7 @@ func downloadResumable(ctx context.Context, client *http.Client, rawURL, dst str
 		if st, err := os.Stat(dst); err == nil {
 			off = st.Size()
 		}
-		if off > downloadLimit {
+		if off > dlLimit {
 			_ = os.Remove(dst)
 			off = 0
 		}
@@ -314,16 +316,16 @@ func downloadResumable(ctx context.Context, client *http.Client, rawURL, dst str
 		}
 		// 每读到一段数据就重置「无进展」计时器。
 		body := &progressReader{r: resp.Body, touch: func() { idle.Reset(installIdleTimeout) }}
-		n, copyErr := io.Copy(f, io.LimitReader(body, downloadLimit-off+1))
+		n, copyErr := io.Copy(f, io.LimitReader(body, dlLimit-off+1))
 		_ = f.Sync()
 		_ = f.Close()
 		_ = resp.Body.Close()
 		idle.Stop()
 		cancel()
 		total := off + n
-		if total > downloadLimit {
+		if total > dlLimit {
 			_ = os.Remove(dst)
-			return nil, fmt.Errorf("安装包超过 %dMB 限制", downloadLimit>>20)
+			return nil, fmt.Errorf("安装包超过 %dMB 限制", dlLimit>>20)
 		}
 		if copyErr != nil {
 			lastErr = fmt.Errorf("下载中断（第 %d/%d 次，已保存 %d 字节，可续传）: %w", attempt, installMaxAttempts, total, copyErr)

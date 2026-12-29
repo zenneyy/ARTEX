@@ -57,6 +57,9 @@ func newUpstreamChain(rawURL string, timeout time.Duration) (*upstreamChain, err
 	if u.User != nil {
 		c.user = u.User.Username()
 		c.pass, _ = u.User.Password()
+		if len(c.user) > 255 || len(c.pass) > 255 {
+			return nil, errors.New("上游 SOCKS5 用户名或密码超过 255 字节上限")
+		}
 	}
 	c.dialer.Timeout = timeout
 	return c, nil
@@ -76,6 +79,14 @@ func (c *upstreamChain) dial(ctx context.Context, target string) (net.Conn, erro
 		_ = conn.Close()
 		return nil, fmt.Errorf(format, args...)
 	}
+	hsDeadline := time.Now().Add(defaultSocks5HandshakeTimeout)
+	if c.dialer.Timeout > 0 {
+		hsDeadline = time.Now().Add(c.dialer.Timeout)
+	}
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(hsDeadline) {
+		hsDeadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(hsDeadline)
 	// 1. greeting：带凭据时同时提供 no-auth 与 user/pass，让上游自选。
 	methods := []byte{socks5AuthNone}
 	if c.user != "" {
@@ -115,11 +126,15 @@ func (c *upstreamChain) dial(ctx context.Context, target string) (net.Conn, erro
 	if rep != socks5RepSuccess {
 		return fail("上游 SOCKS5 拒绝连接 %s: %s", target, socks5ReplyText(rep))
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return conn, nil
 }
 
 // writeUserPassAuth 执行 RFC 1929 username/password 子协商并校验结果。
 func writeUserPassAuth(conn net.Conn, user, pass string) error {
+	if len(user) > 255 || len(pass) > 255 {
+		return errors.New("SOCKS5 用户名或密码超过 255 字节上限")
+	}
 	msg := []byte{socks5UserPassVer, byte(len(user))}
 	msg = append(msg, user...)
 	msg = append(msg, byte(len(pass)))

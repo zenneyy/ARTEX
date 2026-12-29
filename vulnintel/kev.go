@@ -9,6 +9,14 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
+)
+
+const (
+	defaultKEVFeedURL   = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+	kevFeedPathSuffix   = "/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+	maxKEVResponseBytes = 32 << 20
 )
 
 // KevEntry is one record of the CISA Known Exploited Vulnerabilities catalog.
@@ -29,21 +37,29 @@ type KevCatalog struct {
 	Vulnerabilities []KevEntry
 }
 
+func (c *NvdClient) resolveKEVURL() string {
+	if u := strings.TrimSpace(c.KEVURL); u != "" {
+		return u
+	}
+	snap := config.Snapshot().Config.VulnIntel
+	cfgNVD := strings.TrimRight(strings.TrimSpace(snap.NVDURL), "/")
+	base := strings.TrimRight(strings.TrimSpace(c.Base), "/")
+	// Preserve explicit httptest / custom Base overrides when c.Base differs
+	// from both the default NVD host and any configured NVD mirror.
+	if base != "" && base != defaultNVDURL && (cfgNVD == "" || base != cfgNVD) {
+		return base + kevFeedPathSuffix
+	}
+	if u := strings.TrimSpace(snap.KEVURL); u != "" {
+		return u
+	}
+	return defaultKEVFeedURL
+}
+
 // FetchKEV downloads and parses the KEV JSON feed. Full-catalog semantics: the
 // file is small (~2k entries) and replaced wholesale daily, so there is no
 // incremental cursor — every sync overwrites the kev flags it can match.
 func (c *NvdClient) FetchKEV(ctx context.Context) (*KevCatalog, error) {
-	// KEV 在 cisa.gov，跟 NVD 的 Base 无关。之前这里用 c.Base 拼 URL，而
-	// NewNvdClient 把 Base 设成 services.nvd.nist.gov，于是每次都去请求
-	// https://services.nvd.nist.gov/sites/default/files/feeds/... 拿回一个 404 的
-	// XHTML 错误页——KEV 同步从来没成功过，库里一条 in-the-wild 标记都没有。
-	// 测试用 Base 覆盖（httptest），所以保留 Base 优先、默认 cisa.gov。
-	base := c.Base
-	if base == "" || base == "https://services.nvd.nist.gov" {
-		base = "https://www.cisa.gov"
-	}
-	// KEV lives on cisa.gov regardless of the NVD base override; only tests swap it.
-	feedURL := base + "/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+	feedURL := c.resolveKEVURL()
 	if _, err := url.Parse(feedURL); err != nil {
 		return nil, err
 	}
@@ -74,7 +90,7 @@ func (c *NvdClient) FetchKEV(ctx context.Context) (*KevCatalog, error) {
 			KnownRansomwareUse  string `json:"knownRansomwareCampaignUse"`
 		} `json:"vulnerabilities"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxKEVResponseBytes)).Decode(&raw); err != nil {
 		return nil, fmt.Errorf("kev feed decode: %w", err)
 	}
 	cat := &KevCatalog{Version: raw.CatalogVersion, Count: raw.Count}

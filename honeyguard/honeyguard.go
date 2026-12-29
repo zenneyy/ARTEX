@@ -23,6 +23,8 @@ package honeyguard
 import (
 	"os"
 	"strings"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // Action 是蜜罐防线对一次命中采取的动作。
@@ -40,9 +42,11 @@ const (
 //     v7 批次经现有 intercept 体系承担，用户可在规则页关掉或改动作）；
 //   - QuarantineMode=block：从隔离目录执行/安装一律拒绝（默认禁止执行）。
 type Policy struct {
-	Enabled        bool
-	Mode           string // 危险命令命中：audit|block|ask
-	QuarantineMode string // 隔离目录执行命中：audit|block|ask
+	Enabled         bool
+	Mode            string   // 危险命令命中：audit|block|ask
+	QuarantineMode  string   // 隔离目录执行命中：audit|block|ask
+	QuarantineRoots []string // 可选：仅把显式隔离根或带 .meta.json 隔离标识的路径视为隔离区
+	Profile         string   // 可选：offensive-lab|autonomous|strict
 }
 
 // DefaultPolicy 返回默认策略：开启、危险命令审计、隔离目录执行禁止。
@@ -59,17 +63,59 @@ func envFirst(keys ...string) string {
 	return ""
 }
 
-// PolicyFromEnv 从环境变量读取策略（供 server 装配 guard 时使用）。
-//
-//	ARTEX_HONEYPOT_GUARD=off / POJUN_HONEYPOT_GUARD=off
-//	ARTEX_HONEYPOT_MODE=block|ask / POJUN_HONEYPOT_MODE=block|ask
-//	ARTEX_HONEYPOT_QUARANTINE_MODE=audit|ask / POJUN_HONEYPOT_QUARANTINE_MODE=audit|ask
-func PolicyFromEnv() Policy {
+// PolicyFromConfig resolves the honeypot countermeasure policy from runtime
+// config snapshot, profile hints, and environment overrides.
+func PolicyFromConfig() Policy {
 	p := DefaultPolicy()
+	snap := config.Snapshot()
+	if snap != nil {
+		if trapMode := NormalizeAction(snap.Config.Guard.DeserialTrapMode); trapMode != "" {
+			p.Mode = trapMode
+		}
+		if snap.InternalTargets {
+			p.Profile = "offensive-lab"
+		}
+	}
+	return applyEnvOverrides(p)
+}
+
+// PolicyForProfile builds a Policy tuned for an explicit task/operational profile
+// while honoring explicit environment overrides.
+func PolicyForProfile(profile string, overrides *Policy) Policy {
+	p := PolicyFromConfig()
+	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case "offensive-lab", "autonomous":
+		p.Profile = strings.ToLower(strings.TrimSpace(profile))
+		p.Mode = ActionAudit
+		// Host quarantine protection remains enforced by default; operators can opt out explicitly.
+		p.QuarantineMode = ActionBlock
+	case "strict":
+		p.Profile = "strict"
+		p.Mode = ActionBlock
+		p.QuarantineMode = ActionBlock
+	}
+	if overrides != nil {
+		p.Enabled = overrides.Enabled
+		if m := NormalizeAction(overrides.Mode); m != "" {
+			p.Mode = m
+		}
+		if qm := NormalizeAction(overrides.QuarantineMode); qm != "" {
+			p.QuarantineMode = qm
+		}
+		if len(overrides.QuarantineRoots) > 0 {
+			p.QuarantineRoots = append([]string(nil), overrides.QuarantineRoots...)
+		}
+	}
+	return applyEnvOverrides(p)
+}
+
+func applyEnvOverrides(p Policy) Policy {
 	if v := strings.ToLower(envFirst("ARTEX_HONEYPOT_GUARD", "POJUN_HONEYPOT_GUARD")); v != "" {
 		switch v {
 		case "off", "0", "false", "no", "disable", "disabled":
 			p.Enabled = false
+		case "on", "1", "true", "yes", "enable", "enabled":
+			p.Enabled = true
 		}
 	}
 	if v := normalizeAction(envFirst("ARTEX_HONEYPOT_MODE", "POJUN_HONEYPOT_MODE")); v != "" {
@@ -80,6 +126,18 @@ func PolicyFromEnv() Policy {
 	}
 	return p
 }
+
+// PolicyFromEnv 从环境变量读取策略（供 server 装配 guard 时使用）。
+//
+//	ARTEX_HONEYPOT_GUARD=off / POJUN_HONEYPOT_GUARD=off
+//	ARTEX_HONEYPOT_MODE=block|ask / POJUN_HONEYPOT_MODE=block|ask
+//	ARTEX_HONEYPOT_QUARANTINE_MODE=audit|ask / POJUN_HONEYPOT_QUARANTINE_MODE=audit|ask
+func PolicyFromEnv() Policy {
+	return applyEnvOverrides(DefaultPolicy())
+}
+
+// NormalizeAction normalizes a honeypot action string into audit|block|ask ("" if invalid).
+func NormalizeAction(s string) string { return normalizeAction(s) }
 
 // normalizeAction 把用户输入归一到 audit|block|ask；非法值返回空串（保持默认）。
 func normalizeAction(s string) string {

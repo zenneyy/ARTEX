@@ -12,11 +12,16 @@
 // 失败都中止本轮清理（fail closed），绝不把“读不到保护集”当成“没有保护”。
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"log"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // TrafficStats 是存储页展示用的轻量统计。
@@ -86,11 +91,31 @@ func (t *Traffic) PruneUnpinnedToSize(maxBytes int64) (int64, error) {
 	return t.pruneUnpinned(0, maxBytes)
 }
 
+func effectivePruneBatchBudget() time.Duration {
+	if ms := config.Snapshot().Config.Traffic.PruneBatchBudgetMs; ms > 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return 50 * time.Millisecond
+}
+
 func (t *Traffic) pruneUnpinned(cutoffUnix, maxBytes int64) (int64, error) {
 	t.CancelReclaim()
 	var total int64
+	budget := effectivePruneBatchBudget()
+	merges := reclaimMergeSteps
+	var reclaimConnClose func()
+	ctx := context.Background()
+	conn, connErr := t.db.Conn(ctx)
+	if connErr == nil {
+		reclaimConnClose = func() { _ = conn.Close() }
+		defer reclaimConnClose()
+	}
+
 	for batch := 0; batch < 512; batch++ {
-		if maxBytes > 0 && batch%10 == 0 {
+		if t.stopping() {
+			break
+		}
+		if maxBytes > 0 {
 			st, err := t.Stats()
 			if err != nil {
 				return total, err
@@ -100,6 +125,7 @@ func (t *Traffic) pruneUnpinned(cutoffUnix, maxBytes int64) (int64, error) {
 			}
 		}
 		t.wmu.Lock()
+		start := time.Now()
 		ids, err := t.pickUnpinnedIDs(cutoffUnix, 500)
 		if err == nil && len(ids) > 0 {
 			err = t.deleteIDsLocked(ids)
@@ -112,13 +138,36 @@ func (t *Traffic) pruneUnpinned(cutoffUnix, maxBytes int64) (int64, error) {
 			break
 		}
 		total += int64(len(ids))
+
+		// Incrementally GC orphaned blobs and vacuum index pages within the configured
+		// batch time budget (yielding wmu between steps) so PruneUnpinnedToSize sees
+		// freed bytes immediately and never over-prunes.
+		if maxBytes > 0 {
+			if err := t.gcBlobs(); err != nil {
+				log.Printf("[traffic] 证据模式回收 blob 失败: %v", err)
+			}
+			if conn != nil {
+				for time.Since(start) < budget && !t.stopping() {
+					t.wmu.Lock()
+					progressed, rerr := t.reclaimChunk(ctx, conn, &merges)
+					t.wmu.Unlock()
+					if rerr != nil || !progressed {
+						break
+					}
+				}
+				t.wmu.Lock()
+				_, _ = conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+				t.wmu.Unlock()
+			}
+		}
+		if time.Since(start) >= budget {
+			runtime.Gosched()
+		}
 	}
 	if total > 0 {
-		t.wmu.Lock()
 		if err := t.gcBlobs(); err != nil {
 			log.Printf("[traffic] 证据模式回收 blob 失败: %v", err)
 		}
-		t.wmu.Unlock()
 		t.reclaim()
 	}
 	return total, nil

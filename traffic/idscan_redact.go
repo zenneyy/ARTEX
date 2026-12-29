@@ -65,9 +65,10 @@ func renderIdentitySample(text string, start, end int, termID string) string {
 	for to > end && to < len(text) && !utf8.RuneStart(text[to]) {
 		to--
 	}
-	snippet := text[from:start] + "<" + termID + ">" + text[end:to]
+	matched := text[start:end]
+	snippet := text[from:to]
 	snippet = maskIdentitySample(snippet)
-	snippet = identityTruncateAround(snippet, "<"+termID+">", identitySampleRunes)
+	snippet = identityTruncateAround(snippet, matched, identitySampleRunes)
 	return escapeIdentitySnippet(snippet)
 }
 

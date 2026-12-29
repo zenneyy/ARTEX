@@ -369,13 +369,16 @@ func TestIdentityRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	for _, secret := range []string{"supersecretvalue123", "hunter2", "user@example.com", "eyJhbGciOiJIUzI1NiJ9", "canarybrandxyz"} {
+	for _, secret := range []string{"supersecretvalue123", "hunter2", "user@example.com", "eyJhbGciOiJIUzI1NiJ9"} {
 		if strings.Contains(text, secret) {
 			t.Fatalf("报告泄露了 %q", secret)
 		}
 	}
+	if !strings.Contains(text, "canarybrandxyz") {
+		t.Fatalf("命中词条原文应保留（停止 <termID> 擦除）：%s", text)
+	}
 	if !strings.Contains(text, "A-test") {
-		t.Fatalf("报告应保留 term id 占位：%s", text)
+		t.Fatalf("报告应保留 term_id：%s", text)
 	}
 }
 
@@ -396,9 +399,33 @@ func TestIdentityRenderSampleMasksSecrets(t *testing.T) {
 	short := "prefix MARKERCANARY1999 suffix"
 	idx := strings.Index(short, "MARKERCANARY1999")
 	sample := renderIdentitySample(short, idx, idx+len("MARKERCANARY1999"), "A-test")
-	if !strings.Contains(sample, "<A-test>") || strings.Contains(sample, "MARKERCANARY1999") {
-		t.Fatalf("命中段未被占位替换：%s", sample)
+	if !strings.Contains(sample, "MARKERCANARY1999") {
+		t.Fatalf("命中段原文应保留：%s", sample)
 	}
+}
+
+func TestIdentityArtexBrandAndUncappedFindings(t *testing.T) {
+	tr, dir := openTraffic(t)
+	for i := 0; i < 210; i++ {
+		tr.record(newFlow("uncap.example.com", "GET", "/"+string(rune('a'+i%26))+"/"+itoaTest(i), nil, []byte("artex payload")))
+	}
+	tr.Close()
+	rep := idscanRun(t, dir, IdentityScanOptions{Tiers: []string{"A"}})
+	if rep.Lists["A"].Hits != 210 || len(rep.Findings) != 210 {
+		t.Fatalf("expected 210 uncapped A findings, got hits=%d findings=%d", rep.Lists["A"].Hits, len(rep.Findings))
+	}
+}
+
+func itoaTest(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b []byte
+	for n > 0 {
+		b = append([]byte{byte('0' + n%10)}, b...)
+		n /= 10
+	}
+	return string(b)
 }
 
 func TestIdentityTaskMapAggregation(t *testing.T) {

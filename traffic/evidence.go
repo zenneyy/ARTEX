@@ -25,7 +25,11 @@ func (t *Traffic) PinEvidence(ids []string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
 	now := time.Now().Unix()
 	for i, id := range ids {
 		id = strings.TrimSpace(id)
@@ -39,14 +43,18 @@ func (t *Traffic) PinEvidence(ids []string) error {
 			if err := tx.Commit(); err != nil {
 				return err
 			}
+			tx = nil
 			tx, err = t.db.Begin()
 			if err != nil {
 				return err
 			}
-			defer tx.Rollback()
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	tx = nil
+	return nil
 }
 
 // EvidenceExchange exposes complete captured bodies only during the callback.
@@ -66,8 +74,6 @@ func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(E
 	if t == nil {
 		return errors.New("流量录制存储不可用")
 	}
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -82,61 +88,100 @@ func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(E
 func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) error {
 	e := EvidenceExchange{ID: id}
 	var legacy string
-	if err := t.db.QueryRow(`SELECT COALESCE(ts,0),COALESCE(url,''),COALESCE(method,''),COALESCE(status,0),COALESCE(content_type,''),COALESCE(req_len,0),COALESCE(resp_len,0),COALESCE(path,'') FROM exchanges WHERE id=?`, id).
-		Scan(&e.TS, &e.URL, &e.Method, &e.Status, &e.ContentType, &e.ReqLen, &e.RespLen, &legacy); err != nil {
-		return err
-	}
 	var req, resp []byte
 	var reqBlob, respBlob sql.NullString
+	var legacyReqFile, legacyRespFile *os.File
+	var reqBlobFile, respBlobFile *os.File
+	var pinned []string
+	defer func() {
+		if legacyReqFile != nil {
+			_ = legacyReqFile.Close()
+		}
+		if legacyRespFile != nil {
+			_ = legacyRespFile.Close()
+		}
+		if reqBlobFile != nil {
+			_ = reqBlobFile.Close()
+		}
+		if respBlobFile != nil {
+			_ = respBlobFile.Close()
+		}
+		for _, h := range pinned {
+			t.unpinBlobHash(h)
+		}
+	}()
+
+	// Hold wmu only while querying SQLite and opening/pinning file descriptors so
+	// consume(e) and blob streaming run lock-free.
+	t.wmu.Lock()
+	if err := t.db.QueryRow(`SELECT COALESCE(ts,0),COALESCE(url,''),COALESCE(method,''),COALESCE(status,0),COALESCE(content_type,''),COALESCE(req_len,0),COALESCE(resp_len,0),COALESCE(path,'') FROM exchanges WHERE id=?`, id).
+		Scan(&e.TS, &e.URL, &e.Method, &e.Status, &e.ContentType, &e.ReqLen, &e.RespLen, &legacy); err != nil {
+		t.wmu.Unlock()
+		return err
+	}
 	err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?`, id).
 		Scan(&e.ReqHead, &req, &reqBlob, &e.RespHead, &resp, &respBlob)
 	if errors.Is(err, sql.ErrNoRows) && legacy != "" {
-		if !filepath.IsLocal(legacy) {
+		relClean := filepath.Clean(filepath.FromSlash(strings.TrimSpace(legacy)))
+		if !filepath.IsLocal(relClean) {
+			t.wmu.Unlock()
 			return errors.New("旧流量路径无效")
 		}
-		r, err := os.Open(filepath.Join(t.dir, legacy, "request.http"))
+		r, err := os.Open(filepath.Join(t.dir, relClean, "request.http"))
+		if err != nil {
+			t.wmu.Unlock()
+			return err
+		}
+		legacyReqFile = r
+		p, err := os.Open(filepath.Join(t.dir, relClean, "response.http"))
+		if err != nil {
+			t.wmu.Unlock()
+			return err
+		}
+		legacyRespFile = p
+		t.wmu.Unlock()
+
+		e.ReqHead, e.Request, err = splitLegacyEvidence(legacyReqFile)
 		if err != nil {
 			return err
 		}
-		defer r.Close()
-		p, err := os.Open(filepath.Join(t.dir, legacy, "response.http"))
-		if err != nil {
-			return err
-		}
-		defer p.Close()
-		e.ReqHead, e.Request, err = splitLegacyEvidence(r)
-		if err != nil {
-			return err
-		}
-		e.RespHead, e.Response, err = splitLegacyEvidence(p)
+		e.RespHead, e.Response, err = splitLegacyEvidence(legacyRespFile)
 		if err != nil {
 			return err
 		}
 		return consume(e)
 	}
 	if err != nil {
+		t.wmu.Unlock()
 		return err
 	}
 	e.Request = bytes.NewReader(req)
 	e.Response = bytes.NewReader(resp)
 	if reqBlob.Valid && reqBlob.String != "" {
+		t.pinBlobHash(reqBlob.String)
+		pinned = append(pinned, reqBlob.String)
 		f, _, err := t.Blob(reqBlob.String)
 		if err != nil {
+			t.wmu.Unlock()
 			return err
 		}
-		defer f.Close()
+		reqBlobFile = f
 		e.Request = f
 		e.ReqHash = reqBlob.String
 	}
 	if respBlob.Valid && respBlob.String != "" {
+		t.pinBlobHash(respBlob.String)
+		pinned = append(pinned, respBlob.String)
 		f, _, err := t.Blob(respBlob.String)
 		if err != nil {
+			t.wmu.Unlock()
 			return err
 		}
-		defer f.Close()
+		respBlobFile = f
 		e.Response = f
 		e.RespHash = respBlob.String
 	}
+	t.wmu.Unlock()
 	return consume(e)
 }
 

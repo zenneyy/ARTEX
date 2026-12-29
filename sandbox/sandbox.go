@@ -4,14 +4,18 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 var (
-	cachedPythonOnce sync.Once
-	cachedPythonBin  string
+	cachedPythonMu  sync.RWMutex
+	cachedPythonKey string
+	cachedPythonBin string
 )
 
 func isWorkingPython(bin string) bool {
@@ -28,15 +32,69 @@ func isWorkingPython(bin string) bool {
 	return exec.CommandContext(ctx, bin, "-c", "import sys").Run() == nil
 }
 
-// ResolvePythonBin finds a working Python interpreter across Linux, macOS,
-// Windows, and container environments (preferring ARTEX_PYTHON / python3 / python,
-// skipping WindowsApps AppExecutionAlias stubs).
-func ResolvePythonBin() string {
-	if custom := strings.TrimSpace(os.Getenv("ARTEX_PYTHON")); custom != "" {
-		return custom
+func validatePythonCandidate(cand string) (string, bool) {
+	cand = strings.TrimSpace(cand)
+	if cand == "" {
+		return "", false
 	}
-	cachedPythonOnce.Do(func() {
-		candidates := []string{}
+	if filepath.IsAbs(cand) || strings.ContainsAny(cand, `/\`) {
+		fi, err := os.Stat(cand)
+		if err != nil || fi.IsDir() {
+			return "", false
+		}
+		if isWorkingPython(cand) {
+			return cand, true
+		}
+		return "", false
+	}
+	resolved, err := exec.LookPath(cand)
+	if err != nil {
+		return "", false
+	}
+	if isWorkingPython(resolved) {
+		return resolved, true
+	}
+	return "", false
+}
+
+// InvalidatePythonCache clears the cached Python interpreter path so subsequent
+// ResolvePythonBin calls re-probe the environment and config snapshot.
+func InvalidatePythonCache() {
+	cachedPythonMu.Lock()
+	cachedPythonKey = ""
+	cachedPythonBin = ""
+	cachedPythonMu.Unlock()
+}
+
+// ResolvePythonBin finds a working Python interpreter across Linux, macOS,
+// Windows, and container environments (preferring validated ARTEX_PYTHON /
+// config Sandbox.PythonBin / python3 / python, skipping WindowsApps stubs).
+func ResolvePythonBin() string {
+	envCustom := strings.TrimSpace(os.Getenv("ARTEX_PYTHON"))
+	cfgPy := strings.TrimSpace(config.Snapshot().Config.Sandbox.PythonBin)
+	cacheKey := envCustom + "\x00" + cfgPy + "\x00" + os.Getenv("PATH")
+
+	cachedPythonMu.RLock()
+	if cachedPythonBin != "" && cachedPythonKey == cacheKey {
+		bin := cachedPythonBin
+		cachedPythonMu.RUnlock()
+		return bin
+	}
+	cachedPythonMu.RUnlock()
+
+	var resolved string
+	if resolved == "" && envCustom != "" {
+		if okBin, ok := validatePythonCandidate(envCustom); ok {
+			resolved = okBin
+		}
+	}
+	if resolved == "" && cfgPy != "" {
+		if okBin, ok := validatePythonCandidate(cfgPy); ok {
+			resolved = okBin
+		}
+	}
+	if resolved == "" {
+		candidates := make([]string, 0, 5)
 		for _, name := range []string{"python3", "python"} {
 			if bin, err := exec.LookPath(name); err == nil {
 				candidates = append(candidates, bin)
@@ -49,19 +107,41 @@ func ResolvePythonBin() string {
 		)
 		for _, cand := range candidates {
 			if isWorkingPython(cand) {
-				cachedPythonBin = cand
-				return
+				resolved = cand
+				break
 			}
 		}
+	}
+	if resolved == "" {
 		for _, name := range []string{"python", "python3"} {
 			if bin, err := exec.LookPath(name); err == nil {
-				cachedPythonBin = bin
-				return
+				if !strings.Contains(strings.ToLower(bin), `\windowsapps\`) {
+					resolved = bin
+					break
+				}
 			}
 		}
-		cachedPythonBin = "python3"
-	})
-	return cachedPythonBin
+	}
+	if resolved == "" {
+		resolved = "python3"
+	}
+
+	cachedPythonMu.Lock()
+	cachedPythonKey = cacheKey
+	cachedPythonBin = resolved
+	cachedPythonMu.Unlock()
+	return resolved
+}
+
+// FuzzingEnvProfile returns sanitizer and allocator environment settings
+// tuned for deterministic PoC compilation and crash triage loops.
+func FuzzingEnvProfile() []string {
+	return []string{
+		"ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:symbolize=1:halt_on_error=1",
+		"UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1",
+		"LSAN_OPTIONS=detect_leaks=0",
+		"MSAN_OPTIONS=halt_on_error=1",
+	}
 }
 
 // BackendType represents the virtualization or process isolation engine.
@@ -91,6 +171,13 @@ type SandboxConfig struct {
 	Timeout          time.Duration
 	MemoryLimitBytes int64
 	AllowNetwork     bool
+	AllowNetRaw      bool   // Opt-in NET_RAW + NET_ADMIN capabilities inside isolated Docker containers
+	CPUs             string // Optional Docker --cpus override (default "2")
+	PIDsLimit        int    // Optional Docker --pids-limit override (default 128)
+	MaxOutputBytes   int    // Optional stdout/stderr cap per stream (default from config or 16 MiB)
+	DockerUser       string // Optional Docker --user override (default auto-matched to host UID or config)
+	ReadOnlyRoot     *bool  // Optional Docker --read-only toggle (nil defaults to true)
+	FuzzProfile      bool   // Inject FuzzingEnvProfile() sanitizer options automatically
 	Environment      []string
 	WSLDistro        string // e.g. "Ubuntu"
 	DockerImage      string // e.g. "ubuntu:24.04"

@@ -22,6 +22,7 @@
 // 绝不回退直连。
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net"
@@ -297,8 +298,14 @@ func (t *Transparent) loopGuard() func(ip net.IP, port int) bool {
 		}
 		ips := []net.IP{net.ParseIP(strings.Trim(host, "[]"))}
 		if ips[0] == nil {
-			if resolved, err := net.LookupIP(host); err == nil {
-				ips = resolved
+			lctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			resolved, err := net.DefaultResolver.LookupIPAddr(lctx, host)
+			cancel()
+			if err == nil {
+				ips = make([]net.IP, 0, len(resolved))
+				for _, r := range resolved {
+					ips = append(ips, r.IP)
+				}
 			}
 		}
 		for _, ip := range ips {

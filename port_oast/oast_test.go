@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,17 +14,19 @@ import (
 	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 )
 
 // memStore 是 Store 接口的内存实现：让包内测试不依赖 PostgreSQL 跑全量语义
-// （token 铸造、回调记录、poll 语义、限速、finding 联动）。
+// （token 铸造、回调记录、poll 语义、限速、finding 联动、settings 覆写）。
 type memStore struct {
 	mu           sync.Mutex
 	tokens       map[string]db.OASTToken
 	ints         map[string][]db.OASTInteraction
 	nextID       int64
 	findingLinks map[int64]int64
+	settings     map[string]string
 }
 
 func newMemStore() *memStore {
@@ -31,7 +34,24 @@ func newMemStore() *memStore {
 		tokens:       map[string]db.OASTToken{},
 		ints:         map[string][]db.OASTInteraction{},
 		findingLinks: map[int64]int64{},
+		settings:     map[string]string{},
 	}
+}
+
+func (s *memStore) SetSetting(key, val string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.settings == nil {
+		s.settings = map[string]string{}
+	}
+	s.settings[key] = val
+}
+
+func (s *memStore) GetSetting(key string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.settings[key]
+	return v, ok, nil
 }
 
 func (s *memStore) EnsureOASTTables() error { return nil }
@@ -537,5 +557,325 @@ func TestPollRejectsMalformedToken(t *testing.T) {
 	}
 	if _, err := o.Poll(0, unknown, 0, 10); err == nil {
 		t.Fatal("expected unknown token to be rejected")
+	}
+}
+
+func restoreConfigSnapshot(t *testing.T, prev config.OASTConfig) {
+	t.Helper()
+	t.Cleanup(func() {
+		config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+			s.Config.OAST = prev
+		})
+	})
+}
+
+func TestReloadOASTFromSnapshotAndSettings(t *testing.T) {
+	prev := config.Snapshot().Config.OAST
+	restoreConfigSnapshot(t, prev)
+
+	o, store := openTestOAST(t, Config{ListenAddr: "127.0.0.1:0"})
+	origAddr := o.Addr()
+
+	// 1. Snapshot update with dynamic TokenLength=16 and ExternalBase/Zone.
+	config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+		s.Config.OAST = config.OASTConfig{
+			Enabled:      true,
+			ListenAddr:   origAddr,
+			ExternalBase: "https://snap.oast.test",
+			Zone:         "snap.oast.test",
+			TokenLength:  16,
+		}
+	})
+	if err := o.ReloadOAST(); err != nil {
+		t.Fatalf("ReloadOAST from snapshot: %v", err)
+	}
+	if got := o.ExternalBase(); got != "https://snap.oast.test" {
+		t.Fatalf("ExternalBase=%q want https://snap.oast.test", got)
+	}
+	tok16, err := o.Mint(10, "snap-16", time.Hour)
+	if err != nil {
+		t.Fatalf("Mint after snapshot reload: %v", err)
+	}
+	if len(tok16.Token) != 16 {
+		t.Fatalf("token len=%d want 16 (%q)", len(tok16.Token), tok16.Token)
+	}
+	if tok16.CallbackURL != "https://snap.oast.test/t/"+tok16.Token {
+		t.Fatalf("CallbackURL=%q", tok16.CallbackURL)
+	}
+
+	// Verify HTTP listener accepts the newly reloaded 16-char token.
+	resp, err := http.Get("http://" + o.Addr() + "/t/" + tok16.Token + "/probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	items, err := o.Poll(10, tok16.Token, 0, 10)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("Poll after reload: len=%d err=%v", len(items), err)
+	}
+
+	// 2. DB SettingStore overrides snapshot values + rebinds listener ports.
+	store.SetSetting("oast_external_base", "https://db.oast.test")
+	store.SetSetting("oast_zone", "db.oast.test")
+	store.SetSetting("oast_token_length", "20")
+	store.SetSetting("oast_listen_addr", "127.0.0.1:0")
+	store.SetSetting("oast_dns_listen_addr", "127.0.0.1:0")
+
+	if err := o.ReloadOAST(); err != nil {
+		t.Fatalf("ReloadOAST with DB overrides: %v", err)
+	}
+	if o.ExternalBase() != "https://db.oast.test" {
+		t.Fatalf("ExternalBase=%q want https://db.oast.test", o.ExternalBase())
+	}
+	if o.DNSAddr() == "" {
+		t.Fatal("expected DNSAddr populated after ReloadOAST")
+	}
+	tok20, err := o.Mint(10, "db-20", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tok20.Token) != 20 {
+		t.Fatalf("token len=%d want 20", len(tok20.Token))
+	}
+
+	// 3. Invalid reload must reject and preserve existing running listener.
+	if err := o.ReloadOAST(Config{ListenAddr: "0.0.0.0:0"}); err == nil {
+		t.Fatal("expected non-loopback ReloadOAST to fail")
+	}
+	if o.ExternalBase() != "https://db.oast.test" {
+		t.Fatalf("failed reload mutated ExternalBase to %q", o.ExternalBase())
+	}
+}
+
+func TestSubscribePushBusAndTaskIsolation(t *testing.T) {
+	o, _ := openTestOAST(t, Config{})
+
+	ch42, cancel42 := o.Subscribe(42)
+	defer cancel42()
+	ch99, cancel99 := o.Subscribe(99)
+	defer cancel99()
+	chAll, cancelAll := o.Subscribe(0)
+	defer cancelAll()
+
+	// Create a deliberately unconsumed subscriber to prove non-blocking fanout.
+	_, cancelSlow := o.Subscribe(42)
+	defer cancelSlow()
+
+	tok42, err := o.Mint(42, "push-42", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok99, err := o.Mint(99, "push-99", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := http.Post(tok42.CallbackURL+"/ssrf", "text/plain", strings.NewReader("hit42"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	select {
+	case it := <-ch42:
+		if it.Token != tok42.Token || it.TaskID != 42 || it.Body != "hit42" || it.ID <= 0 {
+			t.Fatalf("unexpected push interaction on ch42: %+v", it)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for sub-millisecond push on ch42")
+	}
+
+	select {
+	case it := <-chAll:
+		if it.Token != tok42.Token {
+			t.Fatalf("unexpected chAll interaction: %+v", it)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for push on chAll")
+	}
+
+	select {
+	case it := <-ch99:
+		t.Fatalf("ch99 received task 42 interaction: %+v", it)
+	default:
+	}
+
+	resp2, err := http.Get(tok99.CallbackURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+
+	select {
+	case it := <-ch99:
+		if it.Token != tok99.Token || it.TaskID != 99 {
+			t.Fatalf("unexpected ch99 interaction: %+v", it)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for push on ch99")
+	}
+
+	// Idempotent cancel closes channel cleanly.
+	cancel42()
+	cancel42()
+	if _, ok := <-ch42; ok {
+		t.Fatal("expected ch42 to be closed after cancel")
+	}
+
+	// Concurrent Subscribe / cancel / HTTP bursts under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sub, unsub := o.Subscribe(42)
+			defer unsub()
+			r, gerr := http.Get(tok42.CallbackURL)
+			if gerr == nil {
+				r.Body.Close()
+			}
+			select {
+			case <-sub:
+			case <-time.After(50 * time.Millisecond):
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+type failOnReadBody struct {
+	readCalled bool
+}
+
+func (f *failOnReadBody) Read([]byte) (int, error) {
+	f.readCalled = true
+	return 0, errors.New("body read must not happen for invalid/unknown token")
+}
+
+func (f *failOnReadBody) Close() error { return nil }
+
+func TestHandleUnknownTrafficSkipsBodyRead(t *testing.T) {
+	o, store := openTestOAST(t, Config{})
+
+	expiredTok, err := randomToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertOASTToken(expiredTok, 1, "expired", time.Now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	unknownTok, err := randomToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"/not-oast", "/t/badtoken", "/t/" + unknownTok, "/t/" + expiredTok} {
+		fb := &failOnReadBody{}
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+path, fb)
+		req.ContentLength = 4096
+		rec := httptest.NewRecorder()
+		o.handle(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("path %s: status=%d", path, rec.Code)
+		}
+		if fb.readCalled {
+			t.Fatalf("path %s: r.Body.Read was called before token validation", path)
+		}
+	}
+}
+
+func TestRewriteHostPortExternalMapping(t *testing.T) {
+	o, _ := openTestOAST(t, Config{
+		ListenAddr:     "127.0.0.1:0",
+		ExternalBase:   "https://oast.example.com:8443",
+		Zone:           "oast.example.com",
+		LDAPListenAddr: "127.0.0.1:0",
+		RMIListenAddr:  "127.0.0.1:0",
+	})
+	tok, err := o.Mint(1, "ext-ports", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Ephemeral :0 with ExternalBase must emit standard ports (389 / 1099), not internal ephemeral ports.
+	if tok.CallbackLDAP != "ldap://oast.example.com:389/"+tok.Token {
+		t.Fatalf("CallbackLDAP=%q want standard port 389", tok.CallbackLDAP)
+	}
+	if tok.CallbackRMI != "rmi://oast.example.com:1099/"+tok.Token {
+		t.Fatalf("CallbackRMI=%q want standard port 1099", tok.CallbackRMI)
+	}
+
+	// Explicit ExternalLDAPAddr / ExternalRMIAddr overrides take precedence.
+	if err := o.ReloadOAST(Config{
+		ListenAddr:       o.Addr(),
+		ExternalBase:     "https://oast.example.com:8443",
+		Zone:             "oast.example.com",
+		LDAPListenAddr:   "127.0.0.1:0",
+		RMIListenAddr:    "127.0.0.1:0",
+		ExternalLDAPAddr: "ldap-gw.example.com:1389",
+		ExternalRMIAddr:  ":2099",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tok2, err := o.Mint(1, "explicit-ext", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok2.CallbackLDAP != "ldap://ldap-gw.example.com:1389/"+tok2.Token {
+		t.Fatalf("CallbackLDAP=%q", tok2.CallbackLDAP)
+	}
+	if tok2.CallbackRMI != "rmi://oast.example.com:2099/"+tok2.Token {
+		t.Fatalf("CallbackRMI=%q", tok2.CallbackRMI)
+	}
+
+	// Explicit non-ephemeral local listen port is preserved when ExternalLDAPAddr is unset.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinnedAddr := ln.Addr().String()
+	_, pinnedPort, _ := net.SplitHostPort(pinnedAddr)
+	_ = ln.Close()
+	if err := o.ReloadOAST(Config{
+		ListenAddr:     o.Addr(),
+		ExternalBase:   "https://oast.example.com",
+		LDAPListenAddr: pinnedAddr,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tok3, err := o.Mint(1, "pinned-port", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok3.CallbackLDAP != "ldap://oast.example.com:"+pinnedPort+"/"+tok3.Token {
+		t.Fatalf("CallbackLDAP=%q want port %s", tok3.CallbackLDAP, pinnedPort)
+	}
+}
+
+type discardResponseWriter struct {
+	hdr http.Header
+}
+
+func (d *discardResponseWriter) Header() http.Header         { return d.hdr }
+func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (d *discardResponseWriter) WriteHeader(int)             {}
+
+func BenchmarkHandleUnknownTraffic(b *testing.B) {
+	store := newMemStore()
+	o, err := Open(store, Config{ListenAddr: "127.0.0.1:0"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer o.Close()
+
+	bodyStr := strings.Repeat("X", 8192)
+	reader := strings.NewReader(bodyStr)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/wp-login.php", reader)
+	dw := &discardResponseWriter{hdr: make(http.Header, 4)}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		reader.Reset(bodyStr)
+		o.handle(dw, req)
 	}
 }

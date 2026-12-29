@@ -275,8 +275,10 @@ func (s *tcpRedirectServer) recoverOriginalDst(client net.Conn) (net.IP, int, er
 		}
 		return r.ip.To4(), r.port, nil
 	case <-timer.C:
+		_ = client.Close()
 		return nil, 0, context.DeadlineExceeded
 	case <-s.stop:
+		_ = client.Close()
 		return nil, 0, net.ErrClosed
 	}
 }

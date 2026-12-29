@@ -97,6 +97,7 @@ type Manager struct {
 	version    string
 	lastErr    string
 	cmd        *exec.Cmd
+	waitDone   chan struct{}
 	// external-controller（只绑 127.0.0.1 + 随机 secret）：节点延迟测速走它的
 	// /proxies/{name}/delay。只在本次进程生命周期内有效。
 	ctrlAddr     string
@@ -208,7 +209,7 @@ func (m *Manager) FindBinary(configured string) (string, error) {
 			return abs, nil
 		}
 	}
-	return "", fmt.Errorf("未找到 mihomo 内核：可点「安装 mihomo」自动下载，或把 mihomo 放到 %s，或设置 POJUN_MIHOMO_PATH", filepath.Join(m.dir, "mihomo"))
+	return "", fmt.Errorf("未找到 mihomo 内核：可点「安装 mihomo」自动下载，或把 mihomo 放到 %s，或设置 ARTEX_MIHOMO_PATH", filepath.Join(m.dir, "mihomo"))
 }
 
 func (m *Manager) Status() Status {
@@ -272,10 +273,61 @@ type StartOptions struct {
 	// StrictPort 供「按原配置重启」使用：端口仍被旧进程占用时宁可失败，
 	// 也不能悄悄换端口——代理池条目还指向旧端口，换了等于整条出口继续失效。
 	StrictPort bool
+	// PreserveTUN keeps subscriber-supplied `tun` blocks when explicitly requested;
+	// default strips `tun` so unprivileged/container runs never fail to start.
+	PreserveTUN bool
 	// ControllerAddr/ControllerSecret 由 Start 生成，只用于写 external-controller；
 	// 外部调用方不需要/不应该设置。
 	ControllerAddr   string
 	ControllerSecret string
+}
+
+// InstallOptions controls binary checksum verification policy during InstallWithOptions.
+type InstallOptions struct {
+	AllowUnverified bool
+}
+
+func effectiveDownloadLimit() int64 {
+	if v := config.Snapshot().Config.Mihomo.DownloadLimitBytes; v > 0 {
+		return v
+	}
+	return downloadLimit
+}
+
+func delayCheckURL() string {
+	if u := strings.TrimSpace(config.Snapshot().Config.Mihomo.DelayCheckURL); u != "" {
+		return u
+	}
+	return "https://www.gstatic.com/generate_204"
+}
+
+func effectiveBanTTL() time.Duration {
+	if s := config.Snapshot().Config.Mihomo.BanTTLSec; s > 0 {
+		return time.Duration(s) * time.Second
+	}
+	return 5 * time.Minute
+}
+
+func effectiveDelayConcurrency() int {
+	if c := config.Snapshot().Config.Mihomo.DelayConcurrency; c > 0 {
+		return c
+	}
+	return DelayConcurrency
+}
+
+func effectiveMaxDelayNodes() int {
+	if n := config.Snapshot().Config.Mihomo.MaxDelayNodes; n > 0 {
+		return n
+	}
+	return MaxDelayNodes
+}
+
+func envTruthy(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 const (
@@ -317,9 +369,16 @@ func (m *Manager) Start(ctx context.Context, yamlText, configuredBinary string, 
 		return m.Status(), err
 	}
 	// 节点测速需要 mihomo 的 RESTful API：只绑回环 + 每次随机 secret。
-	ctrlPort, err := freePort()
-	if err != nil {
-		return m.Status(), fmt.Errorf("分配 external-controller 端口失败: %w", err)
+	ctrlPort := config.Snapshot().Config.Mihomo.ControlPort
+	if ctrlPort > 0 && ctrlPort <= 65535 {
+		if !portFree(ctrlPort) {
+			return m.Status(), fmt.Errorf("配置的 external-controller 端口 %d 已被占用", ctrlPort)
+		}
+	} else {
+		ctrlPort, err = freePort()
+		if err != nil {
+			return m.Status(), fmt.Errorf("分配 external-controller 端口失败: %w", err)
+		}
 	}
 	opts.ControllerAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(ctrlPort))
 	opts.ControllerSecret = randomSecret()
@@ -342,8 +401,10 @@ func (m *Manager) Start(ctx context.Context, yamlText, configuredBinary string, 
 	}
 	_ = logFile.Close()
 
+	waitDone := make(chan struct{})
 	m.mu.Lock()
 	m.cmd = cmd
+	m.waitDone = waitDone
 	m.port = port
 	m.binary = binary
 	m.configPath = configPath
@@ -355,10 +416,12 @@ func (m *Manager) Start(ctx context.Context, yamlText, configuredBinary string, 
 
 	done := make(chan error, 1)
 	go func() {
+		defer close(waitDone)
 		err := cmd.Wait()
 		m.mu.Lock()
 		if m.cmd == cmd {
 			m.cmd = nil
+			m.waitDone = nil
 			m.port = 0
 			// 进程已退出：控制器句柄必须一起清掉，否则 Status 会继续对外报
 			// controller_port，指向一个没人监听的端口。
@@ -384,8 +447,15 @@ func (m *Manager) Start(ctx context.Context, yamlText, configuredBinary string, 
 			// 端口开了还不算可用：经它请求一次，确认规则/节点至少有一条能出网。
 			if probeErr := probeViaHTTPProxy(ctx, fmt.Sprintf("http://127.0.0.1:%d", port)); probeErr != nil {
 				m.mu.Lock()
-				m.lastErr = "mixed-port 已监听，但出口探测失败: " + probeErr.Error()
+				stillMine := m.cmd == cmd
+				if stillMine {
+					m.lastErr = "mixed-port 已监听，但出口探测失败: " + probeErr.Error()
+				}
 				m.mu.Unlock()
+				if stillMine {
+					_ = m.Stop()
+				}
+				return m.Status(), fmt.Errorf("mixed-port 已监听，但出口探测失败: %w", probeErr)
 			}
 			m.mu.Lock()
 			m.version = detectVersion(binary)
@@ -408,7 +478,9 @@ func (m *Manager) Start(ctx context.Context, yamlText, configuredBinary string, 
 func (m *Manager) Stop() error {
 	m.mu.Lock()
 	cmd := m.cmd
+	waitDone := m.waitDone
 	m.cmd = nil
+	m.waitDone = nil
 	m.port = 0
 	m.ctrlAddr = ""
 	m.ctrlSecret = ""
@@ -416,8 +488,17 @@ func (m *Manager) Stop() error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	if err := cmd.Process.Kill(); err != nil {
-		return err
+	killErr := cmd.Process.Kill()
+	if waitDone != nil {
+		t := time.NewTimer(5 * time.Second)
+		select {
+		case <-waitDone:
+			t.Stop()
+		case <-t.C:
+		}
+	}
+	if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+		return killErr
 	}
 	return nil
 }
@@ -503,7 +584,9 @@ func (m *Manager) writeConfig(yamlText string, port int, opts StartOptions) (str
 	// TUN 也关掉（容器/无特权环境本就用不了，只留 mixed-port）。
 	delete(cfg, "rule-providers")
 	delete(cfg, "sub-rules")
-	delete(cfg, "tun")
+	if !opts.PreserveTUN {
+		delete(cfg, "tun")
+	}
 	// listeners 是与 mixed-port 平行的独立监听数组（每项自带 listen/port）。
 	// 不删掉的话，恶意订阅可注入 listen: 0.0.0.0 的 socks listener——
 	// bind-address/allow-lan 只约束 mixed-port，管不到这里（审计 B4）。
@@ -585,7 +668,7 @@ func applyOutboundPlan(cfg map[string]any, opts StartOptions) (string, error) {
 			// 用户要的「轮询」是每个请求换出口。
 			g["strategy"] = "round-robin"
 		} else if clashType != "select" {
-			g["url"] = "https://www.gstatic.com/generate_204"
+			g["url"] = delayCheckURL()
 			g["interval"] = 300
 		}
 		anyNodes := make([]any, len(valid))
@@ -627,13 +710,22 @@ func (m *Manager) RestartFromConfig(ctx context.Context, port int) (Status, erro
 		return m.Status(), fmt.Errorf("读取 mihomo 配置失败: %w", err)
 	}
 	outbound, mode, nodes := readActivePlan(m.configPath)
+	strictPort := false
 	if port <= 0 {
 		port = m.Status().Port
 	}
 	if port <= 0 {
-		port = 1679
+		var cfg map[string]any
+		if yaml.Unmarshal(raw, &cfg) == nil {
+			if mp, ok := cfg["mixed-port"].(int); ok && mp > 0 && mp <= 65535 {
+				port = mp
+			}
+		}
 	}
-	return m.Start(ctx, string(raw), "", port, StartOptions{Preferred: outbound, Mode: mode, Nodes: nodes, StrictPort: true})
+	if port > 0 {
+		strictPort = true
+	}
+	return m.Start(ctx, string(raw), "", port, StartOptions{Preferred: outbound, Mode: mode, Nodes: nodes, StrictPort: strictPort})
 }
 
 // waitPortFree 轮询等待端口释放（Stop 只 Kill 不等进程退出）。
@@ -777,12 +869,22 @@ func defaultOutboundName(cfg map[string]any, preferred string) string {
 // 先尝试校验 .sha256；校验文件不可用时仍然安装，但在返回的错误里不静默——
 // 调用方会把 SourceURL/SHA256 一起回显给用户。
 func (m *Manager) Install(ctx context.Context, proxyURL string, mirrors []string) (InstallResult, error) {
+	return m.InstallWithOptions(ctx, proxyURL, mirrors, InstallOptions{})
+}
+
+// InstallWithOptions downloads mihomo from GitHub Releases (or mirrors), requiring
+// SHA-256 verification unless opts.AllowUnverified (or ARTEX_MIHOMO_ALLOW_UNVERIFIED=1)
+// is explicitly set.
+func (m *Manager) InstallWithOptions(ctx context.Context, proxyURL string, mirrors []string, opts InstallOptions) (InstallResult, error) {
 	client, err := installClient(proxyURL)
 	if err != nil {
 		return InstallResult{}, err
 	}
 	if err := m.ensureWritable(); err != nil {
 		return InstallResult{}, err
+	}
+	if len(mirrors) == 0 {
+		mirrors = config.Snapshot().Config.Mihomo.Mirrors
 	}
 	api := "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
 	apiCtx, cancelAPI := context.WithTimeout(ctx, installAPITimeout)
@@ -809,8 +911,9 @@ func (m *Manager) Install(ctx context.Context, proxyURL string, mirrors []string
 	if asset.URL == "" {
 		return InstallResult{}, fmt.Errorf("release %s 里没有适配 %s/%s 的 mihomo 包", rel.TagName, runtime.GOOS, runtime.GOARCH)
 	}
-	if asset.Size > downloadLimit {
-		return InstallResult{}, fmt.Errorf("mihomo 包异常大（%d 字节）", asset.Size)
+	dlLimit := effectiveDownloadLimit()
+	if asset.Size > dlLimit {
+		return InstallResult{}, fmt.Errorf("mihomo 包异常大（%d 字节，上限 %d）", asset.Size, dlLimit)
 	}
 	// GitHub API 的 asset.digest 是压缩包 SHA-256；有它就能安全地走第三方加速镜像
 	// （镜像只搬运字节，哈希对不上直接换下一个源）。API 没给时退回 .sha256 资产。
@@ -827,6 +930,9 @@ func (m *Manager) Install(ctx context.Context, proxyURL string, mirrors []string
 				wantSHA = strings.ToLower(fields[0])
 			}
 		}
+	}
+	if wantSHA == "" && !opts.AllowUnverified && !envTruthy("ARTEX_MIHOMO_ALLOW_UNVERIFIED") {
+		return InstallResult{}, fmt.Errorf("release %s 缺少 SHA-256 校验信息，拒绝静默安装未校验二进制；请显式开启 AllowUnverified（或 ARTEX_MIHOMO_ALLOW_UNVERIFIED=1）或使用「从服务器文件安装」", rel.TagName)
 	}
 
 	dlCtx, cancelDL := context.WithTimeout(ctx, installOverallBudget)
@@ -998,7 +1104,7 @@ func unzipBinary(data []byte) ([]byte, error) {
 			return nil, err
 		}
 		defer rc.Close()
-		return io.ReadAll(io.LimitReader(rc, downloadLimit))
+		return io.ReadAll(io.LimitReader(rc, effectiveDownloadLimit()))
 	}
 	return nil, fmt.Errorf("mihomo zip 里没有 mihomo 可执行文件")
 }
@@ -1009,7 +1115,7 @@ func gunzip(data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("解压 mihomo gz 失败: %w", err)
 	}
 	defer zr.Close()
-	return io.ReadAll(io.LimitReader(zr, downloadLimit))
+	return io.ReadAll(io.LimitReader(zr, effectiveDownloadLimit()))
 }
 
 func freePort() (int, error) {
@@ -1044,10 +1150,21 @@ func probeViaHTTPProxy(ctx context.Context, proxy string) error {
 	if err != nil {
 		return err
 	}
-	for _, target := range []string{
-		"https://api.ipify.org?format=json",
-		"http://www.gstatic.com/generate_204",
-	} {
+	mc := config.Snapshot().Config.Mihomo
+	targets := make([]string, 0, 4)
+	seen := map[string]bool{}
+	addTarget := func(u string) {
+		u = strings.TrimSpace(u)
+		if u != "" && !seen[u] {
+			seen[u] = true
+			targets = append(targets, u)
+		}
+	}
+	addTarget(mc.IPCheckURL)
+	addTarget(mc.DelayCheckURL)
+	addTarget("https://api.ipify.org?format=json")
+	addTarget("http://www.gstatic.com/generate_204")
+	for _, target := range targets {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 		if err != nil {
 			continue
@@ -1206,10 +1323,14 @@ func (m *Manager) promoteGroupToSelectorAndSwitch(ctx context.Context, addr, sec
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(cfgPath, updated, 0o600); err != nil {
+	// Reload via an ephemeral runtime YAML so config.yaml preserves the operator's
+	// original group strategy (url-test / fallback / load-balance) across restarts.
+	runtimePath := filepath.Join(filepath.Dir(cfgPath), "config.runtime.yaml")
+	if err := os.WriteFile(runtimePath, updated, 0o600); err != nil {
 		return err
 	}
-	payload, _ := json.Marshal(map[string]string{"path": cfgPath})
+	defer os.Remove(runtimePath)
+	payload, _ := json.Marshal(map[string]string{"path": runtimePath})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://"+addr+"/configs?force=true", bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -1375,8 +1496,9 @@ func (m *Manager) RotateHealthyNode(ctx context.Context, groupName, targetHost, 
 	if m.bannedByHost[hostKey] == nil {
 		m.bannedByHost[hostKey] = make(map[string]time.Time)
 	}
+	banTTL := effectiveBanTTL()
 	if badNode != "" && badNode != grp.Now {
-		m.bannedByHost[hostKey][badNode] = nowTime.Add(5 * time.Minute)
+		m.bannedByHost[hostKey][badNode] = nowTime.Add(banTTL)
 	}
 	hostBans := m.bannedByHost[hostKey]
 	bestNode := ""
@@ -1442,6 +1564,7 @@ func (m *Manager) RotateHealthyNode(ctx context.Context, groupName, targetHost, 
 	}
 	// Ban prevNode only after SwitchNode succeeds so failed switches never poison healthy nodes.
 	if prevNode != "" {
+		banTTL := effectiveBanTTL()
 		m.mu.Lock()
 		if m.bannedByHost == nil {
 			m.bannedByHost = make(map[string]map[string]time.Time)
@@ -1449,7 +1572,7 @@ func (m *Manager) RotateHealthyNode(ctx context.Context, groupName, targetHost, 
 		if m.bannedByHost[hostKey] == nil {
 			m.bannedByHost[hostKey] = make(map[string]time.Time)
 		}
-		m.bannedByHost[hostKey][prevNode] = time.Now().Add(5 * time.Minute)
+		m.bannedByHost[hostKey][prevNode] = time.Now().Add(banTTL)
 		m.mu.Unlock()
 	}
 	// Sync sibling select/Selector groups including direct members or transitive nested groups.
@@ -1570,8 +1693,11 @@ func (m *Manager) Delay(ctx context.Context, names []string, target string, time
 	if !ok {
 		return nil, fmt.Errorf("mihomo 未运行或控制器不可用：先启动内核再测速")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(target) == "" {
-		target = "https://www.gstatic.com/generate_204"
+		target = delayCheckURL()
 	}
 	timeout = NormalizeDelayTimeout(timeout)
 	// 先取一次运行中内核的节点表：既用于 names 为空时枚举，也用于发现「订阅换了、
@@ -1585,9 +1711,11 @@ func (m *Manager) Delay(ctx context.Context, names []string, target string, time
 	} else if unknownNames(names, running) == len(names) {
 		return nil, fmt.Errorf("运行中的内核配置里没有这些节点：订阅更新后请先「启动并应用策略」再测速")
 	}
-	if len(names) > MaxDelayNodes {
-		return nil, fmt.Errorf("一次最多测速 %d 个节点（当前 %d），请缩小范围", MaxDelayNodes, len(names))
+	maxNodes := effectiveMaxDelayNodes()
+	if len(names) > maxNodes {
+		return nil, fmt.Errorf("一次最多测速 %d 个节点（当前 %d），请缩小范围", maxNodes, len(names))
 	}
+	conc := effectiveDelayConcurrency()
 	known := make(map[string]bool, len(running))
 	for _, n := range running {
 		known[n] = true
@@ -1596,7 +1724,7 @@ func (m *Manager) Delay(ctx context.Context, names []string, target string, time
 	defer client.CloseIdleConnections()
 	results := make([]DelayResult, len(names))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, DelayConcurrency)
+	sem := make(chan struct{}, conc)
 	for i, name := range names {
 		if !known[name] {
 			// 订阅新增/改名的节点：直接给出原因，别发一次注定 404 的请求（会被当成超时）。

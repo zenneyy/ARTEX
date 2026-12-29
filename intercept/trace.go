@@ -8,9 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -21,11 +23,52 @@ const (
 	outputLimit  = 64 * 1024
 )
 
+var (
+	configuredPromptLimit atomic.Int64
+	configuredOutputLimit atomic.Int64
+)
+
+// SetTraceLimits configures prompt/output truncation limits (0 = default/config).
+func SetTraceLimits(promptMax, outputMax int) {
+	configuredPromptLimit.Store(int64(promptMax))
+	configuredOutputLimit.Store(int64(outputMax))
+}
+
+func effectivePromptLimit() int {
+	if v := configuredPromptLimit.Load(); v > 0 {
+		return int(v)
+	}
+	if snap := config.Snapshot(); snap != nil && snap.Config.Agent.MaxFieldBytes > 0 {
+		return snap.Config.Agent.MaxFieldBytes
+	}
+	return promptLimit
+}
+
+func effectiveOutputLimit() int {
+	if v := configuredOutputLimit.Load(); v > 0 {
+		return int(v)
+	}
+	if snap := config.Snapshot(); snap != nil && snap.Config.Sandbox.OutputLimitBytes > 0 {
+		return snap.Config.Sandbox.OutputLimitBytes
+	}
+	return outputLimit
+}
+
 type traceKey struct{}
 type callKey struct{}
+type toolUseIDKey struct{}
 type completion func(status, output string, truncated bool)
 
+// WithToolUseID binds the exact SDK tool_use_id onto ctx for O(1) deterministic trace correlation.
+func WithToolUseID(ctx context.Context, id string) context.Context {
+	if id == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, toolUseIDKey{}, id)
+}
+
 type tracedCall struct {
+	seq       uint64
 	key       string
 	audit     db.InterceptAudit
 	claimed   bool
@@ -33,11 +76,22 @@ type tracedCall struct {
 	complete  completion
 }
 
+var readOnlyTraceTools = map[string]bool{
+	"Read": true, "LS": true, "Glob": true, "Grep": true,
+	"read_file": true, "list_dir": true,
+}
+
+func isReadOnlyTraceTool(tool string) bool {
+	return readOnlyTraceTools[tool]
+}
+
 // Trace belongs to ONE Prompt invocation. SDK v0.3.6 hooks omit the tool ID;
 // correlate only when exactly one outstanding event has matching input. Never
-// guess between simultaneous identical requests, even when results arrive FIFO.
+// guess between simultaneous identical mutating requests, while indexing read-only
+// calls sequentially by instance index so parallel reads never poison each other.
 type Trace struct {
 	mu      sync.Mutex
+	nextSeq uint64
 	runID   string
 	user    string
 	userCut bool
@@ -48,7 +102,7 @@ type Trace struct {
 
 func WithTrace(ctx context.Context, user string, prior []db.InterceptContextEntry) (context.Context, *Trace) {
 	t := &Trace{runID: rand.Text(), calls: make(map[string]*tracedCall)}
-	t.user, t.userCut = bounded(user, promptLimit)
+	t.user, t.userCut = bounded(user, effectivePromptLimit())
 	for _, e := range prior {
 		t.append(e)
 	}
@@ -76,7 +130,8 @@ func (t *Trace) Append(e db.InterceptContextEntry) {
 func (t *Trace) Start(id, tool string, input []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.calls[id] = &tracedCall{key: tool + ":" + digestInput(input), audit: db.InterceptAudit{
+	t.nextSeq++
+	t.calls[id] = &tracedCall{seq: t.nextSeq, key: tool + ":" + digestInput(input), audit: db.InterceptAudit{
 		RunID: t.runID, ToolUseID: id, Correlation: "exact", InputDigest: digestInput(input),
 		UserMessage: t.user, UserTruncated: t.userCut, CapturedAt: time.Now().UTC(),
 		Context: append([]db.InterceptContextEntry{}, t.entries...), ContextTruncated: t.cut,
@@ -91,13 +146,33 @@ func WithCall(ctx context.Context, tool string, input []byte) context.Context {
 	a := db.InterceptAudit{Correlation: "unavailable", InputDigest: digestInput(input), CapturedAt: time.Now().UTC()}
 	if t != nil {
 		t.mu.Lock()
+		if exactID, _ := ctx.Value(toolUseIDKey{}).(string); exactID != "" {
+			if c := t.calls[exactID]; c != nil && !c.claimed {
+				c.claimed = true
+				a = c.audit
+				t.mu.Unlock()
+				return context.WithValue(ctx, callKey{}, a)
+			}
+		}
 		var candidates []*tracedCall
+		targetKey := tool + ":" + a.InputDigest
 		for _, c := range t.calls {
-			if !c.claimed && c.key == tool+":"+a.InputDigest {
+			if !c.claimed && c.key == targetKey {
 				candidates = append(candidates, c)
 			}
 		}
-		if len(candidates) == 1 && !candidates[0].ambiguous {
+		if isReadOnlyTraceTool(tool) && len(candidates) > 0 {
+			// Pick earliest unclaimed read instance by sequence index so identical parallel reads
+			// correlate deterministically without poisoning concurrent or subsequent calls.
+			earliest := candidates[0]
+			for _, c := range candidates[1:] {
+				if c.seq < earliest.seq {
+					earliest = c
+				}
+			}
+			earliest.claimed = true
+			a = earliest.audit
+		} else if len(candidates) == 1 && !candidates[0].ambiguous {
 			candidates[0].claimed = true
 			a = candidates[0].audit
 		} else {
@@ -134,7 +209,7 @@ func (t *Trace) Complete(id, output string, isError bool) {
 	if isError {
 		status = "failed"
 	}
-	out, cut := bounded(output, outputLimit)
+	out, cut := bounded(output, effectiveOutputLimit())
 	c.complete(status, out, cut)
 }
 

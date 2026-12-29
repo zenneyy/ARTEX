@@ -110,6 +110,63 @@ func TestSummaryTextMarksAvailability(t *testing.T) {
 	}
 }
 
+func TestInvalidateProbeCache_ClearsNegativeLookPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	tool := Tool{Name: "customtool", Bin: "customtool"}
+	if tool.AvailableInPath() {
+		t.Fatal("expected tool absent initially")
+	}
+	binName := "customtool"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	if err := os.WriteFile(filepath.Join(dir, binName), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Negative cache would normally hide the binary for 15s unless invalidated.
+	InvalidateProbeCache()
+	if !tool.AvailableInPath() {
+		t.Fatal("expected InvalidateProbeCache to make newly installed binary visible immediately")
+	}
+}
+
+func TestCatalogScriptFixes(t *testing.T) {
+	imp, ok := Lookup("impacket-smbexec")
+	if !ok {
+		t.Fatal("missing impacket-smbexec")
+	}
+	if strings.Contains(imp.Script, "ln -sf /usr/local/bin/smbexec.py") {
+		t.Fatalf("impacket script still contains dangling smbexec.py symlink overwrite: %s", imp.Script)
+	}
+
+	ss, ok := Lookup("searchsploit")
+	if !ok {
+		t.Fatal("missing searchsploit")
+	}
+	if !strings.Contains(ss.Script, "/opt/exploitdb") || !strings.Contains(ss.Script, "sed -i") {
+		t.Fatalf("searchsploit script must patch /opt/exploitdb path: %s", ss.Script)
+	}
+
+	for _, id := range []string{"jadx", "ysoserial.net", "msfconsole"} {
+		tl, ok := Lookup(id)
+		if !ok {
+			t.Fatalf("missing %s", id)
+		}
+		if !strings.Contains(tl.Script, "mktemp -d") {
+			t.Errorf("%s script must use mktemp -d instead of predictable /tmp path: %s", id, tl.Script)
+		}
+	}
+
+	kc, ok := Lookup("kubectl")
+	if !ok {
+		t.Fatal("missing kubectl")
+	}
+	if !strings.Contains(kc.Script, "/bin/linux/"+Arch()+"/kubectl") {
+		t.Fatalf("kubectl script must match Go arch %q: %s", Arch(), kc.Script)
+	}
+}
+
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
 		if !strings.Contains(s, sub) {

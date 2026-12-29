@@ -4,6 +4,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTransparentConfigDefaults(t *testing.T) {
@@ -172,4 +173,44 @@ func TestTransparentOpenIgnoresApplyIPTablesOnNonLinux(t *testing.T) {
 		t.Fatalf("非 Linux 平台 apply_iptables 应被忽略而不是失败: %v", err)
 	}
 	_ = tp.Close()
+}
+
+func TestTCPRedirectOrigDstTimeoutClosesConn(t *testing.T) {
+	t.Parallel()
+	unblocked := make(chan struct{})
+	srv, err := startTCPRedirect(TCPRedirectConfig{
+		Addr:             "127.0.0.1:0",
+		HandshakeTimeout: 80 * time.Millisecond,
+		origDst: func(c net.Conn) (net.IP, int, error) {
+			buf := make([]byte, 1)
+			_, err := c.Read(buf) // blocks until c is closed on timeout
+			close(unblocked)
+			return nil, 0, err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	client, err := net.Dial("tcp", srv.addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	select {
+	case <-unblocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected origDst conn closed cleanly on HandshakeTimeout")
+	}
+}
+
+func TestChainRejectsOversizeCredentialsAndSetsHandshakeDeadline(t *testing.T) {
+	longUser := strings.Repeat("a", 256)
+	if _, err := newUpstreamChain("socks5://"+longUser+":pw@127.0.0.1:1080", time.Second); err == nil {
+		t.Fatal("expected >255B username rejected")
+	}
+	if err := writeUserPassAuth(nil, "u", strings.Repeat("p", 256)); err == nil {
+		t.Fatal("expected >255B password rejected")
+	}
 }

@@ -45,6 +45,46 @@ func TestGhsaRangeToCPERange(t *testing.T) {
 			want: CPERange{StartIncluding: "1.0.0", EndIncluding: "1.11.0"},
 		},
 		{
+			name: "严格下界不覆盖更紧的包含下界",
+			expr: ">= 2.0.0, > 1.0.0",
+			want: CPERange{StartIncluding: "2.0.0"},
+		},
+		{
+			name: "更紧严格下界覆盖宽松包含下界",
+			expr: ">= 1.0.0, > 2.0.0",
+			want: CPERange{StartExcluding: "2.0.0"},
+		},
+		{
+			name: "同版本严格下界优先",
+			expr: ">= 2.0.0, > 2.0.0",
+			want: CPERange{StartExcluding: "2.0.0"},
+		},
+		{
+			name: "宽松严格上界不覆盖更紧包含上界",
+			expr: "<= 1.0.0, < 2.0.0",
+			want: CPERange{EndIncluding: "1.0.0"},
+		},
+		{
+			name: "更紧严格上界覆盖宽松包含上界",
+			expr: "<= 2.0.0, < 1.0.0",
+			want: CPERange{EndExcluding: "1.0.0"},
+		},
+		{
+			name: "同版本严格上界优先",
+			expr: "<= 1.0.0, < 1.0.0",
+			want: CPERange{EndExcluding: "1.0.0"},
+		},
+		{
+			name: "无空格区间",
+			expr: "<3.10.0",
+			want: CPERange{EndExcluding: "3.10.0"},
+		},
+		{
+			name: "无空格复合区间",
+			expr: ">=1.0.0,<=1.11.0",
+			want: CPERange{StartIncluding: "1.0.0", EndIncluding: "1.11.0"},
+		},
+		{
 			name: "有解析不了的片段时整条不可信",
 			expr: "^2.0.0",
 			want: CPERange{},
@@ -137,5 +177,23 @@ func TestGhsaIndexRowsSingleSegment(t *testing.T) {
 	}
 	if rows[0].product != "lodash" {
 		t.Errorf("product 应为 lodash，实际 %q", rows[0].product)
+	}
+}
+
+func TestGhsaIndexRowsAvoidsRegistryHostPollution(t *testing.T) {
+	rows := ghsaIndexRows(GhsaPackage{Ecosystem: "go", Name: "github.com/gin-gonic/gin"})
+	for _, r := range rows {
+		if r.product == "github.com" || r.vendor == "github.com" {
+			t.Fatalf("github.com must not pollute index rows: %+v", rows)
+		}
+	}
+	found := false
+	for _, r := range rows {
+		if r.vendor == "gin-gonic" && r.product == "gin" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected (gin-gonic, gin) index row, got %+v", rows)
 	}
 }

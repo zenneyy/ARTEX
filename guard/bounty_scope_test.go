@@ -151,3 +151,72 @@ func TestCheckIPScope(t *testing.T) {
 		t.Errorf("Expected error for 8.8.8.8 (not in CIDR), got nil")
 	}
 }
+
+func TestBountyScopeGovernorUnlimitedRPSAndStrictDNSCIDR(t *testing.T) {
+	// 1. MaxRequestsPerSec <= 0 must be unlimited (not silently clamped to 10 RPS).
+	gov, err := NewBountyScopeGovernor(BountyScopePolicy{
+		ProgramName:       "UnlimitedLab",
+		MaxRequestsPerSec: 0,
+		EnforceRateLimit:  true,
+		InScopeDomains:    []string{"*.lab.local"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gov.rateLimiter != nil {
+		t.Fatal("expected nil rateLimiter when MaxRequestsPerSec <= 0")
+	}
+	for i := 0; i < 100; i++ {
+		if err := gov.WaitRateLimit(context.Background()); err != nil {
+			t.Fatalf("unexpected WaitRateLimit error in unlimited mode: %v", err)
+		}
+	}
+
+	// 2. StrictDNS with empty InScopeDomains checks resolved A records against InScopeCIDRs.
+	resolver := newMockDNSResolver(t, map[string][4]byte{
+		"in-cidr.lab":  {203, 0, 113, 42},
+		"out-cidr.lab": {198, 51, 100, 9},
+	})
+	govDNS, err := NewBountyScopeGovernor(BountyScopePolicy{
+		ProgramName:  "StrictDNSCIDR",
+		InScopeCIDRs: []string{"203.0.113.0/24"},
+		StrictDNS:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	govDNS.mu.Lock()
+	govDNS.resolver = resolver
+	govDNS.mu.Unlock()
+
+	if ok, reason := govDNS.ValidateTarget("https://in-cidr.lab/api"); !ok {
+		t.Fatalf("expected resolved 203.0.113.42 to pass StrictDNS CIDR check, got: %s", reason)
+	}
+	if ok, _ := govDNS.ValidateTarget("https://out-cidr.lab/api"); ok {
+		t.Fatal("expected resolved 198.51.100.9 outside InScopeCIDRs to be blocked under StrictDNS")
+	}
+
+	// 3. Target TLS defaults to InsecureSkipVerify=true (offensive default), opt-out supported.
+	cli := gov.NewScopedHTTPClient()
+	if tr, ok := cli.Transport.(*http.Transport); !ok || tr.TLSClientConfig == nil || !tr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("expected offensive default InsecureSkipVerify=true")
+	}
+	verifyTLS := false
+	_ = gov.SetPolicy(BountyScopePolicy{
+		ProgramName:          "VerifiedTargetTLS",
+		InScopeDomains:       []string{"*.lab.local"},
+		AllowUnsafeTargetTLS: &verifyTLS,
+	})
+	cliStrict := gov.NewScopedHTTPClient()
+	if tr := cliStrict.Transport.(*http.Transport); tr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("expected AllowUnsafeTargetTLS=false to disable InsecureSkipVerify")
+	}
+
+	// 4. Bounded audit ring buffer wraps cleanly at 1000 without panic or slice drift.
+	for i := 0; i < 1205; i++ {
+		_, _ = gov.ValidateTarget("https://app.lab.local/item")
+	}
+	if got := len(gov.AuditLog()); got != maxBountyAuditEntries {
+		t.Fatalf("expected circular audit buffer capped at %d, got %d", maxBountyAuditEntries, got)
+	}
+}

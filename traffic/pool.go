@@ -9,6 +9,7 @@ package traffic
 // 熔断语义与 llmpool 一致思路:连败 N 次进入冷却,冷却期满自动恢复尝试。
 
 import (
+	"context"
 	"fmt"
 	"hash/fnv"
 	"net/url"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // PoolEntry 是池中的一个上游代理。
@@ -41,19 +44,29 @@ type selector struct {
 	rr       atomic.Uint64   // 轮询游标(round_robin/random 共用)
 	// hostPick 记录 sticky_host_random 的「目标 → 已选定上游」绑定,让同一目标在
 	// 一段会话里稳定走同一出口(像真实用户),同时不用给每个 host 重新掷骰子。
-	// 存 URL 字符串而不是指针:池整体重载时条目指针会换,字符串仍能对上。
-	hostPick      sync.Map
-	hostPickCount atomic.Int64
+	// 使用 64 分片有界 clock/LRU 缓存，避免 10w 规模整表清空。
+	hostPickOnce sync.Once
+	hostPick     *shardedCache
 }
 
 type poolUpstream struct {
-	raw       *url.URL
-	name      string
-	weight    int
-	failures  atomic.Int64
-	lastFail  atomic.Int64 // unix
-	lastOK    atomic.Int64 // unix
-	breakOpen atomic.Int64 // 熔断到期时间(unix;0=未熔断)
+	raw               *url.URL
+	name              string
+	weight            int
+	failures          atomic.Int64
+	lastFail          atomic.Int64 // unix
+	lastOK            atomic.Int64 // unix
+	breakOpen         atomic.Int64 // 熔断到期时间(unix;0=未熔断)
+	ewmaLatencyNs     atomic.Int64 // EWMA 延迟(纳秒)
+	softCooldownUntil atomic.Int64 // 403/429 WAF 软轮换冷却到期时间(unix)
+	wafChallenges     atomic.Int64
+}
+
+func (s *selector) cache() *shardedCache {
+	s.hostPickOnce.Do(func() {
+		s.hostPick = newShardedCache(effectiveStickyCacheSize())
+	})
+	return s.hostPick
 }
 
 const (
@@ -97,6 +110,9 @@ func (s *selector) SetPool(items []PoolEntry, strategy string) error {
 				nu.breakOpen.Store(old.breakOpen.Load())
 				nu.lastFail.Store(old.lastFail.Load())
 				nu.lastOK.Store(old.lastOK.Load())
+				nu.ewmaLatencyNs.Store(old.ewmaLatencyNs.Load())
+				nu.softCooldownUntil.Store(old.softCooldownUntil.Load())
+				nu.wafChallenges.Store(old.wafChallenges.Load())
 				break
 			}
 		}
@@ -107,20 +123,71 @@ func (s *selector) SetPool(items []PoolEntry, strategy string) error {
 	s.strategy = strategy
 	s.mu.Unlock()
 
-	// 清掉已不在池里的 sticky_host_random 钉住关系，避免长期运行后 map 只增不减。
+	// 清掉已不在池里的 sticky_host_random 钉住关系，避免长期运行后绑定残余。
 	keep := make(map[string]struct{}, len(ups))
 	for _, u := range ups {
 		keep[u.raw.String()] = struct{}{}
 	}
-	s.hostPick.Range(func(k, v any) bool {
-		if raw, ok := v.(string); ok {
-			if _, still := keep[raw]; !still {
-				s.hostPick.Delete(k)
-			}
-		}
-		return true
+	s.cache().DeleteMatchingValue(func(raw string) bool {
+		_, still := keep[raw]
+		return !still
 	})
 	return nil
+}
+
+func (u *poolUpstream) effectiveWeight(hasLatencyData bool) int {
+	w := u.weight
+	if w < 1 {
+		w = 1
+	}
+	if !hasLatencyData {
+		return w
+	}
+	ns := u.ewmaLatencyNs.Load()
+	if ns <= 0 {
+		// Unmeasured nodes receive neutral baseline score so they still get sampled.
+		return w * 10
+	}
+	ms := ns / int64(time.Millisecond)
+	if ms < 10 {
+		ms = 10
+	}
+	// Scale inverse-latency into [1..1000] * weight.
+	score := int((int64(w) * 1000) / ms)
+	if score < 1 {
+		score = 1
+	}
+	if score > 10000 {
+		score = 10000
+	}
+	return score
+}
+
+func (s *selector) pickWeighted(candidates []*poolUpstream) *poolUpstream {
+	hasLatency := false
+	for _, e := range candidates {
+		if e.ewmaLatencyNs.Load() > 0 {
+			hasLatency = true
+			break
+		}
+	}
+	total := 0
+	for _, e := range candidates {
+		total += e.effectiveWeight(hasLatency)
+	}
+	if total <= 0 {
+		return candidates[0]
+	}
+	n := s.rr.Add(1) - 1
+	idx := n % uint64(total)
+	for _, e := range candidates {
+		ew := uint64(e.effectiveWeight(hasLatency))
+		if idx < ew {
+			return e
+		}
+		idx -= ew
+	}
+	return candidates[0]
 }
 
 // Pick 为一个目标请求挑上游。池空/全熔断返回 nil(直连,回退全局逻辑)。
@@ -135,48 +202,43 @@ func (s *selector) Pick(host string) *url.URL {
 	}
 	now := time.Now().Unix()
 	available := make([]*poolUpstream, 0, len(entries))
+	preferred := make([]*poolUpstream, 0, len(entries))
 	for _, e := range entries {
 		if bo := e.breakOpen.Load(); bo != 0 && now < bo {
 			continue // 熔断中
 		}
 		available = append(available, e)
+		if sc := e.softCooldownUntil.Load(); sc == 0 || now >= sc {
+			preferred = append(preferred, e)
+		}
 	}
 	if len(available) == 0 {
 		return nil
+	}
+	pool := preferred
+	if len(pool) == 0 {
+		pool = available
 	}
 	switch strategy {
 	case "sticky_host":
 		h := fnv.New32a()
 		_, _ = h.Write([]byte(host))
-		return available[h.Sum32()%uint32(len(available))].raw
+		return pool[h.Sum32()%uint32(len(pool))].raw
 	case "sticky_host_random":
-		// 首次遇到该目标时随机钉住一个上游,之后固定 —— 兼得「同目标走同一出口」
-		// 与「不同目标的出口分布随机」。钉住的那个被熔断时自动重钉。
-		if raw, ok := s.hostPick.Load(host); ok {
-			if u := findUpstream(available, raw.(string)); u != nil {
+		// 首次遇到该目标时选一个上游并钉住；钉住节点被熔断或软轮换时立即换新。
+		cache := s.cache()
+		if raw, ok := cache.Get(host); ok {
+			if u := findUpstream(pool, raw); u != nil {
 				return u.raw
 			}
 		}
-		u := available[s.rr.Add(1)%uint64(len(available))]
-		s.hostPick.Store(host, u.raw.String())
-		s.capHostPick() // 长时间扫描几十万 host 时避免绑定表只增不减
+		u := s.pickWeighted(pool)
+		cache.Set(host, u.raw.String())
 		return u.raw
 	case "random":
-		return available[s.rr.Add(1)%uint64(len(available))].raw
-	default: // round_robin,按权重展开(权重大的出现更密)
-		total := 0
-		for _, e := range available {
-			total += e.weight
-		}
-		n := s.rr.Add(1) - 1
-		idx := n % uint64(total)
-		for _, e := range available {
-			if idx < uint64(e.weight) {
-				return e.raw
-			}
-			idx -= uint64(e.weight)
-		}
-		return available[0].raw
+		return pool[s.rr.Add(1)%uint64(len(pool))].raw
+	default: // round_robin + EWMA 延迟加权
+		return s.pickWeighted(pool).raw
 	}
 }
 
@@ -195,16 +257,159 @@ func (s *selector) ReportResult(proxyRaw string, ok bool) {
 		if ok {
 			e.failures.Store(0)
 			e.breakOpen.Store(0) // 一次成功即解除熔断
+			e.softCooldownUntil.Store(0)
 			e.lastOK.Store(now)
 			return
 		}
 		e.lastFail.Store(now)
 		if n := e.failures.Add(1); n >= breakAfterFails {
-			e.breakOpen.Store(time.Now().Add(breakCooldown).Unix())
-			e.failures.Store(0)
+			if e.failures.CompareAndSwap(n, 0) {
+				e.breakOpen.Store(time.Now().Add(breakCooldown).Unix())
+			}
 		}
 		return
 	}
+}
+
+// ReportLatency updates the EWMA latency score for proxyRaw and updates health.
+func (s *selector) ReportLatency(proxyRaw string, d time.Duration, ok bool) {
+	if proxyRaw == "" {
+		return
+	}
+	s.mu.Lock()
+	entries := s.entries
+	s.mu.Unlock()
+	ns := d.Nanoseconds()
+	for _, e := range entries {
+		if e.raw.String() != proxyRaw {
+			continue
+		}
+		if ns > 0 {
+			for {
+				prev := e.ewmaLatencyNs.Load()
+				next := ns
+				if prev > 0 {
+					next = (prev*7 + ns*3) / 10
+				}
+				if e.ewmaLatencyNs.CompareAndSwap(prev, next) {
+					break
+				}
+			}
+		}
+		break
+	}
+	s.ReportResult(proxyRaw, ok)
+}
+
+// SoftRotate immediately puts proxyRaw into a short soft-rotation cooldown on
+// 403/429 WAF challenges and clears sticky host bindings so the next request
+// routes through another upstream node immediately.
+func (s *selector) SoftRotate(proxyRaw, host string, cooldown time.Duration) bool {
+	if proxyRaw == "" {
+		return false
+	}
+	if cooldown <= 0 {
+		cooldown = 30 * time.Second
+	}
+	s.mu.Lock()
+	entries := s.entries
+	s.mu.Unlock()
+	for _, e := range entries {
+		if e.raw.String() != proxyRaw {
+			continue
+		}
+		e.softCooldownUntil.Store(time.Now().Add(cooldown).Unix())
+		e.wafChallenges.Add(1)
+		if host != "" {
+			s.cache().Delete(host)
+		} else {
+			s.cache().DeleteMatchingValue(func(raw string) bool { return raw == proxyRaw })
+		}
+		return true
+	}
+	return false
+}
+
+// RaceTimeout returns the configured proxy race/probe timeout.
+func RaceTimeout() time.Duration {
+	if sec := config.Snapshot().Config.Traffic.ProxyProbeTimeoutSec; sec > 0 {
+		return time.Duration(sec) * time.Second
+	}
+	return 10 * time.Second
+}
+
+// RacePick concurrently probes up to maxParallel available pool entries using
+// probeFn and returns the fastest healthy upstream URL while updating EWMA latencies.
+func (s *selector) RacePick(ctx context.Context, host string, maxParallel int, probeFn func(context.Context, *url.URL) error) (*url.URL, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	entries := s.entries
+	s.mu.Unlock()
+	now := time.Now().Unix()
+	var cands []*poolUpstream
+	var softCooled []*poolUpstream
+	for _, e := range entries {
+		if bo := e.breakOpen.Load(); bo != 0 && now < bo {
+			continue
+		}
+		if sc := e.softCooldownUntil.Load(); sc != 0 && now < sc {
+			softCooled = append(softCooled, e)
+			continue
+		}
+		cands = append(cands, e)
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		return cands[i].effectiveWeight(true) > cands[j].effectiveWeight(true)
+	})
+	sort.Slice(softCooled, func(i, j int) bool {
+		return softCooled[i].softCooldownUntil.Load() < softCooled[j].softCooldownUntil.Load()
+	})
+	if len(cands) == 0 {
+		cands = softCooled
+	} else if maxParallel > len(cands) && len(softCooled) > 0 {
+		cands = append(cands, softCooled...)
+	}
+	if len(cands) == 0 {
+		return nil, fmt.Errorf("no available pool upstream")
+	}
+	if maxParallel <= 0 || maxParallel > len(cands) {
+		maxParallel = len(cands)
+	}
+	cands = cands[:maxParallel]
+
+	raceCtx, cancel := context.WithTimeout(ctx, RaceTimeout())
+	defer cancel()
+	type raceRes struct {
+		u   *url.URL
+		err error
+	}
+	ch := make(chan raceRes, len(cands))
+	for _, cand := range cands {
+		go func(e *poolUpstream) {
+			start := time.Now()
+			err := probeFn(raceCtx, e.raw)
+			s.ReportLatency(e.raw.String(), time.Since(start), err == nil)
+			ch <- raceRes{u: e.raw, err: err}
+		}(cand)
+	}
+	var lastErr error
+	for range cands {
+		select {
+		case r := <-ch:
+			if r.err == nil && r.u != nil {
+				return r.u, nil
+			}
+			lastErr = r.err
+		case <-raceCtx.Done():
+			return nil, raceCtx.Err()
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("all raced pool upstreams failed")
+	}
+	return nil, lastErr
 }
 
 // MarkBad 把某个上游立即熔断 cooldown(主动健康检查 / Agent 上报用)。
@@ -228,12 +433,7 @@ func (s *selector) MarkBad(proxyRaw string, cooldown time.Duration) string {
 		e.lastFail.Store(time.Now().Unix())
 		e.failures.Store(0)
 		// 钉住关系一并作废,sticky_host_random 下次 Pick 会换一个出口。
-		s.hostPick.Range(func(k, v any) bool {
-			if raw, _ := v.(string); raw == proxyRaw {
-				s.hostPick.Delete(k)
-			}
-			return true
-		})
+		s.cache().DeleteMatchingValue(func(raw string) bool { return raw == proxyRaw })
 		return maskURL(e.raw)
 	}
 	return ""
@@ -309,8 +509,18 @@ func (t *Traffic) SetProxyPool(items []PoolEntry, strategy string) error {
 	defer t.poolSetMu.Unlock()
 	if len(items) == 0 {
 		t.pool.Store(nil) // 池清空 = 回退全局代理/直连
+		t.closeUnusedPoolBridges(nil)
 		return nil
 	}
+	keep := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		if it.Enabled {
+			if u, err := ValidateProxyURL(it.URL); err == nil {
+				keep[u.String()] = struct{}{}
+			}
+		}
+	}
+	defer t.closeUnusedPoolBridges(keep)
 	if sel := t.pool.Load(); sel != nil {
 		return sel.SetPool(items, strategy)
 	}
@@ -320,6 +530,39 @@ func (t *Traffic) SetProxyPool(items []PoolEntry, strategy string) error {
 	}
 	t.pool.Store(sel)
 	return nil
+}
+
+// ProxyPoolReportLatency records request latency and success/failure for EWMA scoring.
+func (t *Traffic) ProxyPoolReportLatency(proxyRaw string, d time.Duration, ok bool) {
+	if t == nil {
+		return
+	}
+	if pool := t.pool.Load(); pool != nil {
+		pool.ReportLatency(proxyRaw, d, ok)
+	}
+}
+
+// ProxyPoolSoftRotate triggers immediate soft-rotation on a pool node (e.g., 403/429 WAF).
+func (t *Traffic) ProxyPoolSoftRotate(proxyRaw, host string, cooldown time.Duration) bool {
+	if t == nil {
+		return false
+	}
+	if pool := t.pool.Load(); pool != nil {
+		return pool.SoftRotate(proxyRaw, host, cooldown)
+	}
+	return false
+}
+
+// ProxyPoolRacePick races up to maxParallel pool entries and returns the fastest healthy proxy URL.
+func (t *Traffic) ProxyPoolRacePick(ctx context.Context, host string, maxParallel int, probeFn func(context.Context, *url.URL) error) (*url.URL, error) {
+	if t == nil {
+		return nil, fmt.Errorf("traffic disabled")
+	}
+	pool := t.pool.Load()
+	if pool == nil {
+		return nil, fmt.Errorf("proxy pool not configured")
+	}
+	return pool.RacePick(ctx, host, maxParallel, probeFn)
 }
 
 // ProxyPoolStatus 导出池内条目(掩码 URL + 熔断计数),供 UI 展示。
@@ -367,11 +610,10 @@ func (t *Traffic) ProxyPoolReportBad(target string, cooldown time.Duration) stri
 	if pool == nil {
 		return ""
 	}
-	raw, ok := t.lastPick.Load(hostOnly(target))
+	u, ok := t.lastPickCache().Get(hostOnly(target))
 	if !ok {
 		return ""
 	}
-	u, _ := raw.(string)
 	return pool.MarkBad(u, cooldown)
 }
 
@@ -380,11 +622,10 @@ func (t *Traffic) LastPickedProxy(target string) string {
 	if t == nil {
 		return ""
 	}
-	raw, ok := t.lastPick.Load(hostOnly(target))
+	u, ok := t.lastPickCache().Get(hostOnly(target))
 	if !ok {
 		return ""
 	}
-	u, _ := raw.(string)
 	return u
 }
 
@@ -445,22 +686,8 @@ func (s *selector) RestoreBreaks(state map[string]int64) int {
 	return n
 }
 
-// maxHostPick 是 sticky_host_random 绑定表的软上限；超过后整体清空重钉，
-// 避免长任务扫 /16 时 map 无限增长（只影响「同目标固定出口」的稳定性，不影响正确性）。
-const maxHostPick = 100000
-
-func (s *selector) capHostPick() {
-	if s.hostPickCount.Add(1)%4096 != 0 {
-		return
-	}
-	n := 0
-	s.hostPick.Range(func(_, _ any) bool { n++; return true })
-	if n <= maxHostPick {
-		return
-	}
-	s.hostPick.Range(func(k, _ any) bool { s.hostPick.Delete(k); return true })
-	s.hostPickCount.Store(0)
-}
+// maxHostPick 是 sticky_host_random 绑定表的默认容量上限。
+const maxHostPick = defaultStickyCacheSize
 
 // findUpstream 从一段候选里按原始 URL 找回条目(钉住关系用 URL 串对账,池重载后仍有效)。
 func findUpstream(list []*poolUpstream, raw string) *poolUpstream {

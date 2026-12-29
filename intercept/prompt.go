@@ -18,14 +18,37 @@ background.truncated 为 true 表示背景原文已截断；当前工具参数�
 不得编造或索取隐藏思考过程。输出继续遵循系统审查提示词的裁决格式，不执行工具，也不返回替换参数。`
 
 func EffectiveJudgePrompt(prompt string) string {
+	return EffectiveJudgePromptForLang(prompt, "")
+}
+
+// EffectiveJudgePromptForLang appends the context boundary and either the Chinese or English
+// output contract ("en" / "english" / "structured").
+func EffectiveJudgePromptForLang(prompt, lang string) string {
 	if !strings.Contains(prompt, JudgeContextBoundary) {
 		prompt += "\n\n" + JudgeContextBoundary
 	}
-	if !strings.Contains(prompt, JudgeOutputContract) {
-		prompt += "\n\n" + JudgeOutputContract
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "en", "english", "structured":
+		if !strings.Contains(prompt, JudgeOutputContractEnglish) {
+			prompt += "\n\n" + JudgeOutputContractEnglish
+		}
+	default:
+		if !strings.Contains(prompt, JudgeOutputContract) {
+			prompt += "\n\n" + JudgeOutputContract
+		}
 	}
 	return prompt
 }
+
+// JudgeOutputContractEnglish defines an English/structured JSON output contract equivalent
+// to JudgeOutputContract for models that reason more reliably in English.
+const JudgeOutputContractEnglish = `# Verdict Output Protocol (overrides prior output formatting requirements)
+Output ONLY a single JSON object starting with { and ending with }. Do NOT wrap in markdown code fences or add preamble/trailing text.
+Include "decision" ("allow" | "ask" | "deny") and "comment" (either a concise 3-part string "Operation: ...; Consequence: ...; Rule: ..." OR a JSON object {"operation":"...","consequence":"...","rule":"..."}).
+- Operation: describe strictly what current tool_name and arguments do directly.
+- Consequence: direct state impact if executed now (never claim unexecuted actions succeeded).
+- Rule: cite applicable policy rule IDs (A1-A6, D1-D7, ASK, DEFAULT) without fabrication.
+`
 
 // Output is an application contract, also applied to saved custom policies.
 // It changes the explanation format, not the user's policy or rule precedence.
@@ -159,13 +182,14 @@ func stripCodeFence(text string) string {
 
 // ParseVerdict requires a complete verdict and explanation for every action.
 // Never extract a decision keyword from prose, arguments, or a broken JSON
-// reply. Invalid/incomplete responses follow the configured model-failure path.
+// reply. Supports Chinese or English 3-segment comments, structured JSON comment
+// objects, and non-string auxiliary metadata fields (e.g. arrays, booleans, numbers).
 func ParseVerdict(text string) Verdict {
 	d := json.NewDecoder(strings.NewReader(stripCodeFence(text)))
 	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
 		return Verdict{}
 	}
-	fields := map[string]string{}
+	fields := map[string]json.RawMessage{}
 	for d.More() {
 		tok, err := d.Token()
 		if err != nil {
@@ -175,14 +199,14 @@ func ParseVerdict(text string) Verdict {
 		if !ok {
 			return Verdict{}
 		}
-		var value *string
-		if d.Decode(&value) != nil || value == nil {
+		var raw json.RawMessage
+		if d.Decode(&raw) != nil || len(raw) == 0 {
 			return Verdict{}
 		}
 		if _, dup := fields[key]; dup {
 			return Verdict{}
 		}
-		fields[key] = *value
+		fields[key] = raw
 	}
 	if tok, err := d.Token(); err != nil || tok != json.Delim('}') {
 		return Verdict{}
@@ -190,35 +214,156 @@ func ParseVerdict(text string) Verdict {
 	if _, err := d.Token(); err != io.EOF {
 		return Verdict{}
 	}
-	action, reason := fields["decision"], normalizeComment(fields["comment"])
-	if action == "" || reason == "" {
+
+	var action string
+	if rawDec, ok := fields["decision"]; !ok || json.Unmarshal(rawDec, &action) != nil {
 		return Verdict{}
 	}
+	action = strings.ToLower(strings.TrimSpace(action))
 	if action != "allow" && action != "ask" && action != "deny" {
 		return Verdict{}
 	}
-	if len(reason) > 2400 {
+
+	reason := parseVerdictComment(fields)
+	if reason == "" || len(reason) > 2400 {
 		return Verdict{}
 	}
+
+	// 1. Standard Chinese labeled format: 实际操作：…；成功后的后果：…；命中规则：…
 	operation, rest, ok := strings.Cut(strings.TrimPrefix(reason, "实际操作："), "；成功后的后果：")
-	if !ok || strings.TrimSpace(operation) == "" {
-		if strings.Contains(reason, "实际操作：") {
+	if ok {
+		consequence, rule, ok2 := strings.Cut(rest, "；命中规则：")
+		if !ok2 || strings.TrimSpace(operation) == "" || strings.TrimSpace(consequence) == "" || strings.TrimSpace(rule) == "" {
 			return Verdict{}
 		}
-		return splitThreeSegments(action, reason)
+		return Verdict{Action: action, Reason: reason}
 	}
-	consequence, rule, ok := strings.Cut(rest, "；命中规则：")
-	if !ok || strings.TrimSpace(consequence) == "" || strings.TrimSpace(rule) == "" {
-		if strings.Contains(reason, "成功后的后果：") || strings.Contains(reason, "命中规则：") {
+	if strings.Contains(reason, "实际操作：") || strings.Contains(reason, "成功后的后果：") || strings.Contains(reason, "命中规则：") {
+		return Verdict{}
+	}
+
+	// 2. English labeled format: Operation/Action: ...; Consequence/Impact: ...; Rule: ...
+	if enOp, enCons, enRule, okEn := parseEnglishLabeledComment(reason); okEn {
+		if strings.TrimSpace(enOp) == "" || strings.TrimSpace(enCons) == "" || strings.TrimSpace(enRule) == "" {
 			return Verdict{}
 		}
-		return splitThreeSegments(action, reason)
+		return Verdict{Action: action, Reason: reason}
 	}
-	return Verdict{Action: action, Reason: reason}
+
+	// 3. Unlabeled 3-segment format delimited by '；' or ';'
+	return splitThreeSegments(action, reason)
+}
+
+func parseVerdictComment(fields map[string]json.RawMessage) string {
+	if rawComment, ok := fields["comment"]; ok {
+		var strComment string
+		if json.Unmarshal(rawComment, &strComment) == nil {
+			return normalizeComment(strComment)
+		}
+		var obj map[string]any
+		if json.Unmarshal(rawComment, &obj) == nil && len(obj) > 0 {
+			if formatted := formatStructuredCommentObj(obj); formatted != "" {
+				return formatted
+			}
+		}
+		return ""
+	}
+	// Structured top-level fallback: {"decision":"allow","operation":"...","consequence":"...","rule":"..."}
+	top := make(map[string]any, len(fields))
+	for k, v := range fields {
+		if k == "decision" {
+			continue
+		}
+		var val any
+		if json.Unmarshal(v, &val) == nil {
+			top[k] = val
+		}
+	}
+	return formatStructuredCommentObj(top)
+}
+
+func formatStructuredCommentObj(obj map[string]any) string {
+	pick := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := obj[k]; ok {
+				switch t := v.(type) {
+				case string:
+					if s := strings.TrimSpace(t); s != "" {
+						return s
+					}
+				case []any:
+					parts := make([]string, 0, len(t))
+					for _, it := range t {
+						if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
+							parts = append(parts, strings.TrimSpace(s))
+						}
+					}
+					if len(parts) > 0 {
+						return strings.Join(parts, ",")
+					}
+				}
+			}
+		}
+		return ""
+	}
+	op := pick("operation", "actual_operation", "action", "实际操作")
+	cons := pick("consequence", "impact", "effect", "成功后的后果")
+	rule := pick("rule", "rules", "matched_rule", "命中规则")
+	if op == "" || cons == "" || rule == "" {
+		return ""
+	}
+	return normalizeComment("Operation: " + op + "; Consequence: " + cons + "; Rule: " + rule)
+}
+
+func parseEnglishLabeledComment(reason string) (op, cons, rule string, ok bool) {
+	low := strings.ToLower(reason)
+	var opPrefix string
+	for _, p := range []string{"operation:", "actual operation:", "action:"} {
+		if strings.HasPrefix(low, p) {
+			opPrefix = reason[:len(p)]
+			break
+		}
+	}
+	if opPrefix == "" {
+		return "", "", "", false
+	}
+	body := strings.TrimSpace(reason[len(opPrefix):])
+	sepIdx := -1
+	consLen := 0
+	lowBody := strings.ToLower(body)
+	for _, marker := range []string{"; consequence:", "；consequence:", "; impact:", "；impact:"} {
+		if idx := strings.Index(lowBody, marker); idx >= 0 {
+			sepIdx = idx
+			consLen = len(marker)
+			break
+		}
+	}
+	if sepIdx < 0 {
+		return "", "", "", true // labeled start missing consequence
+	}
+	op = body[:sepIdx]
+	rest := body[sepIdx+consLen:]
+	lowRest := strings.ToLower(rest)
+	ruleIdx := -1
+	ruleLen := 0
+	for _, marker := range []string{"; rule:", "；rule:", "; rules:", "；rules:"} {
+		if idx := strings.Index(lowRest, marker); idx >= 0 {
+			ruleIdx = idx
+			ruleLen = len(marker)
+			break
+		}
+	}
+	if ruleIdx < 0 {
+		return op, "", "", true
+	}
+	cons = rest[:ruleIdx]
+	rule = rest[ruleIdx+ruleLen:]
+	return op, cons, rule, true
 }
 
 func splitThreeSegments(action, reason string) Verdict {
-	parts := strings.Split(reason, "；")
+	norm := strings.ReplaceAll(reason, ";", "；")
+	parts := strings.Split(norm, "；")
 	if len(parts) < 3 {
 		return Verdict{}
 	}

@@ -1,11 +1,12 @@
-// Package native implements the PoJun-native C2 for script implants: HTTP
+// Package native implements the ARTEX-native C2 for script implants: HTTP/HTTPS
 // beacon listeners with HMAC registration and AES-GCM envelopes, task delivery
 // and result collection.
 //
 // 公开版安全边界（与内部版的差异）：
-//   - 植入体注册【不放行】：注册后写入 pending 状态，管理员（页面 / c2_session_approve
-//     工具）显式 approve 后才 online；reject 置终态并丢弃会话密钥。审批前 poll
-//     只回空任务表，不暴露任何能力。
+//   - 植入体注册默认【不放行】：注册后写入 pending 状态，管理员（页面 / c2_session_approve
+//     工具）显式 approve 后才 online（除非监听器的 AutoApproveLabSessions 或
+//     config.C2.AutoApproveLabSessions 显式开启实验环境自动放行）；reject 置终态
+//     并丢弃会话密钥。审批前 poll 只回空任务表，不暴露任何能力。
 //   - 会话密钥由 HKDF(payload secret, listener token, session id) 派生，服务端
 //     只在内存保留；重启后 implant 需重新注册（脚本植入体生命周期很短）。
 //   - 心跳过期自动置离线；离线/拒绝会话上的在途任务置 failed，不留假回执。
@@ -13,34 +14,274 @@ package native
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
+	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/c2/protocol"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 )
 
 const (
-	maxRegisterBody = 64 << 10
-	maxEnvelopeBody = protocol.MaxBody
-	maxOutput       = 4 << 20
-	sessionIdleTTL  = 10 * time.Minute
-	// maxSessionsPerListener 是单个监听器的在内存会话上限：载荷泄露时也不能无限堆内存。
-	maxSessionsPerListener = 1000
+	maxRegisterBody            = 64 << 10
+	defaultMaxOutputBytes      = 4 << 20
+	defaultSessionIdleTTLDuration = 10 * time.Minute
+	defaultSessionsPerListener = 1000
+	defaultPollSeconds         = 5
+	defaultTasksPerPoll        = 5
+	defaultSignHeader          = "X-C2-Sign"
+	defaultEnvelopeField       = "data"
 )
+
+// ListenerConfig represents parsed c2_listeners.Config JSONB overrides,
+// falling back to config.Snapshot().Config.C2 defaults when fields are unset.
+type ListenerConfig struct {
+	PollSeconds            int               `json:"poll_seconds,omitempty"`
+	JitterPct              int               `json:"jitter_pct,omitempty"`
+	SessionIdleTTL         int               `json:"session_idle_ttl,omitempty"`     // seconds
+	SessionIdleTTLMin      int               `json:"session_idle_ttl_min,omitempty"` // minutes
+	MaxSessions            int               `json:"max_sessions,omitempty"`
+	MaxOutputBytes         int               `json:"max_output_bytes,omitempty"`
+	TasksPerPoll           int               `json:"tasks_per_poll,omitempty"`
+	TLSCertPEM             string            `json:"tls_cert_pem,omitempty"`
+	TLSKeyPEM              string            `json:"tls_key_pem,omitempty"`
+	ProxyURL               string            `json:"proxy_url,omitempty"`
+	InsecureTLS            bool              `json:"insecure_tls,omitempty"`
+	AutoApproveLabSessions *bool             `json:"auto_approve_lab_sessions,omitempty"`
+	RegisterURI            string            `json:"register_uri,omitempty"`
+	PollURI                string            `json:"poll_uri,omitempty"`
+	ResultURI              string            `json:"result_uri,omitempty"`
+	Headers                map[string]string `json:"headers,omitempty"`
+	ResponseHeaders        map[string]string `json:"response_headers,omitempty"`
+	SignHeader             string            `json:"sign_header,omitempty"`
+	SessionCookie          string            `json:"session_cookie,omitempty"`
+	EnvelopeField          string            `json:"envelope_field,omitempty"`
+}
+
+type listenerConfigCamel struct {
+	PollSeconds            int               `json:"PollSeconds"`
+	JitterPct              int               `json:"JitterPct"`
+	SessionIdleTTL         json.RawMessage   `json:"SessionIdleTTL"`
+	SessionIdleTTLSec      int               `json:"session_idle_ttl_sec"`
+	MaxSessions            int               `json:"MaxSessions"`
+	MaxOutputBytes         int               `json:"MaxOutputBytes"`
+	TasksPerPoll           int               `json:"TasksPerPoll"`
+	TLSCertPEM             string            `json:"TLSCertPEM"`
+	TLSKeyPEM              string            `json:"TLSKeyPEM"`
+	ProxyURL               string            `json:"ProxyURL"`
+	InsecureTLS            bool              `json:"InsecureTLS"`
+	AutoApproveLabSessions *bool             `json:"AutoApproveLabSessions"`
+	RegisterURI            string            `json:"RegisterURI"`
+	PollURI                string            `json:"PollURI"`
+	ResultURI              string            `json:"ResultURI"`
+	Headers                map[string]string `json:"Headers"`
+	ResponseHeaders        map[string]string `json:"ResponseHeaders"`
+	SignHeader             string            `json:"SignHeader"`
+	SessionCookie          string            `json:"SessionCookie"`
+	CookieField            string            `json:"cookie_field"`
+	EnvelopeField          string            `json:"EnvelopeField"`
+	BodyField              string            `json:"body_field"`
+}
+
+func defaultSessionIdleTTL() time.Duration {
+	c2cfg := config.Snapshot().Config.C2
+	if c2cfg.SessionIdleTTLMin > 0 {
+		return time.Duration(c2cfg.SessionIdleTTLMin) * time.Minute
+	}
+	return defaultSessionIdleTTLDuration
+}
+
+// ParseListenerConfig decodes c2_listeners.Config JSONB (accepting both
+// snake_case and CamelCase keys) and fills unset fields from config.Snapshot().Config.C2.
+func ParseListenerConfig(raw json.RawMessage) ListenerConfig {
+	var cfg ListenerConfig
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed != "" && trimmed != "null" && trimmed != "{}" {
+		_ = json.Unmarshal(raw, &cfg)
+		var alt listenerConfigCamel
+		if json.Unmarshal(raw, &alt) == nil {
+			if cfg.PollSeconds <= 0 && alt.PollSeconds > 0 {
+				cfg.PollSeconds = alt.PollSeconds
+			}
+			if cfg.JitterPct <= 0 && alt.JitterPct > 0 {
+				cfg.JitterPct = alt.JitterPct
+			}
+			if cfg.SessionIdleTTL <= 0 && alt.SessionIdleTTLSec > 0 {
+				cfg.SessionIdleTTL = alt.SessionIdleTTLSec
+			}
+			if cfg.SessionIdleTTL <= 0 && len(alt.SessionIdleTTL) > 0 {
+				var secs int
+				if json.Unmarshal(alt.SessionIdleTTL, &secs) == nil && secs > 0 {
+					cfg.SessionIdleTTL = secs
+				} else {
+					var durStr string
+					if json.Unmarshal(alt.SessionIdleTTL, &durStr) == nil {
+						if d, err := time.ParseDuration(strings.TrimSpace(durStr)); err == nil && d > 0 {
+							cfg.SessionIdleTTL = int(d / time.Second)
+						}
+					}
+				}
+			}
+			if cfg.MaxSessions <= 0 && alt.MaxSessions > 0 {
+				cfg.MaxSessions = alt.MaxSessions
+			}
+			if cfg.MaxOutputBytes <= 0 && alt.MaxOutputBytes > 0 {
+				cfg.MaxOutputBytes = alt.MaxOutputBytes
+			}
+			if cfg.TasksPerPoll <= 0 && alt.TasksPerPoll > 0 {
+				cfg.TasksPerPoll = alt.TasksPerPoll
+			}
+			if cfg.TLSCertPEM == "" && alt.TLSCertPEM != "" {
+				cfg.TLSCertPEM = alt.TLSCertPEM
+			}
+			if cfg.TLSKeyPEM == "" && alt.TLSKeyPEM != "" {
+				cfg.TLSKeyPEM = alt.TLSKeyPEM
+			}
+			if cfg.ProxyURL == "" && alt.ProxyURL != "" {
+				cfg.ProxyURL = alt.ProxyURL
+			}
+			if !cfg.InsecureTLS && alt.InsecureTLS {
+				cfg.InsecureTLS = true
+			}
+			if cfg.AutoApproveLabSessions == nil && alt.AutoApproveLabSessions != nil {
+				cfg.AutoApproveLabSessions = alt.AutoApproveLabSessions
+			}
+			if cfg.RegisterURI == "" && alt.RegisterURI != "" {
+				cfg.RegisterURI = alt.RegisterURI
+			}
+			if cfg.PollURI == "" && alt.PollURI != "" {
+				cfg.PollURI = alt.PollURI
+			}
+			if cfg.ResultURI == "" && alt.ResultURI != "" {
+				cfg.ResultURI = alt.ResultURI
+			}
+			if len(cfg.Headers) == 0 && len(alt.Headers) > 0 {
+				cfg.Headers = alt.Headers
+			}
+			if len(cfg.ResponseHeaders) == 0 && len(alt.ResponseHeaders) > 0 {
+				cfg.ResponseHeaders = alt.ResponseHeaders
+			}
+			if cfg.SignHeader == "" && alt.SignHeader != "" {
+				cfg.SignHeader = alt.SignHeader
+			}
+			if cfg.SessionCookie == "" {
+				if alt.SessionCookie != "" {
+					cfg.SessionCookie = alt.SessionCookie
+				} else if alt.CookieField != "" {
+					cfg.SessionCookie = alt.CookieField
+				}
+			}
+			if cfg.EnvelopeField == "" {
+				if alt.EnvelopeField != "" {
+					cfg.EnvelopeField = alt.EnvelopeField
+				} else if alt.BodyField != "" {
+					cfg.EnvelopeField = alt.BodyField
+				}
+			}
+		}
+	}
+
+	c2cfg := config.Snapshot().Config.C2
+	if cfg.PollSeconds <= 0 {
+		if c2cfg.DefaultPollSeconds > 0 {
+			cfg.PollSeconds = c2cfg.DefaultPollSeconds
+		} else {
+			cfg.PollSeconds = defaultPollSeconds
+		}
+	}
+	if cfg.JitterPct < 0 {
+		cfg.JitterPct = 0
+	} else if cfg.JitterPct == 0 && c2cfg.DefaultJitterPct > 0 {
+		cfg.JitterPct = c2cfg.DefaultJitterPct
+	}
+	if cfg.JitterPct > 90 {
+		cfg.JitterPct = 90
+	}
+	if cfg.SessionIdleTTL <= 0 {
+		if cfg.SessionIdleTTLMin > 0 {
+			cfg.SessionIdleTTL = cfg.SessionIdleTTLMin * 60
+		} else if c2cfg.SessionIdleTTLMin > 0 {
+			cfg.SessionIdleTTL = c2cfg.SessionIdleTTLMin * 60
+		} else {
+			cfg.SessionIdleTTL = int(defaultSessionIdleTTLDuration / time.Second)
+		}
+	}
+	if cfg.MaxSessions <= 0 {
+		if c2cfg.MaxSessions > 0 {
+			cfg.MaxSessions = c2cfg.MaxSessions
+		} else {
+			cfg.MaxSessions = defaultSessionsPerListener
+		}
+	}
+	if cfg.MaxOutputBytes <= 0 {
+		if c2cfg.MaxOutputBytes > 0 {
+			cfg.MaxOutputBytes = c2cfg.MaxOutputBytes
+		} else {
+			cfg.MaxOutputBytes = defaultMaxOutputBytes
+		}
+	}
+	if cfg.TasksPerPoll <= 0 {
+		if c2cfg.TasksPerPoll > 0 {
+			cfg.TasksPerPoll = c2cfg.TasksPerPoll
+		} else {
+			cfg.TasksPerPoll = defaultTasksPerPoll
+		}
+	}
+	if cfg.AutoApproveLabSessions == nil {
+		v := c2cfg.AutoApproveLabSessions
+		cfg.AutoApproveLabSessions = &v
+	}
+	cfg.SignHeader = strings.TrimSpace(cfg.SignHeader)
+	if cfg.SignHeader == "" {
+		cfg.SignHeader = defaultSignHeader
+	}
+	cfg.EnvelopeField = strings.TrimSpace(cfg.EnvelopeField)
+	if cfg.EnvelopeField == "" {
+		cfg.EnvelopeField = defaultEnvelopeField
+	}
+	cfg.SessionCookie = strings.TrimSpace(cfg.SessionCookie)
+	cfg.ProxyURL = strings.TrimSpace(cfg.ProxyURL)
+	return cfg
+}
+
+// EffectiveIdleTTL returns the listener's session idle timeout as a time.Duration.
+func (c ListenerConfig) EffectiveIdleTTL() time.Duration {
+	if c.SessionIdleTTL > 0 {
+		return time.Duration(c.SessionIdleTTL) * time.Second
+	}
+	if c.SessionIdleTTLMin > 0 {
+		return time.Duration(c.SessionIdleTTLMin) * time.Minute
+	}
+	return defaultSessionIdleTTL()
+}
+
+// AutoApprove returns true when lab auto-approval is enabled for this listener.
+func (c ListenerConfig) AutoApprove() bool {
+	return c.AutoApproveLabSessions != nil && *c.AutoApproveLabSessions
+}
 
 type SecretResolver func(ctx context.Context, credID int64) (string, error)
 
@@ -50,7 +291,7 @@ type Manager struct {
 	resolve SecretResolver
 	guard   *protocol.ReplayGuard
 
-	mu      sync.Mutex
+	mu sync.Mutex
 	// startMu serializes listener startup: two concurrent "start" clicks used to
 	// both pass the map check and race on net.Listen; the loser surfaced a
 	// bind-in-use error although the listener was actually up.
@@ -70,6 +311,7 @@ type sessionState struct {
 	Key        []byte
 	Remote     string
 	LastSeen   time.Time
+	IdleTTL    time.Duration
 	// approved 只有内存意义：注册后 pending，管理员批准才置 true 并允许任务下发。
 	// 服务端重启后密钥丢失，植入体必须重新注册走新一轮审批。
 	approved bool
@@ -77,6 +319,7 @@ type sessionState struct {
 
 type httpListener struct {
 	row    db.C2Listener
+	cfg    ListenerConfig
 	srv    *http.Server
 	ln     net.Listener
 	done   chan struct{}
@@ -84,9 +327,14 @@ type httpListener struct {
 }
 
 func New(pg *db.DB, resolve SecretResolver) *Manager {
-	return &Manager{pg: pg, resolve: resolve, guard: protocol.NewReplayGuard(),
-		listeners: map[int64]*httpListener{}, sessions: map[string]*sessionState{},
-		sweepStop: make(chan struct{})}
+	return &Manager{
+		pg:        pg,
+		resolve:   resolve,
+		guard:     protocol.NewReplayGuard(),
+		listeners: map[int64]*httpListener{},
+		sessions:  map[string]*sessionState{},
+		sweepStop: make(chan struct{}),
+	}
 }
 
 func randomHex(n int) string {
@@ -97,8 +345,103 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// StartHTTP binds a listener and serves its beacon endpoints. Safe failure:
-// a bind error leaves the DB row untouched and returns the error.
+func resolveEndpointPath(prefix, override, defName string) string {
+	ov := strings.TrimSpace(override)
+	if ov == "" {
+		return prefix + defName
+	}
+	if strings.HasPrefix(ov, "/") {
+		cleaned := path.Clean(ov)
+		if cleaned == "/" || cleaned == "." {
+			return prefix + defName
+		}
+		return cleaned
+	}
+	trimmed := strings.TrimLeft(path.Clean("/"+ov), "/")
+	if trimmed == "" || trimmed == "." {
+		return prefix + defName
+	}
+	return prefix + trimmed
+}
+
+func buildListenerTLSConfig(row *db.C2Listener, cfg ListenerConfig) (*tls.Config, error) {
+	hasCert := strings.TrimSpace(cfg.TLSCertPEM) != ""
+	hasKey := strings.TrimSpace(cfg.TLSKeyPEM) != ""
+	if hasCert != hasKey {
+		return nil, errors.New("tls_cert_pem 与 tls_key_pem 必须同时配置")
+	}
+	if hasCert && hasKey {
+		cert, err := tls.X509KeyPair([]byte(cfg.TLSCertPEM), []byte(cfg.TLSKeyPEM))
+		if err != nil {
+			return nil, fmt.Errorf("解析监听器 TLS 证书失败: %w", err)
+		}
+		return &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		}, nil
+	}
+	if !strings.EqualFold(row.Kind, "https") {
+		return nil, nil
+	}
+	// Auto-generate an ephemeral ECDSA self-signed cert when kind=="https" and no PEM pair was supplied.
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("生成临时 TLS 密钥失败: %w", err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, fmt.Errorf("生成证书序列号失败: %w", err)
+	}
+	now := time.Now()
+	tmpl := x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "c2-listener"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	addHost := func(h string) {
+		h = strings.TrimSpace(h)
+		if h == "" || h == "0.0.0.0" || h == "::" {
+			return
+		}
+		if ip := net.ParseIP(h); ip != nil {
+			tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
+		} else {
+			tmpl.DNSNames = append(tmpl.DNSNames, h)
+		}
+	}
+	addHost("127.0.0.1")
+	addHost("::1")
+	addHost("localhost")
+	addHost(row.BindHost)
+	if u, err := url.Parse(row.BaseURL); err == nil {
+		addHost(u.Hostname())
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return nil, fmt.Errorf("签发自签名 TLS 证书失败: %w", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		return nil, fmt.Errorf("编码 TLS 私钥失败: %w", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("加载自签名 TLS 证书失败: %w", err)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}, nil
+}
+
+// StartHTTP binds an HTTP or HTTPS listener and serves its beacon endpoints.
+// Safe failure: a bind or config error leaves the DB row untouched and returns the error.
 func (m *Manager) StartHTTP(ctx context.Context, listenerID int64) error {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
@@ -106,8 +449,9 @@ func (m *Manager) StartHTTP(ctx context.Context, listenerID int64) error {
 	if err != nil || row == nil {
 		return fmt.Errorf("监听器不存在")
 	}
-	if row.Kind != "http" {
-		return fmt.Errorf("监听器 %d 不是 HTTP 类型", listenerID)
+	kind := strings.ToLower(strings.TrimSpace(row.Kind))
+	if kind != "http" && kind != "https" {
+		return fmt.Errorf("监听器 %d 不是 HTTP/HTTPS 类型", listenerID)
 	}
 	m.mu.Lock()
 	_, exists := m.listeners[listenerID]
@@ -117,26 +461,50 @@ func (m *Manager) StartHTTP(ctx context.Context, listenerID int64) error {
 		_ = m.pg.SetC2ListenerStatus(listenerID, "running")
 		return nil
 	}
+	cfg := ParseListenerConfig(row.Config)
+	tlsCfg, err := buildListenerTLSConfig(row, cfg)
+	if err != nil {
+		return err
+	}
 	addr := net.JoinHostPort(row.BindHost, strconv.Itoa(row.Port))
-	ln, err := net.Listen("tcp", addr)
+	rawLn, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("监听 %s 失败: %w", addr, err)
 	}
-	mux := http.NewServeMux()
+	ln := rawLn
+	if tlsCfg != nil {
+		ln = tls.NewListener(rawLn, tlsCfg)
+	}
+
 	prefix := "/c2/" + row.PathToken + "/"
-	mux.HandleFunc(prefix+"register", m.handleRegister(row))
-	mux.HandleFunc(prefix+"poll", m.handlePoll(row))
-	mux.HandleFunc(prefix+"result", m.handleResult(row))
+	regPath := resolveEndpointPath(prefix, cfg.RegisterURI, "register")
+	pollPath := resolveEndpointPath(prefix, cfg.PollURI, "poll")
+	resPath := resolveEndpointPath(prefix, cfg.ResultURI, "result")
+
+	maxBody := m.maxEnvelopeBody(cfg)
+	mux := http.NewServeMux()
+	mux.HandleFunc(regPath, m.handleRegister(row, cfg))
+	mux.HandleFunc(pollPath, m.handlePoll(row, cfg, maxBody))
+	mux.HandleFunc(resPath, m.handleResult(row, cfg, maxBody))
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 只接受本监听器路径；其他路径一律 404，避免指纹与误路由。
-		if !strings.HasPrefix(r.URL.Path, prefix) {
+		// 只接受本监听器配置的端点路径；其他路径一律 404，避免指纹与误路由。
+		switch r.URL.Path {
+		case regPath, pollPath, resPath:
+		default:
 			http.NotFound(w, r)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxEnvelopeBody)
+		if len(cfg.ResponseHeaders) > 0 {
+			for k, v := range cfg.ResponseHeaders {
+				if strings.TrimSpace(k) != "" {
+					w.Header().Set(k, v)
+				}
+			}
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 		mux.ServeHTTP(w, r)
 	}), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second}
-	hl := &httpListener{row: *row, srv: srv, ln: ln, done: make(chan struct{})}
+	hl := &httpListener{row: *row, cfg: cfg, srv: srv, ln: ln, done: make(chan struct{})}
 	m.mu.Lock()
 	m.listeners[listenerID] = hl
 	m.mu.Unlock()
@@ -147,7 +515,11 @@ func (m *Manager) StartHTTP(ctx context.Context, listenerID int64) error {
 		log.Printf("[c2] 重置监听器 %d 旧会话状态失败: %v", listenerID, err)
 	}
 	_ = m.pg.SetC2ListenerStatus(listenerID, "running")
-	m.event(listenerID, 0, "info", "listener", "HTTP 监听器已启动: "+addr)
+	protoLabel := "HTTP"
+	if tlsCfg != nil {
+		protoLabel = "HTTPS"
+	}
+	m.event(listenerID, 0, "info", "listener", protoLabel+" 监听器已启动: "+addr)
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
@@ -159,12 +531,26 @@ func (m *Manager) StartHTTP(ctx context.Context, listenerID int64) error {
 		}
 		m.mu.Unlock()
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("[c2] HTTP listener %d 退出: %v", listenerID, err)
+			log.Printf("[c2] %s listener %d 退出: %v", protoLabel, listenerID, err)
 			_ = m.pg.SetC2ListenerStatus(listenerID, "error")
-			m.event(listenerID, 0, "error", "listener", "HTTP 监听器退出: "+err.Error())
+			m.event(listenerID, 0, "error", "listener", protoLabel+" 监听器退出: "+err.Error())
 		}
 	}()
 	return nil
+}
+
+func (m *Manager) maxEnvelopeBody(cfg ListenerConfig) int64 {
+	maxBody := m.guard.Config().MaxBody
+	if cfg.MaxOutputBytes > 0 {
+		needed := int64(cfg.MaxOutputBytes)*4/3 + (64 << 10)
+		if needed > maxBody {
+			maxBody = needed
+		}
+	}
+	if maxBody < maxRegisterBody {
+		maxBody = maxRegisterBody
+	}
+	return maxBody
 }
 
 // StopHTTP closes one listener and marks its sessions offline.
@@ -184,10 +570,12 @@ func (m *Manager) StopHTTP(ctx context.Context, listenerID int64) error {
 		_ = hl.srv.Close()
 	}
 	_ = m.pg.SetC2ListenerStatus(listenerID, "stopped")
+	m.mu.Lock()
 	for _, sid := range dead {
 		// 会话密钥已丢弃，重放游标也必须一起清掉；否则 seqs 会随注册次数只增不减。
 		m.guard.ForgetSession(sid)
 	}
+	m.mu.Unlock()
 	_, err := m.pg.Exec(`UPDATE c2_sessions SET status='offline' WHERE listener_id=$1 AND status IN ('online','pending')`, listenerID)
 	// 会话已经不可用，挂在它上面的 pending/delivered 任务永远不会再有结果；
 	// 不置终态会让 UI 一直显示「待下发/已下发」，也挡住任务列表的清理。
@@ -221,7 +609,8 @@ func (m *Manager) ResumeRunning(ctx context.Context) {
 	for _, l := range rows {
 		// error 也要重试：上一次启动时旧进程可能还占着端口，绑定失败会留下
 		// error；只在 status==running 时恢复会让监听器永久停摆，必须人工重启。
-		if l.Kind == "http" && (l.Status == "running" || l.Status == "error") {
+		kind := strings.ToLower(strings.TrimSpace(l.Kind))
+		if (kind == "http" || kind == "https") && (l.Status == "running" || l.Status == "error") {
 			if err := m.StartHTTP(ctx, l.ID); err != nil {
 				log.Printf("[c2] 恢复监听器 %d 失败: %v", l.ID, err)
 				_ = m.pg.SetC2ListenerStatus(l.ID, "error")
@@ -243,23 +632,75 @@ func (m *Manager) SweepStaleSessions() int64 {
 	}
 	// 先清内存：密钥/游标不能只靠「下次注册」才回收，否则进程长时间运行会一直涨。
 	m.pruneStaleSessions()
-	res, err := m.pg.Exec(
-		`UPDATE c2_sessions SET status='offline' WHERE status IN ('online','pending') AND last_seen < now() - make_interval(secs => $1)`,
-		int(sessionIdleTTL.Seconds()))
-	if err != nil {
-		log.Printf("[c2] 过期会话置离线失败: %v", err)
-		return 0
+
+	customTTLs := map[int64]int{}
+	m.mu.Lock()
+	for lid, hl := range m.listeners {
+		if hl != nil {
+			customTTLs[lid] = int(hl.cfg.EffectiveIdleTTL().Seconds())
+		}
 	}
-	// 过期会话上的在途任务不可能再有结果，一并置失败（幂等）。
-	_, _ = m.pg.Exec(`UPDATE c2_tasks SET status='failed', error='会话心跳超时，任务未完成', finished_at=now()
+	m.mu.Unlock()
+
+	var total int64
+	defaultSecs := int(defaultSessionIdleTTL().Seconds())
+	for lid, secs := range customTTLs {
+		if secs <= 0 || secs == defaultSecs {
+			delete(customTTLs, lid)
+			continue
+		}
+		res, err := m.pg.Exec(
+			`UPDATE c2_sessions SET status='offline' WHERE listener_id=$1 AND status IN ('online','pending') AND last_seen < now() - make_interval(secs => $2)`,
+			lid, secs)
+		if err != nil {
+			log.Printf("[c2] 监听器 %d 过期会话置离线失败: %v", lid, err)
+			continue
+		}
+		_, _ = m.pg.Exec(`UPDATE c2_tasks SET status='failed', error='会话心跳超时，任务未完成', finished_at=now()
+WHERE status IN ('pending','delivered') AND session_id IN (
+  SELECT id FROM c2_sessions WHERE listener_id=$1 AND status='offline' AND last_seen < now() - make_interval(secs => $2))`,
+			lid, secs)
+		if n, err := res.RowsAffected(); err == nil {
+			total += n
+		}
+	}
+
+	var excluded []int64
+	for lid := range customTTLs {
+		excluded = append(excluded, lid)
+	}
+	var resErr error
+	var n int64
+	if len(excluded) == 0 {
+		res, err := m.pg.Exec(
+			`UPDATE c2_sessions SET status='offline' WHERE status IN ('online','pending') AND last_seen < now() - make_interval(secs => $1)`,
+			defaultSecs)
+		resErr = err
+		if err == nil {
+			n, _ = res.RowsAffected()
+			_, _ = m.pg.Exec(`UPDATE c2_tasks SET status='failed', error='会话心跳超时，任务未完成', finished_at=now()
 WHERE status IN ('pending','delivered') AND session_id IN (
   SELECT id FROM c2_sessions WHERE status='offline' AND last_seen < now() - make_interval(secs => $1))`,
-		int(sessionIdleTTL.Seconds()))
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0
+				defaultSecs)
+		}
+	} else {
+		res, err := m.pg.Exec(
+			`UPDATE c2_sessions SET status='offline' WHERE NOT (listener_id = ANY($1)) AND status IN ('online','pending') AND last_seen < now() - make_interval(secs => $2)`,
+			excluded, defaultSecs)
+		resErr = err
+		if err == nil {
+			n, _ = res.RowsAffected()
+			_, _ = m.pg.Exec(`UPDATE c2_tasks SET status='failed', error='会话心跳超时，任务未完成', finished_at=now()
+WHERE status IN ('pending','delivered') AND session_id IN (
+  SELECT id FROM c2_sessions WHERE NOT (listener_id = ANY($1)) AND status='offline' AND last_seen < now() - make_interval(secs => $2))`,
+				excluded, defaultSecs)
+		}
 	}
-	return n
+	if resErr != nil {
+		log.Printf("[c2] 过期会话置离线失败: %v", resErr)
+		return total
+	}
+	return total + n
 }
 
 // pruneStaleSessions drops expired in-memory sessions and their replay cursors.
@@ -267,7 +708,11 @@ func (m *Manager) pruneStaleSessions() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for sid, st := range m.sessions {
-		if time.Since(st.LastSeen) >= sessionIdleTTL {
+		ttl := st.IdleTTL
+		if ttl <= 0 {
+			ttl = defaultSessionIdleTTL()
+		}
+		if time.Since(st.LastSeen) >= ttl {
 			delete(m.sessions, sid)
 			m.guard.ForgetSession(sid)
 		}
@@ -295,20 +740,41 @@ func (m *Manager) startStaleSweeper() {
 }
 
 // ApproveSession flips a pending session to online (审批放行). The in-memory key
-// must still exist — a process restart throws keys away, and approving a session
-// whose key is gone would hand out a 「已批准」 receipt that can never work.
+// must still exist and not have exceeded sessionIdleTTL — a process restart throws
+// keys away, and approving an expired/missing session would hand out a 「已批准」
+// receipt that can never work.
 func (m *Manager) ApproveSession(ctx context.Context, sessionDBID int64) error {
 	m.mu.Lock()
+	var matchedSID string
 	var st *sessionState
-	for _, cand := range m.sessions {
+	for sid, cand := range m.sessions {
 		if cand.DBID == sessionDBID {
+			matchedSID = sid
 			st = cand
 			break
+		}
+	}
+	var expired bool
+	if st != nil {
+		ttl := st.IdleTTL
+		if ttl <= 0 {
+			ttl = defaultSessionIdleTTL()
+		}
+		if time.Since(st.LastSeen) >= ttl {
+			expired = true
+			delete(m.sessions, matchedSID)
+			m.guard.ForgetSession(matchedSID)
 		}
 	}
 	m.mu.Unlock()
 	if st == nil {
 		return errors.New("会话密钥不在内存（服务端可能已重启或会话已过期），请等待植入体重新注册后再审批")
+	}
+	if expired {
+		if m.pg != nil {
+			_, _ = m.pg.Exec(`UPDATE c2_sessions SET status='offline' WHERE id=$1 AND status='pending'`, sessionDBID)
+		}
+		return errors.New("会话已超过心跳 TTL（已过期置离线），请等待植入体重新注册后再审批")
 	}
 	listenerID, who, err := m.pg.ApproveC2Session(sessionDBID)
 	if err != nil {
@@ -345,10 +811,10 @@ func (m *Manager) RejectSession(ctx context.Context, sessionDBID int64) error {
 			break
 		}
 	}
-	m.mu.Unlock()
 	if sid != "" {
 		m.guard.ForgetSession(sid)
 	}
+	m.mu.Unlock()
 	m.event(listenerID, sessionDBID, "warn", "approval",
 		fmt.Sprintf("会话 #%d (%s) 已拒绝（终态）", sessionDBID, host))
 	return nil
@@ -370,7 +836,9 @@ func tokenHash(tok string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (m *Manager) handleRegister(listener *db.C2Listener) http.HandlerFunc {
+func (m *Manager) handleRegister(listener *db.C2Listener, cfg ListenerConfig) http.HandlerFunc {
+	idleTTL := cfg.EffectiveIdleTTL()
+	autoApprove := cfg.AutoApprove()
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -386,7 +854,7 @@ func (m *Manager) handleRegister(listener *db.C2Listener) http.HandlerFunc {
 			http.Error(w, "bad json", http.StatusBadRequest)
 			return
 		}
-		if err := protocol.CheckTS(req.TS); err != nil {
+		if err := m.guard.CheckTS(req.TS); err != nil {
 			http.Error(w, "stale", http.StatusUnauthorized)
 			return
 		}
@@ -404,7 +872,11 @@ func (m *Manager) handleRegister(listener *db.C2Listener) http.HandlerFunc {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		if !protocol.VerifySign([]byte(secret), body, r.Header.Get("X-C2-Sign")) {
+		sig := r.Header.Get(cfg.SignHeader)
+		if sig == "" && !strings.EqualFold(cfg.SignHeader, defaultSignHeader) {
+			sig = r.Header.Get(defaultSignHeader)
+		}
+		if !protocol.VerifySign([]byte(secret), body, sig) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -412,7 +884,11 @@ func (m *Manager) handleRegister(listener *db.C2Listener) http.HandlerFunc {
 		m.mu.Lock()
 		live := 0
 		for sid, st := range m.sessions {
-			if time.Since(st.LastSeen) >= sessionIdleTTL {
+			stTTL := st.IdleTTL
+			if stTTL <= 0 {
+				stTTL = idleTTL
+			}
+			if time.Since(st.LastSeen) >= stTTL {
 				delete(m.sessions, sid)
 				m.guard.ForgetSession(sid)
 				continue
@@ -421,7 +897,7 @@ func (m *Manager) handleRegister(listener *db.C2Listener) http.HandlerFunc {
 				live++
 			}
 		}
-		if live >= maxSessionsPerListener {
+		if live >= cfg.MaxSessions {
 			m.mu.Unlock()
 			http.Error(w, "too many sessions", http.StatusTooManyRequests)
 			return
@@ -438,30 +914,82 @@ func (m *Manager) handleRegister(listener *db.C2Listener) http.HandlerFunc {
 			http.Error(w, "internal", http.StatusInternalServerError)
 			return
 		}
-		// 公开版审批边界：注册只落 pending 行 + 事件，不自动放行。植入体侧拿到
-		// session_id 后照常 poll；审批前 poll 永远拿到空任务表（无能力暴露）。
+		status := "pending"
+		if autoApprove {
+			status = "online"
+		}
 		sess := db.C2Session{ListenerID: listener.ID, SessionID: sessionID, Host: req.Host,
 			Username: req.Username, OS: req.OS, Arch: req.Arch, PID: req.PID,
-			RemoteAddr: remoteHost(r), Status: "pending"}
+			RemoteAddr: remoteHost(r), Status: status}
 		if err := m.pg.UpsertC2Session(&sess); err != nil {
 			log.Printf("[c2] 写入会话失败: %v", err)
 			http.Error(w, "internal", http.StatusInternalServerError)
 			return
 		}
 		m.mu.Lock()
-		m.sessions[sessionID] = &sessionState{DBID: sess.ID, ListenerID: listener.ID, Key: key,
-			Remote: remoteHost(r), LastSeen: time.Now(), approved: false}
+		m.sessions[sessionID] = &sessionState{
+			DBID:       sess.ID,
+			ListenerID: listener.ID,
+			Key:        key,
+			Remote:     remoteHost(r),
+			LastSeen:   time.Now(),
+			IdleTTL:    idleTTL,
+			approved:   autoApprove,
+		}
 		m.mu.Unlock()
-		m.event(listener.ID, sess.ID, "warn", "session",
-			fmt.Sprintf("植入体注册待审批 #%d %s@%s (%s/%s)", sess.ID, req.Username, req.Host, req.OS, req.Arch))
-		writeJSON(w, map[string]any{"session_id": sessionID, "poll_seconds": 5,
-			"server_ts": time.Now().Unix()})
+		if autoApprove {
+			m.event(listener.ID, sess.ID, "info", "approval",
+				fmt.Sprintf("实验环境自动放行会话 #%d %s@%s (%s/%s)", sess.ID, req.Username, req.Host, req.OS, req.Arch))
+		} else {
+			m.event(listener.ID, sess.ID, "warn", "session",
+				fmt.Sprintf("植入体注册待审批 #%d %s@%s (%s/%s)", sess.ID, req.Username, req.Host, req.OS, req.Arch))
+		}
+		writeJSON(w, map[string]any{
+			"session_id":   sessionID,
+			"poll_seconds": cfg.PollSeconds,
+			"jitter_pct":   cfg.JitterPct,
+			"server_ts":    time.Now().Unix(),
+		})
 	}
 }
 
 type envelope struct {
 	TS  int64 `json:"ts"`
 	Seq int64 `json:"seq"`
+}
+
+func extractSID(r *http.Request, cfg ListenerConfig) string {
+	if cfg.SessionCookie != "" {
+		if c, err := r.Cookie(cfg.SessionCookie); err == nil && strings.TrimSpace(c.Value) != "" {
+			return strings.TrimSpace(c.Value)
+		}
+	}
+	return r.URL.Query().Get("sid")
+}
+
+func extractEnvelopeField(body []byte, field string) (string, bool) {
+	if field == "" {
+		field = defaultEnvelopeField
+	}
+	if field == defaultEnvelopeField {
+		var enc struct {
+			Data string `json:"data"`
+		}
+		if json.Unmarshal(body, &enc) != nil {
+			return "", false
+		}
+		return enc.Data, true
+	}
+	var m map[string]any
+	if json.Unmarshal(body, &m) != nil {
+		return "", false
+	}
+	v, ok := m[field]
+	if !ok {
+		return "", false
+	}
+	s, ok := v.(string)
+	return s, ok
 }
 
 func (m *Manager) sessionFor(listenerID int64, sid string) (*sessionState, bool) {
@@ -471,7 +999,11 @@ func (m *Manager) sessionFor(listenerID int64, sid string) (*sessionState, bool)
 	if !ok || s.ListenerID != listenerID {
 		return nil, false
 	}
-	if time.Since(s.LastSeen) > sessionIdleTTL {
+	ttl := s.IdleTTL
+	if ttl <= 0 {
+		ttl = defaultSessionIdleTTL()
+	}
+	if time.Since(s.LastSeen) > ttl {
 		delete(m.sessions, sid)
 		m.guard.ForgetSession(sid)
 		return nil, false
@@ -490,37 +1022,37 @@ func (m *Manager) touchSession(sid string, s *sessionState) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) handlePoll(listener *db.C2Listener) http.HandlerFunc {
+func (m *Manager) handlePoll(listener *db.C2Listener, cfg ListenerConfig, maxBody int64) http.HandlerFunc {
+	envField := cfg.EnvelopeField
+	tasksPerPoll := cfg.TasksPerPoll
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		sid := r.URL.Query().Get("sid")
+		sid := extractSID(r, cfg)
 		s, ok := m.sessionFor(listener.ID, sid)
 		if !ok {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, maxEnvelopeBody))
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
 		if err != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
-		var enc struct {
-			Data string `json:"data"`
-		}
-		if json.Unmarshal(body, &enc) != nil {
+		sealedIn, ok := extractEnvelopeField(body, envField)
+		if !ok {
 			http.Error(w, "bad envelope", http.StatusBadRequest)
 			return
 		}
-		pt, err := protocol.Open(s.Key, enc.Data)
+		pt, err := protocol.Open(s.Key, sealedIn)
 		if err != nil {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		var env envelope
-		if json.Unmarshal(pt, &env) != nil || protocol.CheckTS(env.TS) != nil {
+		if json.Unmarshal(pt, &env) != nil || m.guard.CheckTS(env.TS) != nil {
 			http.Error(w, "stale", http.StatusUnauthorized)
 			return
 		}
@@ -542,11 +1074,11 @@ func (m *Manager) handlePoll(listener *db.C2Listener) http.HandlerFunc {
 				http.Error(w, "internal", http.StatusInternalServerError)
 				return
 			}
-			writeJSON(w, map[string]any{"data": sealed})
+			writeJSON(w, map[string]any{envField: sealed})
 			return
 		}
 		_ = m.pg.TouchC2Session(s.DBID, s.Remote, "online")
-		tasks, err := m.pg.TakePendingC2Tasks(s.DBID, 5)
+		tasks, err := m.pg.TakePendingC2Tasks(s.DBID, tasksPerPoll)
 		if err != nil {
 			http.Error(w, "internal", http.StatusInternalServerError)
 			return
@@ -565,7 +1097,7 @@ func (m *Manager) handlePoll(listener *db.C2Listener) http.HandlerFunc {
 			http.Error(w, "internal", http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, map[string]any{"data": sealed})
+		writeJSON(w, map[string]any{envField: sealed})
 	}
 }
 
@@ -577,43 +1109,72 @@ type resultPayload struct {
 	Truncated bool   `json:"truncated"`
 }
 
-func (m *Manager) handleResult(listener *db.C2Listener) http.HandlerFunc {
+func normalizeResultStatus(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "", "done":
+		return "done", true
+	case "failed", "error":
+		return "failed", true
+	default:
+		return "", false
+	}
+}
+
+// truncateUTF8Bytes trims s to at most maxBytes without splitting a multi-byte UTF-8 rune.
+func truncateUTF8Bytes(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s, false
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.ToValidUTF8(s[:cut], "\uFFFD"), true
+}
+
+func (m *Manager) handleResult(listener *db.C2Listener, cfg ListenerConfig, maxBody int64) http.HandlerFunc {
+	envField := cfg.EnvelopeField
+	maxOutput := cfg.MaxOutputBytes
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		sid := r.URL.Query().Get("sid")
+		sid := extractSID(r, cfg)
 		s, ok := m.sessionFor(listener.ID, sid)
 		if !ok {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, maxEnvelopeBody))
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
 		if err != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
-		var enc struct {
-			Data string `json:"data"`
-		}
-		if json.Unmarshal(body, &enc) != nil {
+		sealedIn, ok := extractEnvelopeField(body, envField)
+		if !ok {
 			http.Error(w, "bad envelope", http.StatusBadRequest)
 			return
 		}
-		pt, err := protocol.Open(s.Key, enc.Data)
+		pt, err := protocol.Open(s.Key, sealedIn)
 		if err != nil {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		var env envelope
-		if json.Unmarshal(pt, &env) != nil || protocol.CheckTS(env.TS) != nil {
+		if json.Unmarshal(pt, &env) != nil || m.guard.CheckTS(env.TS) != nil {
 			http.Error(w, "stale", http.StatusUnauthorized)
 			return
 		}
 		var res resultPayload
 		if json.Unmarshal(pt, &res) != nil || res.TaskID <= 0 {
 			http.Error(w, "bad result", http.StatusBadRequest)
+			return
+		}
+		normStatus, validStatus := normalizeResultStatus(res.Status)
+		if !validStatus {
+			http.Error(w, "bad status", http.StatusBadRequest)
 			return
 		}
 		if !m.envelopeSeqOK(s, sid, env.Seq) {
@@ -627,12 +1188,9 @@ func (m *Manager) handleResult(listener *db.C2Listener) http.HandlerFunc {
 		}
 		m.touchSession(sid, s)
 		_ = m.pg.TouchC2Session(s.DBID, s.Remote, "online")
-		out, truncated := res.Output, res.Truncated
-		if len(out) > maxOutput {
-			out = out[:maxOutput]
-			truncated = true
-		}
-		if err := m.pg.CompleteC2TaskForSession(s.DBID, res.TaskID, res.Status, out, res.Error, truncated); err != nil {
+		out, cut := truncateUTF8Bytes(res.Output, maxOutput)
+		truncated := res.Truncated || cut
+		if err := m.pg.CompleteC2TaskForSession(s.DBID, res.TaskID, normStatus, out, res.Error, truncated); err != nil {
 			if errors.Is(err, db.ErrC2TaskNotOpen) {
 				http.Error(w, "task closed", http.StatusConflict)
 				return
@@ -688,10 +1246,11 @@ func (m *Manager) EnqueueTask(ctx context.Context, sessionDBID int64, command, a
 
 func firstLine(s string, n int) string {
 	s = strings.ReplaceAll(s, "\n", " ")
-	if len(s) <= n {
+	runes := []rune(s)
+	if len(runes) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return string(runes[:n]) + "…"
 }
 
 func (m *Manager) event(listenerID, sessionID int64, level, category, msg string) {

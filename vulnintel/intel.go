@@ -57,12 +57,18 @@ func (s *Store) UpsertCVE(ctx context.Context, c CVE) error {
 	}
 	criteria := marshalJSONB(c.Criteria)
 	refs := marshalJSONB(c.Refs)
-	cwes := marshalTextArray(c.Cwes)
+	cwes := marshalTextArray(dedupStrings(c.Cwes))
 	rangesByCriteria := map[string][]CPERange{}
 	for _, r := range c.Ranges {
 		rangesByCriteria[r.Criteria] = append(rangesByCriteria[r.Criteria], r)
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO vuln_cves
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin cve tx %s: %w", c.ID, err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO vuln_cves
 		(cve_id, source, title, description, severity, cvss_score, cvss_vector,
 		 published_at, modified_at, cpe_criteria, refs, cwes, synced_at)
 		VALUES ($1,'nvd',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text[],now())
@@ -80,7 +86,7 @@ func (s *Store) UpsertCVE(ctx context.Context, c CVE) error {
 		nullTime(c.Published), nullTime(c.Modified), criteria, refs, cwes); err != nil {
 		return fmt.Errorf("upsert vuln_cves %s: %w", c.ID, err)
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM vuln_cpe_products WHERE cve_id=$1`, c.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM vuln_cpe_products WHERE cve_id=$1`, c.ID); err != nil {
 		return fmt.Errorf("clear cpe index %s: %w", c.ID, err)
 	}
 	seen := map[string][]CPERange{}
@@ -128,7 +134,7 @@ func (s *Store) UpsertCVE(ctx context.Context, c CVE) error {
 				rangesJSON = string(rb)
 			}
 		}
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO vuln_cpe_products
+		if _, err := tx.ExecContext(ctx, `INSERT INTO vuln_cpe_products
 			(cve_id, vendor, product, version_start_incl, version_start_excl, version_end_incl, version_end_excl, ranges_json)
 			VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),NULLIF($7,''),$8::jsonb)
 			ON CONFLICT (cve_id, vendor, product) DO UPDATE SET
@@ -141,7 +147,29 @@ func (s *Store) UpsertCVE(ctx context.Context, c CVE) error {
 			return fmt.Errorf("index cpe %s: %w", c.ID, err)
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit cve %s: %w", c.ID, err)
+	}
 	return nil
+}
+
+func dedupStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }
 
 // MarkKEV sets the in-the-wild exploitation flag. Rows unknown to the NVD sync
@@ -213,6 +241,25 @@ type VulnHit struct {
 	Cwes []string `json:"cwes,omitempty"`
 }
 
+func escapeLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
+func buildProductLikePattern(raw string) string {
+	p := strings.ToLower(strings.TrimSpace(raw))
+	if strings.Contains(p, "%") {
+		// Caller explicitly supplied % wildcard; still escape \ and _ so
+		// underscore-separated CPE product names like core_bundle match literally.
+		p = strings.ReplaceAll(p, `\`, `\\`)
+		p = strings.ReplaceAll(p, `_`, `\_`)
+		return p
+	}
+	return "%" + escapeLike(p) + "%"
+}
+
 // SearchVulns 按组件名（可带厂商限定）检索已知漏洞。product 匹配 CPE product
 // 段（大小写不敏感，支持 % 通配交给 ILIKE）；KEV 优先、分数次之。
 func (s *Store) SearchVulns(ctx context.Context, vendor, product, version string, limit int) ([]VulnHit, error) {
@@ -223,13 +270,13 @@ func (s *Store) SearchVulns(ctx context.Context, vendor, product, version string
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
-	pattern := strings.ToLower(product)
-	if !strings.ContainsAny(pattern, "%_") {
-		pattern = "%" + pattern + "%"
-	}
+	pattern := buildProductLikePattern(product)
+	vendorEsc := escapeLike(strings.TrimSpace(vendor))
+	version = strings.TrimSpace(version)
+	versionEsc := escapeLike(version)
 	// Fixed placeholders: optional filters are always passed (empty = no filter).
 	// Conditionally appended $N breaks PostgreSQL when the numbers skip a slot.
-	args := []any{pattern, strings.TrimSpace(vendor), strings.TrimSpace(version), limit}
+	args := []any{pattern, vendorEsc, versionEsc, limit}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT c.cve_id, c.severity, c.cvss_score, c.kev, COALESCE(c.published_at::text,''),
        COALESCE(c.title,''), c.kev_date_added IS NOT NULL AS kev_row,
@@ -237,31 +284,33 @@ SELECT c.cve_id, c.severity, c.cvss_score, c.kev, COALESCE(c.published_at::text,
        c.epss, c.epss_percentile, COALESCE(to_char(c.epss_date,'YYYY-MM-DD'),''),
        COALESCE((
          SELECT string_agg(DISTINCT p.vendor || '/' || p.product, ', ')
-         FROM vuln_cpe_products p WHERE p.cve_id = c.cve_id AND p.product ILIKE $1
+         FROM vuln_cpe_products p WHERE p.cve_id = c.cve_id AND p.product ILIKE $1 ESCAPE '\'
        ), '') AS matched,
        MIN(p.product) AS hit_product,
-       c.source
+       c.source,
+       CASE WHEN $3 <> '' THEN COALESCE(c.cpe_criteria::text, '[]') ELSE '[]' END AS raw_criteria
 FROM vuln_cves c
-JOIN vuln_cpe_products p ON p.cve_id = c.cve_id AND p.product ILIKE $1
-                        AND ($2 = '' OR p.vendor ILIKE '%' || $2 || '%')
+JOIN vuln_cpe_products p ON p.cve_id = c.cve_id AND p.product ILIKE $1 ESCAPE '\'
+                        AND ($2 = '' OR p.vendor ILIKE '%' || $2 || '%' ESCAPE '\')
 GROUP BY c.id
 ORDER BY c.kev DESC,
          COALESCE(c.epss,0) DESC,
-         (CASE WHEN $3 <> '' AND c.cpe_criteria::text LIKE '%' || $3 || '%' THEN 1 ELSE 0 END) DESC,
+         (CASE WHEN $3 <> '' AND c.cpe_criteria::text LIKE '%' || $3 || '%' ESCAPE '\' THEN 1 ELSE 0 END) DESC,
          c.cvss_score DESC NULLS LAST, c.published_at DESC
 LIMIT $4`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search vulns: %w", err)
 	}
 	defer rows.Close()
-	version = strings.TrimSpace(version)
 	out := []VulnHit{}
+	hitProducts := make([]string, 0, 16)
+	cveIDs := make([]string, 0, 16)
 	for rows.Next() {
 		var h VulnHit
 		var kevRow bool
-		var matched, hitProduct, cwesJSON string
+		var matched, hitProduct, cwesJSON, rawCriteria string
 		if err := rows.Scan(&h.CVEID, &h.Severity, &h.Score, &h.KEV, &h.Published, &h.Title, &kevRow, &cwesJSON,
-			&h.EPSS, &h.EPSSPercentile, &h.EPSSDate, &matched, &hitProduct, &h.Source); err != nil {
+			&h.EPSS, &h.EPSSPercentile, &h.EPSSDate, &matched, &hitProduct, &h.Source, &rawCriteria); err != nil {
 			return nil, err
 		}
 		h.Cwes = unmarshalStringArray([]byte(cwesJSON))
@@ -271,26 +320,65 @@ LIMIT $4`, args...)
 		if matched != "" {
 			h.Matched = strings.Split(matched, ", ")
 		}
-		if version != "" && s.criteriaContains(ctx, h.CVEID, version) {
+		if version != "" && criteriaSliceContains([]byte(rawCriteria), version) {
 			h.VersionSeen = true
 		}
-		if version != "" {
-			if in, comparable := s.VersionInRange(ctx, h.CVEID, hitProduct, version); comparable {
-				h.VersionInRange = &in
+		out = append(out, h)
+		hitProducts = append(hitProducts, hitProduct)
+		cveIDs = append(cveIDs, h.CVEID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if version != "" && len(out) > 0 {
+		rangeMap := s.batchLoadProductRanges(ctx, cveIDs)
+		for i := range out {
+			key := strings.ToUpper(strings.TrimSpace(out[i].CVEID)) + "\x00" + strings.ToLower(strings.TrimSpace(hitProducts[i]))
+			if rowsForProd := rangeMap[key]; len(rowsForProd) > 0 {
+				if in, comp := evalStoredRanges(rowsForProd, version); comp {
+					out[i].VersionInRange = &in
+				}
 			}
 		}
-		out = append(out, h)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
-// criteriaContains reads the stored criteria array and reports whether the
-// version string appears as an exact CPE field. Deliberately exact-token
-// semantics (e.g. "2.4.49" matching the version slot) — precision filtering is
-// the LLM's job on the returned criteria; this only boosts ordering.
-func (s *Store) criteriaContains(ctx context.Context, cveID, version string) bool {
-	var raw []byte
-	if err := s.db.QueryRowContext(ctx, `SELECT cpe_criteria FROM vuln_cves WHERE cve_id=$1`, cveID).Scan(&raw); err != nil || len(raw) == 0 {
+type storedRangeRow struct {
+	si, se, ei, ee *string
+	rawRanges      string
+}
+
+func (s *Store) batchLoadProductRanges(ctx context.Context, cveIDs []string) map[string][]storedRangeRow {
+	out := map[string][]storedRangeRow{}
+	if len(cveIDs) == 0 || s == nil || s.db == nil {
+		return out
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT cve_id, product, version_start_incl, version_start_excl,
+		version_end_incl, version_end_excl, COALESCE(ranges_json::text, '')
+		FROM vuln_cpe_products
+		WHERE cve_id = ANY($1::text[])
+		  AND (version_start_incl IS NOT NULL OR version_start_excl IS NOT NULL
+		    OR version_end_incl IS NOT NULL OR version_end_excl IS NOT NULL OR ranges_json IS NOT NULL)`,
+		marshalTextArray(dedupStrings(cveIDs)))
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cveID, prod string
+		var r storedRangeRow
+		if err := rows.Scan(&cveID, &prod, &r.si, &r.se, &r.ei, &r.ee, &r.rawRanges); err != nil {
+			continue
+		}
+		key := strings.ToUpper(strings.TrimSpace(cveID)) + "\x00" + strings.ToLower(strings.TrimSpace(prod))
+		out[key] = append(out[key], r)
+	}
+	return out
+}
+
+func criteriaSliceContains(raw []byte, version string) bool {
+	if len(raw) == 0 || version == "" {
 		return false
 	}
 	var items []string
@@ -305,6 +393,18 @@ func (s *Store) criteriaContains(ctx context.Context, cveID, version string) boo
 		}
 	}
 	return false
+}
+
+// criteriaContains reads the stored criteria array and reports whether the
+// version string appears as an exact CPE field. Deliberately exact-token
+// semantics (e.g. "2.4.49" matching the version slot) — precision filtering is
+// the LLM's job on the returned criteria; this only boosts ordering.
+func (s *Store) criteriaContains(ctx context.Context, cveID, version string) bool {
+	var raw []byte
+	if err := s.db.QueryRowContext(ctx, `SELECT cpe_criteria FROM vuln_cves WHERE cve_id=$1`, cveID).Scan(&raw); err != nil || len(raw) == 0 {
+		return false
+	}
+	return criteriaSliceContains(raw, version)
 }
 
 // VulnDetail 是 get_vuln 的返回：完整描述、评分与原始 criteria/refs。
@@ -427,19 +527,27 @@ func (s *Store) versionRanges(ctx context.Context, cveID string) []VulnVersionRa
 			r.EndIncluding == "" && r.EndExcluding == "" {
 			continue // 没区间的索引行（只有 product 命中）
 		}
-		r.Raw = r.StartIncluding
-		if r.StartExcluding != "" {
-			r.Raw = r.StartExcluding
-		}
-		if r.EndIncluding != "" {
-			r.Raw = ">=" + r.StartIncluding + ", <=" + r.EndIncluding
-		}
-		if r.EndExcluding != "" {
-			r.Raw = "<" + r.EndExcluding
-		}
+		r.Raw = formatVersionRangeRaw(r.StartIncluding, r.StartExcluding, r.EndIncluding, r.EndExcluding)
 		out = append(out, r)
 	}
 	return out
+}
+
+func formatVersionRangeRaw(si, se, ei, ee string) string {
+	var parts []string
+	if si != "" {
+		parts = append(parts, ">="+si)
+	}
+	if se != "" {
+		parts = append(parts, ">"+se)
+	}
+	if ei != "" {
+		parts = append(parts, "<="+ei)
+	}
+	if ee != "" {
+		parts = append(parts, "<"+ee)
+	}
+	return strings.Join(parts, ", ")
 }
 
 // SyncState mirrors one vuln_sync_state row.
@@ -595,7 +703,14 @@ func (s *Store) mergeRange(ctx context.Context, cveID, vendor, product string, r
 		cveID, vendor, product, r.StartIncluding, r.StartExcluding, r.EndIncluding, r.EndExcluding)
 }
 
+func rangeHasBounds(r CPERange) bool {
+	return r.StartIncluding != "" || r.StartExcluding != "" || r.EndIncluding != "" || r.EndExcluding != ""
+}
+
 func rangeMatchVersion(r CPERange, version string) bool {
+	if !rangeHasBounds(r) {
+		return false
+	}
 	if r.StartIncluding != "" && cmpVersions(version, r.StartIncluding) < 0 {
 		return false
 	}
@@ -608,7 +723,53 @@ func rangeMatchVersion(r CPERange, version string) bool {
 	if r.EndExcluding != "" && cmpVersions(version, r.EndExcluding) >= 0 {
 		return false
 	}
-	return r.StartIncluding != "" || r.StartExcluding != "" || r.EndIncluding != "" || r.EndExcluding != ""
+	return true
+}
+
+func evalStoredRanges(rows []storedRangeRow, version string) (in, comparable bool) {
+	any := false
+	for _, r := range rows {
+		if r.rawRanges != "" {
+			var list []CPERange
+			if json.Unmarshal([]byte(r.rawRanges), &list) == nil && len(list) > 0 {
+				hasBounded := false
+				for _, cr := range list {
+					if !rangeHasBounds(cr) {
+						continue
+					}
+					hasBounded = true
+					any = true
+					if rangeMatchVersion(cr, version) {
+						return true, true
+					}
+				}
+				if hasBounded {
+					continue
+				}
+			}
+		}
+		if r.si == nil && r.se == nil && r.ei == nil && r.ee == nil {
+			continue
+		}
+		any = true
+		ok := true
+		if r.si != nil && cmpVersions(version, *r.si) < 0 {
+			ok = false
+		}
+		if r.se != nil && cmpVersions(version, *r.se) <= 0 {
+			ok = false
+		}
+		if r.ei != nil && cmpVersions(version, *r.ei) > 0 {
+			ok = false
+		}
+		if r.ee != nil && cmpVersions(version, *r.ee) >= 0 {
+			ok = false
+		}
+		if ok {
+			return true, true
+		}
+	}
+	return false, any
 }
 
 // VersionInRange reports whether version falls inside ANY stored range for
@@ -624,44 +785,15 @@ func (s *Store) VersionInRange(ctx context.Context, cveID, product, version stri
 		return false, false
 	}
 	defer rows.Close()
-	any := false
+	var list []storedRangeRow
 	for rows.Next() {
-		var si, se, ei, ee *string
-		var rawRanges string
-		if err := rows.Scan(&si, &se, &ei, &ee, &rawRanges); err != nil {
+		var r storedRangeRow
+		if err := rows.Scan(&r.si, &r.se, &r.ei, &r.ee, &r.rawRanges); err != nil {
 			continue
 		}
-		if rawRanges != "" {
-			var list []CPERange
-			if json.Unmarshal([]byte(rawRanges), &list) == nil && len(list) > 0 {
-				any = true
-				for _, cr := range list {
-					if rangeMatchVersion(cr, version) {
-						return true, true
-					}
-				}
-				continue
-			}
-		}
-		any = true
-		ok := true
-		if si != nil && cmpVersions(version, *si) < 0 {
-			ok = false
-		}
-		if se != nil && cmpVersions(version, *se) <= 0 {
-			ok = false
-		}
-		if ei != nil && cmpVersions(version, *ei) > 0 {
-			ok = false
-		}
-		if ee != nil && cmpVersions(version, *ee) >= 0 {
-			ok = false
-		}
-		if ok {
-			return true, true
-		}
+		list = append(list, r)
 	}
-	return false, any
+	return evalStoredRanges(list, version)
 }
 
 // cmpVersions compares dotted version strings leniently: numeric segments
@@ -701,14 +833,54 @@ func cmpSegment(a, b string) int {
 	case bNum:
 		return -1
 	default:
-		// both non-numeric: strip trailing alpha for numeric compare then lex
-		an2, aErr2 := strconv.Atoi(strings.TrimRight(a, "abcdefghijklmnopqrstuvwxyz"))
-		bn2, bErr2 := strconv.Atoi(strings.TrimRight(b, "abcdefghijklmnopqrstuvwxyz"))
-		if aErr2 == nil && bErr2 == nil && an2 != bn2 {
-			return cmpInt(an2, bn2)
-		}
-		return strings.Compare(a, b)
+		// Split mixed alphanumeric segments into digit/non-digit runs so "0b3" < "0b10".
+		return cmpMixedSegment(a, b)
 	}
+}
+
+func cmpMixedSegment(a, b string) int {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		aDig := a[ia] >= '0' && a[ia] <= '9'
+		bDig := b[ib] >= '0' && b[ib] <= '9'
+		if aDig && bDig {
+			ja, jb := ia, ib
+			for ja < len(a) && a[ja] >= '0' && a[ja] <= '9' {
+				ja++
+			}
+			for jb < len(b) && b[jb] >= '0' && b[jb] <= '9' {
+				jb++
+			}
+			na, errA := strconv.Atoi(a[ia:ja])
+			nb, errB := strconv.Atoi(b[ib:jb])
+			if errA == nil && errB == nil && na != nb {
+				return cmpInt(na, nb)
+			}
+			if a[ia:ja] != b[ib:jb] {
+				return strings.Compare(a[ia:ja], b[ib:jb])
+			}
+			ia, ib = ja, jb
+			continue
+		}
+		if aDig != bDig {
+			if aDig {
+				return -1
+			}
+			return 1
+		}
+		ja, jb := ia, ib
+		for ja < len(a) && !(a[ja] >= '0' && a[ja] <= '9') {
+			ja++
+		}
+		for jb < len(b) && !(b[jb] >= '0' && b[jb] <= '9') {
+			jb++
+		}
+		if a[ia:ja] != b[ib:jb] {
+			return strings.Compare(a[ia:ja], b[ib:jb])
+		}
+		ia, ib = ja, jb
+	}
+	return cmpInt(len(a)-ia, len(b)-ib)
 }
 
 func cmpInt(a, b int) int {

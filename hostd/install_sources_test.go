@@ -108,3 +108,24 @@ func TestInstallSourceJobRejectsCustomIndex(t *testing.T) {
 		t.Fatalf("unexpected response: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestInstallSourcesLoadedFromHostdJSON(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "hostd.json")
+	raw := `{"apt_mirrors":{"aliyun":"mirrors.aliyun.com"},"pypi_mirrors":{"aliyun":"https://mirrors.aliyun.com/pypi/simple/"}}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_HOSTD_CONFIG", cfgPath)
+
+	src := InstallSources{APT: "aliyun", PyPI: "aliyun"}
+	if err := src.Validate(); err != nil {
+		t.Fatalf("expected hostd.json mirror preset to validate, got %v", err)
+	}
+	if got := pypiIndex("aliyun"); got != "https://mirrors.aliyun.com/pypi/simple/" {
+		t.Fatalf("unexpected pypiIndex(aliyun): %q", got)
+	}
+	// Built-in defaults remain available alongside custom presets.
+	if err := (InstallSources{APT: "tuna", PyPI: "tencent"}).Validate(); err != nil {
+		t.Fatalf("expected built-in presets to remain valid: %v", err)
+	}
+}

@@ -129,7 +129,7 @@ func (o *OAST) PollTool(taskIDOf TaskIDResolver) actool.CoreTool {
 			for _, item := range items {
 				v := view{OASTInteraction: item}
 				if len(v.Body) > maxToolBody {
-					v.Body = v.Body[:maxToolBody]
+					v.Body = trimUTF8Bytes(v.Body, maxToolBody)
 					v.BodyTruncated = true
 				}
 				out = append(out, v)

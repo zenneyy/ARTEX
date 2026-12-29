@@ -12,7 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 var (
@@ -37,42 +40,102 @@ type TargetDestination struct {
 
 // ScopePolicy defines the boundaries for offensive actions.
 type ScopePolicy struct {
-	Name               string           `json:"name"`
-	AllowedCIDRs       []*net.IPNet     `json:"allowed_cidrs"`
-	AllowedDomains     []string         `json:"allowed_domains"` // e.g. "target.com", "*.target.com"
-	AllowedPorts       []int            `json:"allowed_ports"`   // empty = any port permitted
-	BlockedCIDRs       []*net.IPNet     `json:"blocked_cidrs"`   // default blocks: metadata 169.254.169.254, etc.
-	ExplicitExclusions []string         `json:"explicit_exclusions,omitempty"`
-	OutOfScopePatterns []*regexp.Regexp `json:"-"`
-	StrictDNS          bool             `json:"strict_dns"`           // if true, domains must resolve to an allowed CIDR
-	AllowUnlistedHosts bool             `json:"allow_unlisted_hosts"` // true for open-scope tasks (still enforces BlockedCIDRs & exclusions)
+	Name                string           `json:"name"`
+	AllowedCIDRs        []*net.IPNet     `json:"allowed_cidrs"`
+	AllowedDomains      []string         `json:"allowed_domains"` // e.g. "target.com", "*.target.com"
+	AllowedPorts        []int            `json:"allowed_ports"`   // empty = any port permitted
+	BlockedCIDRs        []*net.IPNet     `json:"blocked_cidrs"`   // default blocks: metadata 169.254.169.254, etc.
+	BlockedControlPorts []int            `json:"blocked_control_ports,omitempty"`
+	ExplicitExclusions  []string         `json:"explicit_exclusions,omitempty"`
+	OutOfScopePatterns  []*regexp.Regexp `json:"-"`
+	StrictDNS           bool             `json:"strict_dns"`           // if true, domains must resolve to an allowed CIDR
+	AllowUnlistedHosts  bool             `json:"allow_unlisted_hosts"` // true for open-scope tasks (still enforces BlockedCIDRs & exclusions)
+	AllowIMDS           bool             `json:"allow_imds,omitempty"`
+	AllowCGNAT          bool             `json:"allow_cgnat,omitempty"`
+	AllowPrivateLab     bool             `json:"allow_private_lab,omitempty"`
+	FailClosedDNS       bool             `json:"fail_closed_dns,omitempty"`
+	ResolveTimeout      time.Duration    `json:"resolve_timeout,omitempty"`
+	DNSCacheTTL         time.Duration    `json:"dns_cache_ttl,omitempty"`
 }
 
-// DefaultBlockedCIDRs returns essential protective exclusions.
-// Evaluates ARTEX_ALLOW_CGNAT_SCOPE dynamically so Tailscale/CGNAT labs can opt into
-// 100.64.0.0/10 while unconditionally blocking Alibaba IMDS 100.100.100.200/32 and metadata.
-func DefaultBlockedCIDRs() []*net.IPNet {
-	cidrs := []string{
-		"169.254.169.254/32", // AWS/GCP/Azure Cloud Metadata Endpoint
-		"169.254.0.0/16",     // Link-Local IPv4
-		"100.100.100.200/32", // Alibaba Cloud Metadata (unconditionally blocked)
-		"fd00:ec2::254/128",  // AWS IPv6 IMDS
-		"0.0.0.0/8",          // Unspecified / local network
-		"fe80::/10",          // Link-Local IPv6
-		"224.0.0.0/4",        // Multicast
-		"ff00::/8",           // IPv6 Multicast
-	}
-	if strings.TrimSpace(os.Getenv("ARTEX_ALLOW_CGNAT_SCOPE")) != "1" {
-		cidrs = append(cidrs, "100.64.0.0/10") // CGNAT carrier space
-	}
-	var out []*net.IPNet
-	for _, c := range cidrs {
-		_, ipnet, err := net.ParseCIDR(c)
-		if err == nil {
-			out = append(out, ipnet)
+var (
+	defaultBlockedCoreCIDRs    []*net.IPNet
+	defaultBlockedIMDSCIDRs    []*net.IPNet
+	defaultBlockedNoCGNAT      []*net.IPNet
+	defaultBlockedWithCGNAT    []*net.IPNet
+	defaultBlockedIMDSNoCGNAT  []*net.IPNet
+	defaultBlockedIMDSCGNAT    []*net.IPNet
+	defaultControlPorts        = []int{8787, 5432}
+)
+
+func init() {
+	mustParse := func(strs []string) []*net.IPNet {
+		out := make([]*net.IPNet, 0, len(strs))
+		for _, c := range strs {
+			if _, ipnet, err := net.ParseCIDR(c); err == nil {
+				out = append(out, ipnet)
+			}
 		}
+		return out
 	}
-	return out
+	defaultBlockedCoreCIDRs = mustParse([]string{
+		"169.254.0.0/16", // Link-Local IPv4
+		"0.0.0.0/8",      // Unspecified / local network
+		"fe80::/10",      // Link-Local IPv6
+		"224.0.0.0/4",    // Multicast
+		"ff00::/8",       // IPv6 Multicast
+	})
+	defaultBlockedIMDSCIDRs = mustParse([]string{
+		"169.254.169.254/32", // AWS/GCP/Azure Cloud Metadata Endpoint
+		"100.100.100.200/32", // Alibaba Cloud Metadata
+		"fd00:ec2::254/128",  // AWS IPv6 IMDS
+	})
+	cgnat := mustParse([]string{"100.64.0.0/10"})
+
+	combine := func(parts ...[]*net.IPNet) []*net.IPNet {
+		var out []*net.IPNet
+		for _, p := range parts {
+			out = append(out, p...)
+		}
+		return out
+	}
+	defaultBlockedWithCGNAT = combine(defaultBlockedIMDSCIDRs, defaultBlockedCoreCIDRs)
+	defaultBlockedNoCGNAT = combine(defaultBlockedIMDSCIDRs, defaultBlockedCoreCIDRs, cgnat)
+	defaultBlockedIMDSCGNAT = combine(defaultBlockedCoreCIDRs)
+	defaultBlockedIMDSNoCGNAT = combine(defaultBlockedCoreCIDRs, cgnat)
+}
+
+func allowCGNATScopeFromEnvOrConfig() bool {
+	if strings.TrimSpace(os.Getenv("ARTEX_ALLOW_CGNAT_SCOPE")) == "1" {
+		return true
+	}
+	if snap := config.Snapshot(); snap != nil && snap.Config.Guard.AllowCGNAT {
+		return true
+	}
+	return false
+}
+
+// DefaultBlockedCIDRs returns pre-compiled essential protective exclusions (zero CIDR parse allocations).
+func DefaultBlockedCIDRs() []*net.IPNet {
+	allowIMDS := false
+	if snap := config.Snapshot(); snap != nil && snap.Config.Guard.AllowIMDS {
+		allowIMDS = true
+	}
+	return DefaultBlockedCIDRsForPolicy(allowIMDS, allowCGNATScopeFromEnvOrConfig())
+}
+
+// DefaultBlockedCIDRsForPolicy returns pre-compiled CIDR exclusions parameterized by task IMDS/CGNAT policy.
+func DefaultBlockedCIDRsForPolicy(allowIMDS, allowCGNAT bool) []*net.IPNet {
+	switch {
+	case allowIMDS && allowCGNAT:
+		return defaultBlockedIMDSCGNAT
+	case allowIMDS && !allowCGNAT:
+		return defaultBlockedIMDSNoCGNAT
+	case !allowIMDS && allowCGNAT:
+		return defaultBlockedWithCGNAT
+	default:
+		return defaultBlockedNoCGNAT
+	}
 }
 
 type dnsCacheEntry struct {
@@ -80,35 +143,124 @@ type dnsCacheEntry struct {
 	expiresAt time.Time
 }
 
+type dnsFlight struct {
+	wg  sync.WaitGroup
+	ips []net.IPAddr
+	err error
+}
+
+type dnsSingleflight struct {
+	mu sync.Mutex
+	m  map[string]*dnsFlight
+}
+
+func (g *dnsSingleflight) Do(key string, fn func() ([]net.IPAddr, error)) ([]net.IPAddr, error) {
+	g.mu.Lock()
+	if g.m == nil {
+		g.m = make(map[string]*dnsFlight)
+	}
+	if call, ok := g.m[key]; ok {
+		g.mu.Unlock()
+		call.wg.Wait()
+		return call.ips, call.err
+	}
+	call := &dnsFlight{}
+	call.wg.Add(1)
+	g.m[key] = call
+	g.mu.Unlock()
+
+	call.ips, call.err = fn()
+	call.wg.Done()
+
+	g.mu.Lock()
+	delete(g.m, key)
+	g.mu.Unlock()
+	return call.ips, call.err
+}
+
+const maxDNSCacheEntries = 4096
+
 // ScopeEngine provides high-performance, deterministic RoE evaluation.
 type ScopeEngine struct {
 	mu             sync.RWMutex
 	policy         ScopePolicy
 	resolver       *net.Resolver
 	resolveTimeout time.Duration
-	dnsCache       sync.Map // hostLower -> dnsCacheEntry (short 30s TTL)
+	dnsCacheTTL    time.Duration
+	dnsCache       sync.Map // hostLower -> dnsCacheEntry
+	dnsCacheOps    atomic.Uint64
+	dnsSF          dnsSingleflight
+}
+
+func hydrateScopePolicy(policy ScopePolicy) (ScopePolicy, time.Duration, time.Duration) {
+	snap := config.Snapshot()
+	if snap != nil {
+		if snap.Config.Guard.AllowIMDS {
+			policy.AllowIMDS = true
+		}
+		if snap.Config.Guard.AllowCGNAT {
+			policy.AllowCGNAT = true
+		}
+		if snap.Config.Guard.FailClosedDNS {
+			policy.FailClosedDNS = true
+		}
+		if snap.InternalTargets {
+			policy.AllowPrivateLab = true
+		}
+	}
+	allowCGNAT := policy.AllowCGNAT || allowCGNATScopeFromEnvOrConfig()
+	if len(policy.BlockedCIDRs) == 0 {
+		base := DefaultBlockedCIDRsForPolicy(policy.AllowIMDS, allowCGNAT)
+		if snap != nil && len(snap.Config.Guard.CustomBlockedCIDRs) > 0 {
+			policy.BlockedCIDRs = append([]*net.IPNet(nil), base...)
+			for _, raw := range snap.Config.Guard.CustomBlockedCIDRs {
+				if _, ipnet, err := net.ParseCIDR(strings.TrimSpace(raw)); err == nil {
+					policy.BlockedCIDRs = append(policy.BlockedCIDRs, ipnet)
+				}
+			}
+		} else {
+			policy.BlockedCIDRs = base
+		}
+	}
+	if len(policy.BlockedControlPorts) == 0 {
+		policy.BlockedControlPorts = defaultControlPorts
+	}
+	resTimeout := policy.ResolveTimeout
+	if resTimeout <= 0 && snap != nil && snap.Config.Guard.ResolveTimeoutSec > 0 {
+		resTimeout = time.Duration(snap.Config.Guard.ResolveTimeoutSec) * time.Second
+	}
+	if resTimeout <= 0 {
+		resTimeout = 2 * time.Second
+	}
+	cacheTTL := policy.DNSCacheTTL
+	if cacheTTL <= 0 && snap != nil && snap.Config.Guard.DNSCacheTTLSec > 0 {
+		cacheTTL = time.Duration(snap.Config.Guard.DNSCacheTTLSec) * time.Second
+	}
+	if cacheTTL <= 0 {
+		cacheTTL = 30 * time.Second
+	}
+	return policy, resTimeout, cacheTTL
 }
 
 // NewScopeEngine initializes an engine with given boundaries.
 func NewScopeEngine(policy ScopePolicy) *ScopeEngine {
-	if len(policy.BlockedCIDRs) == 0 {
-		policy.BlockedCIDRs = DefaultBlockedCIDRs()
-	}
+	hydrated, resTimeout, cacheTTL := hydrateScopePolicy(policy)
 	return &ScopeEngine{
-		policy:         policy,
+		policy:         hydrated,
 		resolver:       net.DefaultResolver,
-		resolveTimeout: 2 * time.Second,
+		resolveTimeout: resTimeout,
+		dnsCacheTTL:    cacheTTL,
 	}
 }
 
 // SetPolicy updates the active policy dynamically.
 func (e *ScopeEngine) SetPolicy(policy ScopePolicy) {
+	hydrated, resTimeout, cacheTTL := hydrateScopePolicy(policy)
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if len(policy.BlockedCIDRs) == 0 {
-		policy.BlockedCIDRs = DefaultBlockedCIDRs()
-	}
-	e.policy = policy
+	e.policy = hydrated
+	e.resolveTimeout = resTimeout
+	e.dnsCacheTTL = cacheTTL
+	e.mu.Unlock()
 }
 
 // GetPolicy returns a copy of the current policy.
@@ -131,7 +283,16 @@ func (e *ScopeEngine) CheckTarget(ctx context.Context, target string) error {
 func (e *ScopeEngine) CheckDestination(ctx context.Context, dest TargetDestination) error {
 	e.mu.RLock()
 	policy := e.policy
+	resTimeout := e.resolveTimeout
+	cacheTTL := e.dnsCacheTTL
 	e.mu.RUnlock()
+
+	// 0. Control-plane loopback port isolation (e.g. ARTEX server :8787, Postgres :5432)
+	if dest.Port > 0 && isControlPortBlocked(dest.Port, policy.BlockedControlPorts) {
+		if isControlLoopbackTarget(dest) {
+			return fmt.Errorf("%w: loopback control-plane port %d is protected", ErrBlockedCIDR, dest.Port)
+		}
+	}
 
 	// 1. Port verification (if AllowedPorts is configured and a port or explicit :0 was supplied)
 	if len(policy.AllowedPorts) > 0 && (dest.Port > 0 || strings.HasSuffix(dest.Original, ":0")) {
@@ -159,7 +320,7 @@ func (e *ScopeEngine) CheckDestination(ctx context.Context, dest TargetDestinati
 			return fmt.Errorf("%w: target %s matches excluded pattern", ErrOutOfScope, dest.Original)
 		}
 	}
-	if strings.EqualFold(hostLower, "metadata.google.internal") || strings.EqualFold(hostLower, "metadata") {
+	if !policy.AllowIMDS && (strings.EqualFold(hostLower, "metadata.google.internal") || strings.EqualFold(hostLower, "metadata")) {
 		return fmt.Errorf("%w: cloud metadata host %s is blocked", ErrBlockedCIDR, dest.Host)
 	}
 
@@ -182,7 +343,8 @@ func (e *ScopeEngine) CheckDestination(ctx context.Context, dest TargetDestinati
 		return fmt.Errorf("%w: domain %s not allowed", ErrOutOfScope, dest.Host)
 	}
 
-	// 4. DNS Resolution & Rebinding Check (bypass cache when StrictDNS is enabled to block rebinding TOCTOU)
+	// 4. DNS Resolution & Rebinding Check (bypass cache when StrictDNS is enabled to block rebinding TOCTOU;
+	// use singleflight to deduplicate concurrent lookups and periodically evict expired cache entries).
 	var ips []net.IPAddr
 	var err error
 	now := time.Now()
@@ -195,28 +357,35 @@ func (e *ScopeEngine) CheckDestination(ctx context.Context, dest TargetDestinati
 		}
 	}
 	if ips == nil {
-		resolveCtx, cancel := context.WithTimeout(ctx, e.resolveTimeout)
-		defer cancel()
-		ips, err = e.resolver.LookupIPAddr(resolveCtx, dest.Host)
+		ips, err = e.dnsSF.Do(hostLower, func() ([]net.IPAddr, error) {
+			resolveCtx, cancel := context.WithTimeout(ctx, resTimeout)
+			defer cancel()
+			return e.resolver.LookupIPAddr(resolveCtx, dest.Host)
+		})
 		if err == nil && len(ips) > 0 && !policy.StrictDNS {
-			e.dnsCache.Store(hostLower, dnsCacheEntry{ips: ips, expiresAt: now.Add(30 * time.Second)})
+			e.storeDNSCache(hostLower, ips, now.Add(cacheTTL), now)
 		}
 	}
 	if err != nil || len(ips) == 0 {
-		if domainAllowed && !policy.StrictDNS {
+		if domainAllowed && !policy.StrictDNS && !policy.FailClosedDNS {
 			// Domain is whitelisted (not open-ended), resolution failed (e.g. offline/internal test)
 			return nil
 		}
 		return fmt.Errorf("%w: %s (%v)", ErrDNSResolutionFailed, dest.Host, err)
 	}
 
-	// Validate every resolved IP against blocked CIDRs and allowed boundaries
+	// Validate every resolved IP against blocked CIDRs, control ports, and allowed boundaries
 	for _, ipAddr := range ips {
 		ip := ipAddr.IP
-		// Check blocked list first (e.g. DNS rebinding to metadata)
-		for _, blocked := range policy.BlockedCIDRs {
-			if blocked.Contains(ip) {
-				return fmt.Errorf("%w: domain %s resolved to blocked IP %s", ErrBlockedCIDR, dest.Host, ip.String())
+		if dest.Port > 0 && isControlPortBlocked(dest.Port, policy.BlockedControlPorts) && (ip.IsLoopback() || ip.IsUnspecified()) {
+			return fmt.Errorf("%w: domain %s resolved to loopback control port %d (%s)", ErrBlockedCIDR, dest.Host, dest.Port, ip.String())
+		}
+		// Check blocked list first (e.g. DNS rebinding to metadata), unless AllowIMDS permits authorized IMDS verification.
+		if !(policy.AllowIMDS && isIMDSMetadataIP(ip)) {
+			for _, blocked := range policy.BlockedCIDRs {
+				if blocked.Contains(ip) {
+					return fmt.Errorf("%w: domain %s resolved to blocked IP %s", ErrBlockedCIDR, dest.Host, ip.String())
+				}
 			}
 		}
 
@@ -246,11 +415,61 @@ func (e *ScopeEngine) CheckDestination(ctx context.Context, dest TargetDestinati
 	return nil
 }
 
+func (e *ScopeEngine) storeDNSCache(host string, ips []net.IPAddr, expiresAt, now time.Time) {
+	e.dnsCache.Store(host, dnsCacheEntry{ips: ips, expiresAt: expiresAt})
+	if e.dnsCacheOps.Add(1)&255 == 0 {
+		count := 0
+		e.dnsCache.Range(func(k, v any) bool {
+			entry := v.(dnsCacheEntry)
+			if !now.Before(entry.expiresAt) {
+				e.dnsCache.Delete(k)
+				return true
+			}
+			count++
+			if count > maxDNSCacheEntries {
+				e.dnsCache.Delete(k)
+			}
+			return true
+		})
+	}
+}
+
+func isIMDSMetadataIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return (v4[0] == 169 && v4[1] == 254 && v4[2] == 169 && v4[3] == 254) ||
+			(v4[0] == 100 && v4[1] == 100 && v4[2] == 100 && v4[3] == 200)
+	}
+	ip16 := ip.To16()
+	return ip16 != nil && ip16.Equal(net.ParseIP("fd00:ec2::254"))
+}
+
+func isControlPortBlocked(port int, blocked []int) bool {
+	for _, p := range blocked {
+		if p == port {
+			return true
+		}
+	}
+	return false
+}
+
+func isControlLoopbackTarget(dest TargetDestination) bool {
+	if dest.IsIP && dest.IP != nil {
+		return dest.IP.IsLoopback() || dest.IP.IsUnspecified()
+	}
+	h := strings.ToLower(strings.TrimSpace(dest.Host))
+	return h == "localhost" || strings.HasSuffix(h, ".localhost")
+}
+
 func (e *ScopeEngine) checkIP(ip net.IP, policy ScopePolicy) error {
-	// First check explicit blocklist (e.g. 169.254.169.254 metadata)
-	for _, blocked := range policy.BlockedCIDRs {
-		if blocked.Contains(ip) {
-			return fmt.Errorf("%w: IP %s in blocked CIDR %s", ErrBlockedCIDR, ip.String(), blocked.String())
+	// First check explicit blocklist (e.g. 169.254.169.254 metadata), unless AllowIMDS authorizes IMDS verification.
+	if !(policy.AllowIMDS && isIMDSMetadataIP(ip)) {
+		for _, blocked := range policy.BlockedCIDRs {
+			if blocked.Contains(ip) {
+				return fmt.Errorf("%w: IP %s in blocked CIDR %s", ErrBlockedCIDR, ip.String(), blocked.String())
+			}
 		}
 	}
 

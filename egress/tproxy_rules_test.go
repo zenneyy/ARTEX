@@ -29,22 +29,35 @@ func TestBuildRedirectRules(t *testing.T) {
 		return false
 	}
 
-	if !has("POJUN_TPROXY", "-d 127.0.0.0/8 -j RETURN") {
+	if !has("ARTEX_TPROXY", "-d 127.0.0.0/8 -j RETURN") {
 		t.Fatalf("缺回环豁免，规则:\n%+v", rules)
 	}
 	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
-		if !has("POJUN_TPROXY", "-d "+cidr+" -j RETURN") {
+		if !has("ARTEX_TPROXY", "-d "+cidr+" -j RETURN") {
 			t.Fatalf("缺豁免网段 %s，规则:\n%+v", cidr, rules)
 		}
 	}
-	if !has("POJUN_TPROXY", "-d 10.20.30.40 -j RETURN") {
+	if !has("ARTEX_TPROXY", "-d 10.20.30.40 -j RETURN") {
 		t.Fatalf("缺上游主机豁免（防自环），规则:\n%+v", rules)
 	}
-	if !has("POJUN_TPROXY", "-p tcp -j REDIRECT --to-ports 1081") {
+	if !has("ARTEX_TPROXY", "-p tcp -j REDIRECT --to-ports 1081") {
 		t.Fatalf("缺 TCP REDIRECT，规则:\n%+v", rules)
 	}
-	if !has("POJUN_TPROXY", "-p udp --dport 53 -j REDIRECT --to-ports 1053") {
+	if !has("ARTEX_TPROXY", "-p udp --dport 53 -j REDIRECT --to-ports 1053") {
 		t.Fatalf("缺 DNS REDIRECT，规则:\n%+v", rules)
+	}
+}
+
+func TestBuildRedirectRulesChainEnvFallback(t *testing.T) {
+	cfg := TransparentConfig{ListenTCP: "127.0.0.1:1081", ListenDNS: "127.0.0.1:1053"}
+	t.Setenv("ARTEX_TPROXY", "")
+	t.Setenv("POJUN_TPROXY", "LEGACY_CHAIN")
+	if rules := buildRedirectRules(cfg.withDefaults()); rules[0].Chain != "LEGACY_CHAIN" {
+		t.Fatalf("expected POJUN_TPROXY fallback, got %q", rules[0].Chain)
+	}
+	t.Setenv("ARTEX_TPROXY", "CUSTOM_ARTEX")
+	if rules := buildRedirectRules(cfg.withDefaults()); rules[0].Chain != "CUSTOM_ARTEX" {
+		t.Fatalf("expected ARTEX_TPROXY override, got %q", rules[0].Chain)
 	}
 }
 

@@ -16,11 +16,14 @@ package hosttools
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // Kind 安装方式。manual = 官方只提供交互式安装器,不做一键。
@@ -225,21 +228,24 @@ var catalog = []Tool{
 	{Name: "adb", Purpose: "Android 设备直连：安装/拉取/日志/端口转发", Kind: KindApt, Category: CatMobile, Apt: "adb", Dnf: "android-tools"},
 	{Name: "jadx", Purpose: "APK→Java 反编译（接口/密钥/业务逻辑）", Kind: KindScript, Category: CatMobile,
 		Script: `set -e
-curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 https://api.github.com/repos/skylot/jadx/releases/latest | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4 > /tmp/jadx.tag
-TAG=$(cat /tmp/jadx.tag); VER=${TAG#v}
-curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -o /tmp/jadx.zip "https://github.com/skylot/jadx/releases/download/${TAG}/jadx-${VER}.zip"
-rm -rf /opt/jadx && mkdir -p /opt/jadx && unzip -q -o /tmp/jadx.zip -d /opt/jadx
-	ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx
-	ln -sf /opt/jadx/bin/jadx-gui /usr/local/bin/jadx-gui 2>/dev/null || true
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+TAG=$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 https://api.github.com/repos/skylot/jadx/releases/latest | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$TAG" ] || { echo "jadx: failed to resolve latest tag" >&2; exit 1; }
+VER=${TAG#v}
+curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -o "$TMPD/jadx.zip" "https://github.com/skylot/jadx/releases/download/${TAG}/jadx-${VER}.zip"
+rm -rf /opt/jadx && mkdir -p /opt/jadx && unzip -q -o "$TMPD/jadx.zip" -d /opt/jadx
+ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx
+ln -sf /opt/jadx/bin/jadx-gui /usr/local/bin/jadx-gui 2>/dev/null || true
 `},
 	{Name: "killwxapkg", Bin: "killwxapkg", Purpose: "微信小程序解包（自动解密/分包/还原工程）", Kind: KindScript, Category: CatMobile,
 		Script: `set -e
 if command -v go >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
-  rm -rf /tmp/killwxapkg-src
-  git clone --depth 1 --branch v2.4.1 https://github.com/Ackites/KillWxapkg /tmp/killwxapkg-src
-  cd /tmp/killwxapkg-src
+  TMPD=$(mktemp -d)
+  trap 'rm -rf "$TMPD"' EXIT
+  git clone --depth 1 --branch v2.4.1 https://github.com/Ackites/KillWxapkg "$TMPD/src"
+  cd "$TMPD/src"
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /usr/local/bin/killwxapkg .
-  rm -rf /tmp/killwxapkg-src
   exit 0
 fi
 echo "killwxapkg: 需要 Go 工具链与 git 从 Ackites/KillWxapkg 构建" >&2
@@ -263,12 +269,13 @@ npm install -g wedecode@0.10.6
 	// 包的 examples 目录生成包装器(Docker 镜像构建期已自动做)。
 	{Name: "impacket", Bin: "impacket-smbexec", Purpose: "SMB/NTLM 协议工具集(smbexec/wmiexec/secretsdump 等)", Kind: KindScript, Category: CatCred,
 		Script: `set -e
-python3 -m pip install --break-system-packages impacket
+PIP_BREAK=""
+if python3 -m pip install --help 2>/dev/null | grep -q -- --break-system-packages; then PIP_BREAK="--break-system-packages"; fi
+python3 -m pip install $PIP_BREAK impacket
 EX=$(python3 -c 'import impacket,os;print(os.path.join(os.path.dirname(impacket.__file__),"examples"))')
-for f in "$EX"/*.py; do b=$(basename "$f" .py); printf '#!/bin/sh\nexec python3 "%s/%s.py" "$@"\n' "$EX" "$b" > "/usr/local/bin/impacket-$b"; chmod +x "/usr/local/bin/impacket-$b"; done
+for f in "$EX"/*.py; do [ -f "$f" ] || continue; b=$(basename "$f" .py); printf '#!/bin/sh\nexec python3 "%s/%s.py" "$@"\n' "$EX" "$b" > "/usr/local/bin/impacket-$b"; chmod +x "/usr/local/bin/impacket-$b"; done
 ln -sfn "$EX" /opt/impacket-examples
-ln -sf /usr/local/bin/smbexec.py /usr/local/bin/impacket-smbexec
-for b in psexec wmiexec secretsdump atexec smbclient; do [ -f "/usr/local/bin/$b.py" ] && ln -sf "/usr/local/bin/$b.py" "/usr/local/bin/impacket-$b"; done
+[ -x /usr/local/bin/impacket-smbexec ] || { echo "impacket: missing impacket-smbexec wrapper" >&2; exit 1; }
 `},
 	// AD 进阶（v0.7）：证书服务、BloodHound 采集、LDAP 枚举与口令喷洒前置。
 	{Name: "certipy", Bin: "certipy", Purpose: "AD CS 枚举与利用(ESC1-ESC17、证书申请/中继)", Kind: KindPip, Category: CatCred, Pip: "certipy-ad"},
@@ -317,15 +324,20 @@ chmod +x /opt/jwt_tool/jwt_tool.py
 	{Name: "ysoserial.net", Purpose: ".NET 反序列化/ViewState payload 生成(Windows 侧运行)", Kind: KindScript, Category: CatExploit,
 		Detect: "dir:/opt/ysoserial.net",
 		Script: `set -e
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
 mkdir -p /opt/ysoserial.net
 API=$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 https://api.github.com/repos/pwntester/ysoserial.net/releases/latest)
-URL=$(printf '%s' "$API" | grep -o '"browser_download_url": *"[^"]*\.zip"' | head -1 | cut -d'"' -f4)
-[ -n "$URL" ] && curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -o /tmp/ysnet.zip "$URL" && unzip -q -o /tmp/ysnet.zip -d /opt/ysoserial.net
+URL=$(printf '%s' "$API" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((a["browser_download_url"] for a in d.get("assets",[]) if a.get("name","").endswith(".zip")), ""))' 2>/dev/null || printf '%s' "$API" | grep -o '"browser_download_url": *"[^"]*\.zip"' | head -1 | cut -d'"' -f4)
+[ -n "$URL" ] || { echo "ysoserial.net: failed to resolve zip release URL" >&2; exit 1; }
+curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -o "$TMPD/ysnet.zip" "$URL"
+unzip -q -o "$TMPD/ysnet.zip" -d /opt/ysoserial.net
 `},
 	{Name: "searchsploit", Purpose: "ExploitDB 本地检索(组件/CVE 对应 PoC)", Kind: KindScript, Category: CatExploit,
 		Script: `set -e
 if [ ! -d /opt/exploitdb/exploits ]; then rm -rf /opt/exploitdb; git clone --depth 1 https://gitlab.com/exploit-database/exploitdb.git /opt/exploitdb; fi
 curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -o /usr/local/bin/searchsploit https://gitlab.com/exploit-database/exploitdb/-/raw/main/searchsploit
+sed -i 's|/usr/share/exploitdb|/opt/exploitdb|g; s|/opt/exploit-database|/opt/exploitdb|g' /usr/local/bin/searchsploit
 chmod +x /usr/local/bin/searchsploit
 `},
 	{Name: "trivy", Purpose: "镜像/依赖/IaC 漏洞与密钥扫描", Kind: KindGitHub, Category: CatCode,
@@ -333,7 +345,7 @@ chmod +x /usr/local/bin/searchsploit
 	{Name: "kubectl", Purpose: "K8s 集群操作与 RBAC 探测", Kind: KindScript, Category: CatNetwork,
 		Script: `set -e
 VER=$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 https://dl.k8s.io/release/stable.txt)
-curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -o /usr/local/bin/kubectl "https://dl.k8s.io/release/${VER}/bin/linux/amd64/kubectl"
+curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -o /usr/local/bin/kubectl "https://dl.k8s.io/release/${VER}/bin/linux/` + Arch() + `/kubectl"
 chmod +x /usr/local/bin/kubectl
 `},
 	{Name: "kube-hunter", Purpose: "K8s 攻击面探测(远程/集群内)", Kind: KindPip, Category: CatNetwork, Pip: "kube-hunter"},
@@ -381,7 +393,9 @@ gem install evil-winrm --no-document
 	{Name: "responder", Purpose: "LLMNR/NBT-NS 毒化(内网凭据捕获)", Kind: KindScript, Category: CatCred,
 		Script: `set -e
 if [ ! -d /opt/Responder/.git ]; then rm -rf /opt/Responder; git clone --depth 1 https://github.com/lgandx/Responder /opt/Responder; fi
-python3 -m pip install --break-system-packages -r /opt/Responder/requirements.txt
+PIP_BREAK=""
+if python3 -m pip install --help 2>/dev/null | grep -q -- --break-system-packages; then PIP_BREAK="--break-system-packages"; fi
+python3 -m pip install $PIP_BREAK -r /opt/Responder/requirements.txt
 ln -sf /opt/Responder/Responder.py /usr/local/bin/responder
 chmod +x /opt/Responder/Responder.py
 `},
@@ -412,7 +426,9 @@ chmod +x /opt/Responder/Responder.py
 	// 需要时从 https://github.com/Pennyw0rth/NetExec 源码安装（uv/pipx + git）。
 	{Name: "netexec", Bin: "netexec", Purpose: "SMB/WinRM 横移与凭据喷洒(现代版 CrackMapExec；PyPI 已撤包，需源码安装)", Kind: KindScript, Category: CatCred,
 		Script: `set -e
-python3 -m pip install --break-system-packages "git+https://github.com/Pennyw0rth/NetExec.git"
+PIP_BREAK=""
+if python3 -m pip install --help 2>/dev/null | grep -q -- --break-system-packages; then PIP_BREAK="--break-system-packages"; fi
+python3 -m pip install $PIP_BREAK "git+https://github.com/Pennyw0rth/NetExec.git"
 `},
 	// semgrep：SAST 规则扫描（对下载到的源码做规则匹配）。
 	{Name: "semgrep", Purpose: "源码静态规则扫描(SAST)", Kind: KindPip, Category: CatCode, Pip: "semgrep"},
@@ -461,9 +477,11 @@ python3 -m pip install --break-system-packages "git+https://github.com/Pennyw0rt
 
 	{Name: "msfconsole", Purpose: "Metasploit 框架(exploit/encoder)", Kind: KindScript, Category: CatExploit,
 		Script: `set -e
-curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -o /tmp/msfinstall https://raw.githubusercontent.com/rapid7/metasploit-omnibus/master/config/templates/metasploit-framework-wrappers/msfupdate.erb
-chmod +x /tmp/msfinstall
-/tmp/msfinstall
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -o "$TMPD/msfinstall" https://raw.githubusercontent.com/rapid7/metasploit-omnibus/master/config/templates/metasploit-framework-wrappers/msfupdate.erb
+chmod +x "$TMPD/msfinstall"
+"$TMPD/msfinstall"
 `},
 }
 
@@ -667,18 +685,68 @@ type pythonProbeEntry struct {
 	expires time.Time
 }
 
+// InvalidateProbeCache clears cached LookPath, Python module, and remote tool probe
+// results so newly installed binaries/modules are visible immediately.
+func InvalidateProbeCache() {
+	lookPathMu.Lock()
+	lookPathCache = map[string]pythonProbeEntry{}
+	lookPathMu.Unlock()
+
+	pythonProbeMu.Lock()
+	pythonProbeCache = map[string]pythonProbeEntry{}
+	pythonProbeMu.Unlock()
+
+	clearRemoteProbeCache()
+}
+
+// ResolvePythonBin resolves a working Python interpreter across platforms, honoring
+// validated ARTEX_PYTHON and config.Snapshot().Config.Sandbox.PythonBin while skipping
+// broken WindowsApps AppExecutionAlias stubs.
+func ResolvePythonBin() string {
+	for _, cand := range []string{
+		os.Getenv("ARTEX_PYTHON"),
+		config.Snapshot().Config.Sandbox.PythonBin,
+	} {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			continue
+		}
+		if filepath.IsAbs(cand) || strings.ContainsAny(cand, `/\`) {
+			if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && !strings.Contains(strings.ToLower(cand), `\windowsapps\`) {
+				if exec.Command(cand, "-c", "import sys").Run() == nil {
+					return cand
+				}
+			}
+			continue
+		}
+		if bin, err := exec.LookPath(cand); err == nil && !strings.Contains(strings.ToLower(bin), `\windowsapps\`) {
+			if exec.Command(bin, "-c", "import sys").Run() == nil {
+				return bin
+			}
+		}
+	}
+	for _, name := range []string{"python3", "python"} {
+		if bin, err := exec.LookPath(name); err == nil && !strings.Contains(strings.ToLower(bin), `\windowsapps\`) {
+			if exec.Command(bin, "-c", "import sys").Run() == nil {
+				return bin
+			}
+		}
+	}
+	return ""
+}
+
 func pythonModuleAvailable(module string) bool {
 	pythonProbeMu.Lock()
 	defer pythonProbeMu.Unlock()
 	if e, ok := pythonProbeCache[module]; ok && time.Now().Before(e.expires) {
 		return e.ok
 	}
-	py, err := exec.LookPath("python3")
-	if err != nil {
+	py := ResolvePythonBin()
+	if py == "" {
 		return false
 	}
 	code := "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec(" + strconv.Quote(module) + ") else 1)"
-	err = exec.Command(py, "-c", code).Run()
+	err := exec.Command(py, "-c", code).Run()
 	ok := err == nil
 	pythonProbeCache[module] = pythonProbeEntry{ok: ok, expires: time.Now().Add(60 * time.Second)}
 	return ok

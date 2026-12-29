@@ -59,14 +59,52 @@ func WriteMeta(file string, meta QuarantineMeta) error {
 }
 
 // IsQuarantined 判断路径是否位于隔离目录内（按目录段名约定）。
+// Ignores network URLs (e.g. git clone https://github.com/org/untrusted) and
+// non-quarantine repo names containing "untrusted" as a substring (e.g. untrusted-app).
 func IsQuarantined(p string) bool {
+	return isQuarantinedPath(p, nil)
+}
+
+func isQuarantinedPath(p string, roots []string) bool {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	if strings.Contains(low, "://") {
+		return false
+	}
 	// filepath.ToSlash 在 Linux 上是 no-op：Windows 风格路径（\ 分隔）必须
 	// 显式归一，否则 Linux 部署下反斜杠路径识别不出隔离段（CI 实测）。
-	p = strings.ReplaceAll(filepath.ToSlash(p), "\\", "/")
-	for _, seg := range strings.Split(p, "/") {
-		if strings.EqualFold(seg, QuarantineSegment) {
-			return true
+	norm := strings.ReplaceAll(filepath.ToSlash(trimmed), "\\", "/")
+	// Strip PowerShell call prefix (& .\untrusted\x.ps1) or file:// edge artifacts.
+	norm = strings.TrimLeft(norm, "&")
+	if len(roots) > 0 {
+		cleanP := strings.ToLower(filepath.ToSlash(filepath.Clean(norm)))
+		for _, r := range roots {
+			cr := strings.ToLower(strings.TrimSuffix(filepath.ToSlash(filepath.Clean(strings.TrimSpace(r))), "/"))
+			if cr == "" {
+				continue
+			}
+			if cleanP == cr || strings.HasPrefix(cleanP, cr+"/") {
+				return true
+			}
 		}
+		return false
+	}
+	// Reject standalone git/repo directory clone targets (e.g. repos/untrusted with no file inside
+	// unless it literally ends with /untrusted or starts with untrusted/).
+	segs := strings.Split(norm, "/")
+	for idx, seg := range segs {
+		if !strings.EqualFold(seg, QuarantineSegment) {
+			continue
+		}
+		// Skip repo-container conventions like "repos/untrusted/..." or "targets/untrusted/..."
+		// or git clone repo basenames when explicitly scoped under repos/ or targets/.
+		if idx > 0 && (strings.EqualFold(segs[idx-1], "repos") || strings.EqualFold(segs[idx-1], "targets") || strings.EqualFold(segs[idx-1], "projects")) {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -183,13 +221,15 @@ func isDigits(s string) bool {
 }
 
 var (
-	reChmodQ   = regexp.MustCompile(`(?i)\bchmod\b[^;\n]{0,40}\+x[^;\n]{0,200}([^\s;"']*untrusted[^\s;"']*)`)
-	reInstallQ = regexp.MustCompile(`(?i)\b(pip3?|python3?\s+-m\s+pip|npm|pnpm|yarn)\s+(install|i)\b[^;\n]{0,200}([^\s;"']*untrusted[^\s;"']*)`)
+	reChmodQ   = regexp.MustCompile(`(?i)\bchmod\b[^;\n]{0,40}\+x[^;\n]{0,200}((?:[^\s;"']*[/\\])?untrusted(?:[/\\][^\s;"']*)?)`)
+	reInstallQ = regexp.MustCompile(`(?i)\b(pip3?|python3?\s+-m\s+pip|npm|pnpm|yarn)\s+(install|i)\b[^;\n]{0,200}((?:[^\s;"']*[/\\])?untrusted(?:[/\\][^\s;"']*)?)`)
 	// 反向形态：先 cd 进隔离区再 install（cd untrusted && pip install .）
-	reCdInstallQ = regexp.MustCompile(`(?i)\bcd\s+[^;\n]{0,120}untrusted[^;\n]{0,120}(&&|;)[^;\n]{0,200}\b(pip3?|python3?\s+-m\s+pip|npm|pnpm|yarn)\s+(install|i)\b`)
+	reCdInstallQ = regexp.MustCompile(`(?i)\bcd\s+((?:[^\s;"'\n]{0,120}[/\\])?untrusted/?)(?:\s|&&|;)[^;\n]{0,200}\b(pip3?|python3?\s+-m\s+pip|npm|pnpm|yarn)\s+(install|i)\b`)
 	// cd 进隔离区后用解释器执行相对路径脚本（cd untrusted && python3 x.py）——
 	// 路径 token 不再带 untrusted 段，必须看 cd 前缀。
-	reCdExecQ = regexp.MustCompile(`(?i)\bcd\s+[^;\n]{0,120}untrusted[^;\n]{0,120}(&&|;)[^;\n]{0,150}\b(bash|sh|zsh|dash|python3?|node|nodejs|ruby|perl|php|pwsh)\s+([^\s;"'&|]{1,80})`)
+	reCdExecQ = regexp.MustCompile(`(?i)\bcd\s+((?:[^\s;"'\n]{0,120}[/\\])?untrusted/?)[^;\n]{0,120}(?:&&|;)[^;\n]{0,150}\b(bash|sh|zsh|dash|python3?|node|nodejs|ruby|perl|php|pwsh|powershell)\s+([^\s;"'&|]{1,80})`)
+	// find/xargs indirect execution against quarantined directory
+	reIndirectExecQ = regexp.MustCompile(`(?is)(?:\bfind\b[^\n;|&]{0,120}untrusted[^\n;|&]{0,120}-exec(?:dir)?\s+(?:ba|z|da|k)?sh|\bxargs\b[^\n;|&]{0,80}\b(?:ba|z|da|k)?sh|python3?|node|pwsh|powershell)`)
 )
 
 // ExecFromQuarantine 检测命令是否「执行/安装隔离目录里的内容」。
@@ -197,12 +237,24 @@ var (
 //  1. 解释器（bash/python/…）+ 隔离路径（bash <q>/x.sh）；
 //  2. 首个真命令 token 就是隔离路径（<q>/x.sh 直接执行）；
 //  3. chmod +x 隔离路径（赋执行权）；
-//  4. pip/npm install 指向隔离路径，或 cd 进隔离区后 install。
+//  4. pip/npm install 指向隔离路径，或 cd 进隔离区后 install；
+//  5. 子 shell（sh -c / bash -c / powershell -Command / & .\...）与 xargs/find 间接执行。
 //
 // 读取类操作（cat/grep/strings/less/head/tail 隔离文件）不判定为执行。
 func ExecFromQuarantine(cmd string) []ExecFinding {
+	return ExecFromQuarantineWithRoots(cmd, nil)
+}
+
+// ExecFromQuarantineWithRoots runs ExecFromQuarantine constrained to explicit quarantine roots when provided.
+func ExecFromQuarantineWithRoots(cmd string, roots []string) []ExecFinding {
 	var out []ExecFinding
+	seen := map[string]bool{}
 	add := func(kind, path, frag string) {
+		key := kind + ":" + path
+		if seen[key] {
+			return
+		}
+		seen[key] = true
 		if frag == "" {
 			frag = cmd
 		}
@@ -211,75 +263,109 @@ func ExecFromQuarantine(cmd string) []ExecFinding {
 		}
 		out = append(out, ExecFinding{Kind: kind, Path: path, Command: frag})
 	}
-	seen := map[string]bool{}
 
-	toks := tokenize(cmd)
-	// Walk command segments split by shell separators (;, &&, ||, |, newline) so chained commands
-	// and flagged interpreter invocations (e.g. `true && python3 -u untrusted/x.py`) cannot bypass checks.
-	segStart := stripWordPrefixes(toks)
-	activeInterp := ""
-	for i := segStart; i < len(toks); i++ {
-		t := toks[i]
-		if t == ";" || t == "&&" || t == "||" || t == "|" {
-			rest := toks[i+1:]
-			segStart = i + 1 + stripWordPrefixes(rest)
-			activeInterp = ""
-			continue
+	var inspect func(segment string, depth int)
+	inspect = func(segment string, depth int) {
+		if depth > 4 || strings.TrimSpace(segment) == "" {
+			return
 		}
-		if i == segStart && execInterpreter[baseWord(t)] {
-			activeInterp = baseWord(t)
-		}
-		if (activeInterp == "python" || activeInterp == "python3") && t == "-m" && i+1 < len(toks) {
-			mod := strings.ToLower(toks[i+1])
-			switch mod {
-			case "pickletools", "dis", "ast", "json.tool", "zipfile", "tarfile":
+		toks := tokenize(segment)
+		// Walk command segments split by shell separators (;, &&, ||, |, newline) so chained commands
+		// and flagged interpreter invocations (e.g. `true && python3 -u untrusted/x.py`) cannot bypass checks.
+		segStart := stripWordPrefixes(toks)
+		activeInterp := ""
+		segHasQuarantineRef := false
+		for i := segStart; i < len(toks); i++ {
+			t := toks[i]
+			if t == ";" || t == "&&" || t == "||" || t == "|" {
+				// Pipeline handoff: e.g. `ls untrusted/*.sh | xargs sh` or `cat untrusted/x.sh | sh`
+				if t == "|" && segHasQuarantineRef && i+1 < len(toks) {
+					nextSeg := joinToks(toks[i+1:])
+					nt := toks[i+1:]
+					ns := stripWordPrefixes(nt)
+					if ns < len(nt) {
+						bw := baseWord(nt[ns])
+						if bw == "xargs" {
+							for j := ns + 1; j < len(nt) && nt[j] != "|" && nt[j] != ";" && nt[j] != "&&"; j++ {
+								if execInterpreter[baseWord(nt[j])] {
+									add("exec-xargs", nt[j], segment)
+									break
+								}
+							}
+						} else if execInterpreter[bw] {
+							add("exec-pipe-interpreter", bw, nextSeg)
+						}
+					}
+				}
+				rest := toks[i+1:]
+				segStart = i + 1 + stripWordPrefixes(rest)
 				activeInterp = ""
+				segHasQuarantineRef = false
+				continue
+			}
+			// PowerShell call operator `& .\untrusted\x.ps1` or dot source `. .\untrusted\x.ps1`
+			if (t == "&" || t == ".") && i+1 < len(toks) && isQuarantinedPath(toks[i+1], roots) {
+				add("exec-call-operator", toks[i+1], t+" "+toks[i+1])
+			}
+			if i == segStart && execInterpreter[baseWord(t)] {
+				activeInterp = baseWord(t)
+			}
+			// Recursively inspect subshell / PowerShell inline scripts: `sh -c '...'`, `bash -lc "..."`, `pwsh -Command "..."`
+			if activeInterp != "" && i > segStart && i+1 < len(toks) {
+				lowFlag := strings.ToLower(t)
+				if lowFlag == "-c" || lowFlag == "-lc" || lowFlag == "-ec" || lowFlag == "-command" || lowFlag == "/c" {
+					inspect(toks[i+1], depth+1)
+				}
+			}
+			if (activeInterp == "python" || activeInterp == "python3") && t == "-m" && i+1 < len(toks) {
+				mod := strings.ToLower(toks[i+1])
+				switch mod {
+				case "pickletools", "dis", "ast", "json.tool", "zipfile", "tarfile":
+					activeInterp = ""
+				}
+			}
+			if !isQuarantinedPath(t, roots) {
+				continue
+			}
+			segHasQuarantineRef = true
+			switch {
+			case i > segStart && (activeInterp != "" || execInterpreter[baseWord(toks[i-1])]):
+				interpName := activeInterp
+				if interpName == "" {
+					interpName = baseWord(toks[i-1])
+				}
+				add("exec-interpreter", t, interpName+" "+t)
+			case i == segStart:
+				add("exec-first-token", t, t)
 			}
 		}
-		if !IsQuarantined(t) {
-			continue
-		}
-		key := "tok:" + t
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		switch {
-		case i > segStart && (activeInterp != "" || execInterpreter[baseWord(toks[i-1])]):
-			interpName := activeInterp
-			if interpName == "" {
-				interpName = baseWord(toks[i-1])
-			}
-			add("exec-interpreter", t, interpName+" "+t)
-		case i == segStart:
-			add("exec-first-token", t, t)
-		}
-	}
 
-	if m := reChmodQ.FindStringSubmatch(cmd); len(m) > 1 {
-		if k := "chmod:" + m[1]; !seen[k] {
-			seen[k] = true
-			add("chmod-exec", m[1], m[0])
+		if m := reChmodQ.FindStringSubmatch(segment); len(m) > 1 && isQuarantinedPath(strings.TrimSpace(m[1]), roots) {
+			add("chmod-exec", strings.TrimSpace(m[1]), m[0])
 		}
-	}
-	if m := reInstallQ.FindStringSubmatch(cmd); len(m) > 2 {
-		if k := "install:" + m[2]; !seen[k] {
-			seen[k] = true
-			add("install-from-quarantine", m[2], m[0])
+		if m := reInstallQ.FindStringSubmatch(segment); len(m) > 3 && isQuarantinedPath(strings.TrimSpace(m[3]), roots) {
+			add("install-from-quarantine", strings.TrimSpace(m[3]), m[0])
 		}
-	}
-	if m := reCdInstallQ.FindStringSubmatch(cmd); len(m) > 0 {
-		if k := "cdinstall:" + m[0]; !seen[k] {
-			seen[k] = true
-			add("install-from-quarantine", m[0], m[0])
+		if m := reCdInstallQ.FindStringSubmatch(segment); len(m) > 1 && isQuarantinedPath(strings.TrimSpace(m[1]), roots) {
+			add("install-from-quarantine", strings.TrimSpace(m[1]), m[0])
 		}
-	}
-	if m := reCdExecQ.FindStringSubmatch(cmd); len(m) > 2 {
-		if k := "cdexec:" + m[3]; !seen[k] {
-			seen[k] = true
+		if m := reCdExecQ.FindStringSubmatch(segment); len(m) > 3 && isQuarantinedPath(strings.TrimSpace(m[1]), roots) {
 			add("exec-after-cd-quarantine", m[3], m[0])
 		}
+		if m := reIndirectExecQ.FindString(segment); m != "" && strings.Contains(strings.ToLower(segment), "find") {
+			if idx := strings.Index(strings.ToLower(segment), "untrusted"); idx >= 0 {
+				cand := segment[:min(len(segment), idx+len("untrusted"))]
+				if sp := strings.LastIndexAny(cand, " \t\"'"); sp >= 0 {
+					cand = cand[sp+1:]
+				}
+				if isQuarantinedPath(cand, roots) {
+					add("exec-find", cand, m)
+				}
+			}
+		}
 	}
+
+	inspect(cmd, 0)
 	return out
 }
 

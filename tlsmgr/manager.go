@@ -106,6 +106,7 @@ type Manager struct {
 	running  bool
 	nextRun  time.Time
 	acmeStop context.CancelFunc
+	acmeWG   sync.WaitGroup
 	renewMu  sync.Mutex
 	// installMu 串行化 Import/GenerateSelfSigned/ACME 的证书写入，避免 key/cert
 	// 交叉写与 .bak 回滚互相覆盖；caMu 单独保护本地 CA 的首次创建。
@@ -146,6 +147,27 @@ func (m *Manager) CancelACME() bool {
 	}
 	cancel()
 	return true
+}
+
+// Shutdown cancels any background ACME goroutines and waits for them to finish
+// or for ctx to expire.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.CancelACME()
+	done := make(chan struct{})
+	go func() {
+		m.acmeWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (m *Manager) setACMECancel(cancel context.CancelFunc) {
@@ -304,7 +326,9 @@ func (m *Manager) Ensure(ctx context.Context) error {
 			}
 		}
 		if len(s.ACME.Identifiers) > 0 {
+			m.acmeWG.Add(1)
 			go func(plan acmeStartAction) {
+				defer m.acmeWG.Done()
 				var err error
 				if plan == acmeStartRenew {
 					_, err = m.RenewACME(ctx, s.ACME)

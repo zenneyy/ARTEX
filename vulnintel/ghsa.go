@@ -10,6 +10,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/Autumn-27/artex/config"
+)
+
+const (
+	defaultGHSAURL = "https://api.github.com"
+	defaultOSVURL  = "https://api.osv.dev"
 )
 
 // GitHub Advisory Database 客户端。
@@ -50,12 +58,24 @@ type GhsaClient struct {
 
 // NewGhsaClient 建一个 GHSA 客户端。
 func NewGhsaClient(token string, proxyURL string) (*GhsaClient, error) {
-	transport, err := newFallbackTransport(proxyURL)
+	return NewGhsaClientWithConfig(token, proxyURL, Config{})
+}
+
+// NewGhsaClientWithConfig constructs a GhsaClient wired from Config and config.Snapshot().Config.VulnIntel.
+func NewGhsaClientWithConfig(token string, proxyURL string, cfg Config) (*GhsaClient, error) {
+	transport, err := newFallbackTransportWithFallback(proxyURL, cfg.AllowDirectFallback)
 	if err != nil {
 		return nil, err
 	}
+	base := strings.TrimSpace(cfg.GHSAURL)
+	if base == "" {
+		base = strings.TrimSpace(config.Snapshot().Config.VulnIntel.GHSAURL)
+	}
+	if base == "" {
+		base = defaultGHSAURL
+	}
 	return &GhsaClient{
-		Base:   "https://api.github.com",
+		Base:   strings.TrimRight(base, "/"),
 		Token:  strings.TrimSpace(token),
 		HTTP:   &http.Client{Timeout: 60 * time.Second, Transport: transport},
 		PerPag: 100,
@@ -206,6 +226,17 @@ type GhsaAffected struct {
 //
 // 游标语义：sort=updated&direction=desc 时按 updated_at 倒序返回，
 // 调用方用 since 过滤 updated_at > since 即可做增量。
+func (c *GhsaClient) baseURL() string {
+	b := strings.TrimRight(strings.TrimSpace(c.Base), "/")
+	if b != "" {
+		return b
+	}
+	if u := strings.TrimRight(strings.TrimSpace(config.Snapshot().Config.VulnIntel.GHSAURL), "/"); u != "" {
+		return u
+	}
+	return defaultGHSAURL
+}
+
 func (c *GhsaClient) FetchAdvisories(ctx context.Context, since time.Time, page int) ([]GhsaAdvisory, error) {
 	perPage := c.PerPag
 	if perPage <= 0 || perPage > 100 {
@@ -217,7 +248,7 @@ func (c *GhsaClient) FetchAdvisories(ctx context.Context, since time.Time, page 
 	q.Set("sort", "updated")
 	q.Set("direction", "desc")
 
-	u := c.Base + "/advisories?" + q.Encode()
+	u := c.baseURL() + "/advisories?" + q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -261,7 +292,7 @@ func (c *GhsaClient) FetchByCVEID(ctx context.Context, cveID string) ([]GhsaAdvi
 	q := url.Values{}
 	q.Set("cve_id", cveID)
 	q.Set("per_page", "10")
-	u := c.Base + "/advisories?" + q.Encode()
+	u := c.baseURL() + "/advisories?" + q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -316,15 +347,13 @@ func ParseGhsa(a GhsaAdvisory) GhsaFinding {
 		Cwes:  []string{},
 	}
 	if f.Title == "" {
-		f.Title = a.Description
+		f.Title = strings.TrimSpace(a.Description)
 	}
-	if len(f.Title) > 300 {
-		f.Title = f.Title[:300]
-	}
+	f.Title = clipRunes(f.Title, 300)
 	// 主键：CVE 优先（能与 NVD 的记录合并成一条）。
-	f.ID = strings.TrimSpace(a.CVEID)
+	f.ID = strings.ToUpper(strings.TrimSpace(a.CVEID))
 	if f.ID == "" {
-		f.ID = a.GHSID
+		f.ID = strings.TrimSpace(a.GHSID)
 	}
 	// 严重度：先看 CVSS 分数，再看文本。
 	if a.CVSS != nil && a.CVSS.Score > 0 {
@@ -399,4 +428,156 @@ func severityFromText(s string) string {
 	default:
 		return "UNKNOWN"
 	}
+}
+
+func clipRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || s == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:maxRunes])
+}
+
+// OSVClient queries OSV.dev-compatible vulnerability APIs using VulnIntel.OSVURL.
+type OSVClient struct {
+	Base string
+	HTTP *http.Client
+}
+
+// NewOSVClientWithConfig constructs an OSVClient wired from Config and config.Snapshot().Config.VulnIntel.OSVURL.
+func NewOSVClientWithConfig(proxyURL string, cfg Config) (*OSVClient, error) {
+	transport, err := newFallbackTransportWithFallback(proxyURL, cfg.AllowDirectFallback)
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimSpace(cfg.OSVURL)
+	if base == "" {
+		base = strings.TrimSpace(config.Snapshot().Config.VulnIntel.OSVURL)
+	}
+	if base == "" {
+		base = defaultOSVURL
+	}
+	return &OSVClient{
+		Base: strings.TrimRight(base, "/"),
+		HTTP: &http.Client{Timeout: 60 * time.Second, Transport: transport},
+	}, nil
+}
+
+// FetchOSVVuln retrieves a vulnerability record by CVE/GHSA/OSV ID from /v1/vulns/{id}.
+func (c *OSVClient) FetchOSVVuln(ctx context.Context, vulnID string) (*GhsaFinding, error) {
+	id := strings.TrimSpace(vulnID)
+	if id == "" {
+		return nil, fmt.Errorf("osv: empty vuln id")
+	}
+	base := strings.TrimRight(strings.TrimSpace(c.Base), "/")
+	if base == "" {
+		base = defaultOSVURL
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/vulns/"+url.PathEscape(id), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "artex-vulnintel")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("osv: status %d: %s", resp.StatusCode, snippet(body))
+	}
+	var doc struct {
+		ID        string   `json:"id"`
+		Aliases   []string `json:"aliases"`
+		Summary   string   `json:"summary"`
+		Details   string   `json:"details"`
+		Published string   `json:"published"`
+		Modified  string   `json:"modified"`
+		Affected  []struct {
+			Package struct {
+				Ecosystem string `json:"ecosystem"`
+				Name      string `json:"name"`
+			} `json:"package"`
+			Ranges []struct {
+				Type   string `json:"type"`
+				Events []struct {
+					Introduced string `json:"introduced"`
+					Fixed      string `json:"fixed"`
+					LastAff    string `json:"last_affected"`
+				} `json:"events"`
+			} `json:"ranges"`
+		} `json:"affected"`
+		References []struct {
+			URL string `json:"url"`
+		} `json:"references"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, fmt.Errorf("osv: decode: %w", err)
+	}
+	f := GhsaFinding{
+		ID:    strings.ToUpper(strings.TrimSpace(doc.ID)),
+		GHSID: doc.ID,
+		Title: clipRunes(strings.TrimSpace(doc.Summary), 300),
+	}
+	if f.Title == "" {
+		f.Title = clipRunes(strings.TrimSpace(doc.Details), 300)
+	}
+	for _, al := range doc.Aliases {
+		if strings.HasPrefix(strings.ToUpper(al), "CVE-") {
+			f.ID = strings.ToUpper(al)
+			break
+		}
+	}
+	if t, err := time.Parse(time.RFC3339, doc.Published); err == nil {
+		f.Published = t
+	}
+	if t, err := time.Parse(time.RFC3339, doc.Modified); err == nil {
+		f.Updated = t
+	}
+	for _, r := range doc.References {
+		if strings.TrimSpace(r.URL) != "" {
+			f.Refs = append(f.Refs, strings.TrimSpace(r.URL))
+		}
+	}
+	for _, af := range doc.Affected {
+		if af.Package.Name == "" {
+			continue
+		}
+		for _, rg := range af.Ranges {
+			var parts []string
+			var fixed string
+			for _, ev := range rg.Events {
+				if ev.Introduced != "" && ev.Introduced != "0" {
+					parts = append(parts, ">= "+ev.Introduced)
+				}
+				if ev.Fixed != "" {
+					parts = append(parts, "< "+ev.Fixed)
+					fixed = ev.Fixed
+				}
+				if ev.LastAff != "" {
+					parts = append(parts, "<= "+ev.LastAff)
+				}
+			}
+			if len(parts) > 0 {
+				f.Packages = append(f.Packages, GhsaPackage{
+					Ecosystem:      af.Package.Ecosystem,
+					Name:           af.Package.Name,
+					Range:          strings.Join(parts, ", "),
+					PatchedVersion: fixed,
+				})
+			}
+		}
+	}
+	return &f, nil
 }

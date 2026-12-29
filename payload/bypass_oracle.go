@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // DifferentialProbe defines one controlled oracle input used to map WAF/filter boundaries.
@@ -54,6 +55,8 @@ type BypassOracleReport struct {
 	DetectedWAF           string              `json:"detected_waf,omitempty"`
 	BlockedTokens         []string            `json:"blocked_tokens,omitempty"`
 	SurvivingTokens       []string            `json:"surviving_tokens,omitempty"`
+	SurvivingChars        string              `json:"surviving_chars,omitempty"`
+	SurvivingFramings     []string            `json:"surviving_framings,omitempty"`
 	BypassDiscovered      bool                `json:"bypass_discovered"`
 	WinningTechnique      string              `json:"winning_technique,omitempty"`
 	WinningEncoding       string              `json:"winning_encoding,omitempty"`
@@ -71,9 +74,7 @@ type BypassOracleReport struct {
 //  1. Which individual delimiters survive unblocked and unescaped (", ', <, >, (, ), `, {, }, ;, /, $, \)
 //  2. Which HTTP transport framings the endpoint accepts without WAF rejection (form, json, multipart, hpp, cookie, path_param, xml, method override)
 func BuildAtomicConstraintProbes(baseValue, nonce string) []DifferentialProbe {
-	if nonce == "" {
-		nonce = "ax9k2"
-	}
+	nonce = resolveNonce(nonce)
 	base := strings.TrimSpace(baseValue)
 	if base == "" {
 		base = "1"
@@ -200,9 +201,7 @@ func SelectAdaptiveTransformTracks(blockedTokens []string, survivingChars string
 func BuildDifferentialProbeSet(domain, vulnClass, baseValue, nonce string) []DifferentialProbe {
 	cls := strings.ToLower(strings.TrimSpace(vulnClass))
 	dom := strings.ToLower(strings.TrimSpace(domain))
-	if nonce == "" {
-		nonce = "ax9k2"
-	}
+	nonce = resolveNonce(nonce)
 	base := strings.TrimSpace(baseValue)
 	if base == "" {
 		base = "1"
@@ -321,6 +320,12 @@ func AnalyzeBypassResponses(domain, vulnClass string, baseline ProbeResult, prob
 	}
 	blockedSeen := map[string]bool{}
 	survivingSeen := map[string]bool{}
+	survCharSeen := map[rune]bool{}
+	var survCharBuf strings.Builder
+	framingSeen := map[string]bool{}
+	var survFramings []string
+	var seedPayloads []string
+	seedSeen := map[string]bool{}
 
 	type rankedWin struct {
 		score int
@@ -350,6 +355,29 @@ func AnalyzeBypassResponses(domain, vulnClass string, baseline ProbeResult, prob
 			if !survivingSeen[tok] {
 				survivingSeen[tok] = true
 				rep.SurvivingTokens = append(rep.SurvivingTokens, tok)
+			}
+			// Classify surviving atomic single-character delimiters separately from transport framings
+			// so framing labels like "POST_form" never pollute character-survival filtering.
+			if pr.Probe.Layer == "atomic_char" || utf8.RuneCountInString(tok) == 1 {
+				r, _ := utf8.DecodeRuneInString(tok)
+				if r != utf8.RuneError && !survCharSeen[r] {
+					survCharSeen[r] = true
+					survCharBuf.WriteRune(r)
+				}
+			}
+			if pr.Probe.Layer == "transport" || pr.Probe.Layer == "header_override" {
+				fr := strings.ToLower(strings.TrimSpace(pr.Probe.Framing))
+				if fr == "" {
+					fr = strings.ToLower(strings.TrimSpace(pr.Probe.ParamIn))
+				}
+				if fr != "" && !framingSeen[fr] {
+					framingSeen[fr] = true
+					survFramings = append(survFramings, fr)
+				}
+			}
+			if pr.Probe.Payload != "" && pr.Probe.Layer != "atomic_char" && !seedSeen[pr.Probe.Payload] {
+				seedSeen[pr.Probe.Payload] = true
+				seedPayloads = append(seedPayloads, pr.Probe.Payload)
 			}
 			// Check if an alternative/adaptive layer/evasion probe passed where naive tokens fail or survived cleanly.
 			isAlternative := pr.Probe.Layer == "event_handler" || pr.Probe.Layer == "encoding" || pr.Probe.Layer == "transport" || pr.Probe.Layer == "header_override" || pr.Probe.Layer == "adaptive_bypass" || pr.Probe.Layer == "custom"
@@ -420,9 +448,11 @@ func AnalyzeBypassResponses(domain, vulnClass string, baseline ProbeResult, prob
 		}
 	}
 
+	rep.SurvivingChars = survCharBuf.String()
+	rep.SurvivingFramings = survFramings
+
 	// Derive recommended encoding transforms dynamically from observed blocked/surviving tokens
-	survJoined := strings.Join(rep.SurvivingTokens, "")
-	for _, seq := range SelectAdaptiveTransformTracks(rep.BlockedTokens, survJoined, vulnClass) {
+	for _, seq := range SelectAdaptiveTransformTracks(rep.BlockedTokens, rep.SurvivingChars, vulnClass) {
 		if len(seq) > 0 {
 			rep.RecommendedTransforms = append(rep.RecommendedTransforms, strings.Join(seq, "->"))
 		}
@@ -435,12 +465,43 @@ func AnalyzeBypassResponses(domain, vulnClass string, baseline ProbeResult, prob
 	if wafArg == "" && len(rep.BlockedTokens) > 0 {
 		wafArg = "generic"
 	}
-	rep.RecommendedPayloads = SynthesizeAdaptivePayloads(AdaptiveSpec{
-		VulnClass:      vulnClass,
-		WAFVendor:      wafArg,
-		CSPHeader:      cspHeader,
-		SurvivingChars: strings.Join(rep.SurvivingTokens, ""),
-		BlockedTokens:  rep.BlockedTokens,
+	spec := AdaptiveSpec{
+		VulnClass:         vulnClass,
+		WAFVendor:         wafArg,
+		CSPHeader:         cspHeader,
+		SurvivingChars:    rep.SurvivingChars,
+		SurvivingFramings: rep.SurvivingFramings,
+		BlockedTokens:     rep.BlockedTokens,
+	}
+	baseCands := SynthesizeAdaptivePayloads(spec)
+	for i, c := range baseCands {
+		if i >= 6 {
+			break
+		}
+		if !seedSeen[c.Payload] {
+			seedSeen[c.Payload] = true
+			seedPayloads = append(seedPayloads, c.Payload)
+		}
+	}
+	mutatedCands := MutateForConstraints(seedPayloads, spec)
+	recSeen := map[string]bool{}
+	for _, c := range baseCands {
+		if !recSeen[c.Payload] {
+			recSeen[c.Payload] = true
+			rep.RecommendedPayloads = append(rep.RecommendedPayloads, c)
+		}
+	}
+	for _, c := range mutatedCands {
+		if !recSeen[c.Payload] {
+			recSeen[c.Payload] = true
+			rep.RecommendedPayloads = append(rep.RecommendedPayloads, c)
+		}
+	}
+	sort.SliceStable(rep.RecommendedPayloads, func(i, j int) bool {
+		if rep.RecommendedPayloads[i].ConstraintsMet != rep.RecommendedPayloads[j].ConstraintsMet {
+			return rep.RecommendedPayloads[i].ConstraintsMet
+		}
+		return false
 	})
 
 	switch {

@@ -19,6 +19,7 @@ import (
 	"os/user"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -262,9 +263,9 @@ func (s *Server) start(parent context.Context, toolID, proxy string, sources Ins
 			j.setState(StateFailed)
 			j.append(fmt.Sprintf("[fail] %v\n", err))
 		default:
-			// 命令退出 0 不等于工具可用：脚本可能静默失败、装到 PATH 之外，
-			// 或装完仍是旧版本。不复检的话，任务显示「安装完成」而体检页
-			// 继续显示缺失，用户会反复点安装（2026-11-28 审计发现的死循环）。
+			// Invalidate cached negative LookPath/python probes before re-checking
+			// availability so newly installed binaries/modules are visible immediately.
+			hosttools.InvalidateProbeCache()
 			if !tool.AvailableInPath() {
 				err = fmt.Errorf("%s 安装命令已结束，但工具仍不可用", tool.Name)
 				j.setErr(err)
@@ -292,7 +293,7 @@ func (s *Server) Get(id string) (*Job, bool) {
 	return j, ok
 }
 
-// List 全部任务(新→旧)。
+// List 全部任务(新→旧).
 func (s *Server) List() []*Job {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -300,6 +301,9 @@ func (s *Server) List() []*Job {
 	for _, j := range s.jobs {
 		out = append(out, j)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].StartedAt.After(out[j].StartedAt)
+	})
 	return out
 }
 
@@ -411,7 +415,7 @@ func (s *Server) runApt(ctx context.Context, j *Job, tool hosttools.Tool, proxy,
 		updateArgs = append(updateArgs, "-o", "APT::Get::List-Cleanup=false")
 		updateArgs = append(updateArgs, sourceArgs...)
 	}
-	env := []string{"DEBIAN_FRONTEND=noninteractive"}
+	env := proxyEnv(proxy)
 	if code, err := s.execLogged(ctx, j, update[0], updateArgs, env); err != nil {
 		j.append(fmt.Sprintf("[warn] 索引刷新失败(退出码 %d),继续尝试安装\n", code))
 	}
@@ -473,9 +477,9 @@ func proxyEnv(proxy string) []string {
 		"PIP_DISABLE_PIP_VERSION_CHECK=1",
 		"DEBIAN_FRONTEND=noninteractive",
 		// hostd 的 ProtectHome=true 会让 /root 不可写；pip/gem 默认把缓存写 HOME。
-		"HOME=/var/lib/pojun-hostd",
-		"XDG_CACHE_HOME=/var/cache/pojun-hostd",
-		"PIP_CACHE_DIR=/var/cache/pojun-hostd/pip",
+		"HOME=/var/lib/artex-hostd",
+		"XDG_CACHE_HOME=/var/cache/artex-hostd",
+		"PIP_CACHE_DIR=/var/cache/artex-hostd/pip",
 	}
 	if proxy == "" {
 		return env
@@ -513,8 +517,12 @@ func (s *Server) runGitHub(ctx context.Context, j *Job, tool hosttools.Tool, pro
 		j.append(fmt.Sprintf("[*] 下载 %s\n", u))
 
 		for attempt := 1; attempt <= 3; attempt++ {
-			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-			req.Header.Set("User-Agent", "pojun-hostd")
+			req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			if rerr != nil {
+				lastErr = rerr
+				break
+			}
+			req.Header.Set("User-Agent", "artex-hostd")
 			resp, err := client.Do(req)
 			if err == nil && resp.StatusCode == http.StatusOK {
 				blob, err = io.ReadAll(io.LimitReader(resp.Body, 128<<20))
@@ -751,9 +759,12 @@ func latestTag(ctx context.Context, client *http.Client, apiURL string) (string,
 }
 
 func latestTagViaAPI(ctx context.Context, client *http.Client, apiURL string) (string, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return "", err
+	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "pojun-hostd")
+	req.Header.Set("User-Agent", "artex-hostd")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -776,8 +787,11 @@ func latestTagViaAPI(ctx context.Context, client *http.Client, apiURL string) (s
 
 // latestTagViaRedirect 不跟随重定向，从 Location 路径末尾取 tag。
 func latestTagViaRedirect(ctx context.Context, client *http.Client, url string) (string, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	req.Header.Set("User-Agent", "pojun-hostd")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "artex-hostd")
 	// 不跟随：拿到 302 的 Location 即可（跟随后会落到 release 页 HTML）。
 	noFollow := *client
 	noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -785,7 +799,8 @@ func latestTagViaRedirect(ctx context.Context, client *http.Client, url string) 
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
 	loc := resp.Header.Get("Location")
 	if loc == "" {
 		return "", fmt.Errorf("HTTP %d 且无 Location", resp.StatusCode)
@@ -807,7 +822,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{
-			"ok": true, "service": "pojun-hostd",
+			"ok": true, "service": "artex-hostd",
 			"version": s.Version,
 			"pkg_mgr": string(s.pkgMgr),
 			"tools":   len(hosttools.Inventory()),
@@ -817,7 +832,7 @@ func (s *Server) Handler() http.Handler {
 	// /version 供主服务做版本对齐：主程序自我升级后会拿自己的版本号来敲门，
 	// 助手发现自己落后就自我换装（见 UpgradeSelf 的注释：只能由它自己来做）。
 	mux.HandleFunc("GET /version", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"service": "pojun-hostd", "version": s.Version, "install_sources": true})
+		writeJSON(w, 200, map[string]any{"service": "artex-hostd", "version": s.Version, "install_sources": true})
 	})
 
 	mux.HandleFunc("POST /self-upgrade", func(w http.ResponseWriter, r *http.Request) {
@@ -890,6 +905,9 @@ func (s *Server) Handler() http.Handler {
 		}
 		writeJSON(w, 201, job)
 	}
+	mux.HandleFunc("GET /jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"jobs": s.List()})
+	})
 	mux.HandleFunc("POST /jobs", startJob)
 	// With a selected mirror, old helpers must reject the job instead of silently
 	// ignoring the preset and downloading from the default source.

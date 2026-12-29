@@ -9,8 +9,14 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+)
+
+const (
+	defaultSniffConcurrency = 512
+	localHostCacheTTL       = 20 * time.Second
 )
 
 // SniffListener serves TLS and plain HTTP on the same TCP port. The first byte
@@ -21,8 +27,9 @@ import (
 // （否则攻击者开一堆不发数据的连接就能把新连接饿死）。
 type SniffListener struct {
 	net.Listener
-	TLSConfig   *tls.Config
-	PeekTimeout time.Duration
+	TLSConfig     *tls.Config
+	PeekTimeout   time.Duration
+	MaxConcurrent int
 
 	once      sync.Once
 	results   chan sniffResult
@@ -75,6 +82,11 @@ func (l *SniffListener) deliver(r sniffResult) {
 func (l *SniffListener) start() {
 	l.once.Do(func() {
 		l.results = make(chan sniffResult, 128)
+		maxConc := l.MaxConcurrent
+		if maxConc <= 0 {
+			maxConc = defaultSniffConcurrency
+		}
+		sem := make(chan struct{}, maxConc)
 		go func() {
 			var backoff time.Duration
 			for {
@@ -99,11 +111,18 @@ func (l *SniffListener) start() {
 					return
 				}
 				backoff = 0
-				go func(c net.Conn) {
-					if conn := l.classify(c); conn != nil {
-						l.deliver(sniffResult{conn: conn})
-					}
-				}(c)
+				select {
+				case sem <- struct{}{}:
+					go func(c net.Conn) {
+						defer func() { <-sem }()
+						if conn := l.classify(c); conn != nil {
+							l.deliver(sniffResult{conn: conn})
+						}
+					}(c)
+				case <-l.doneCh():
+					_ = c.Close()
+					return
+				}
 			}
 		}()
 	})
@@ -216,6 +235,51 @@ func hostAllowed(host string, allowed map[string]bool) bool {
 	return false
 }
 
+type localHostSet struct {
+	ips       map[string]struct{}
+	hostname  string
+	expiresAt int64
+}
+
+var (
+	localHostsCache     atomic.Pointer[localHostSet]
+	localHostsRefreshMu sync.Mutex
+)
+
+func getLocalHostSet() *localHostSet {
+	now := time.Now().UnixNano()
+	if snap := localHostsCache.Load(); snap != nil && now < snap.expiresAt {
+		return snap
+	}
+	localHostsRefreshMu.Lock()
+	defer localHostsRefreshMu.Unlock()
+	now = time.Now().UnixNano()
+	if snap := localHostsCache.Load(); snap != nil && now < snap.expiresAt {
+		return snap
+	}
+	ips := make(map[string]struct{}, 8)
+	ifaces, _ := net.Interfaces()
+	for _, iface := range ifaces {
+		addrs, _ := iface.Addrs()
+		for _, a := range addrs {
+			if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP != nil {
+				ips[ipnet.IP.String()] = struct{}{}
+			}
+		}
+	}
+	host := ""
+	if h, err := os.Hostname(); err == nil {
+		host = strings.TrimSuffix(h, ".")
+	}
+	fresh := &localHostSet{
+		ips:       ips,
+		hostname:  host,
+		expiresAt: time.Now().Add(localHostCacheTTL).UnixNano(),
+	}
+	localHostsCache.Store(fresh)
+	return fresh
+}
+
 func isLocalRedirectHost(host string) bool {
 	if host == "localhost" {
 		return true
@@ -224,21 +288,12 @@ func isLocalRedirectHost(host string) bool {
 		if ip.IsLoopback() || ip.IsUnspecified() {
 			return true
 		}
-		ifaces, _ := net.Interfaces()
-		for _, iface := range ifaces {
-			addrs, _ := iface.Addrs()
-			for _, a := range addrs {
-				if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.Equal(ip) {
-					return true
-				}
-			}
-		}
-		return false
+		snap := getLocalHostSet()
+		_, ok := snap.ips[ip.String()]
+		return ok
 	}
-	if h, err := os.Hostname(); err == nil && strings.EqualFold(strings.TrimSuffix(h, "."), host) {
-		return true
-	}
-	return false
+	snap := getLocalHostSet()
+	return snap.hostname != "" && strings.EqualFold(snap.hostname, host)
 }
 
 func httpsPort(addr string) string {

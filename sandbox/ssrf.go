@@ -3,45 +3,96 @@ package sandbox
 import (
 	"context"
 	"fmt"
-	"math/big"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
+	"golang.org/x/sync/singleflight"
 )
 
 var (
-	ssrfLinkLocalV4   = mustCIDR("169.254.0.0/16")
-	ssrfLinkLocalV6   = mustCIDR("fe80::/10")
-	ssrfCGNAT         = mustCIDR("100.64.0.0/10")
-	ssrfThisNetV4     = mustCIDR("0.0.0.0/8")
-	ssrfAWSIMDSv6     = net.ParseIP("fd00:ec2::254")
-	ssrfAlibabaIMDSv4 = net.ParseIP("100.100.100.200")
+	ssrfLinkLocalV4   = netip.MustParsePrefix("169.254.0.0/16")
+	ssrfLinkLocalV6   = netip.MustParsePrefix("fe80::/10")
+	ssrfCGNAT         = netip.MustParsePrefix("100.64.0.0/10")
+	ssrfThisNetV4     = netip.MustParsePrefix("0.0.0.0/8")
+	ssrfNAT64Prefix   = netip.MustParsePrefix("64:ff9b::/96")
+	ssrf6to4Prefix    = netip.MustParsePrefix("2002::/16")
+	ssrfAWSIMDSv6     = netip.MustParseAddr("fd00:ec2::254")
+	ssrfAlibabaIMDSv4 = netip.MustParseAddr("100.100.100.200")
 )
 
-func mustCIDR(cidr string) *net.IPNet {
-	_, n, err := net.ParseCIDR(cidr)
-	if err != nil {
-		panic(err)
-	}
-	return n
+const ssrfDNSCacheTTL = 5 * time.Second
+
+type ssrfDNSCacheEntry struct {
+	addrs     []netip.Addr
+	expiresAt time.Time
 }
 
-func parseCanonicalSSRFIP(raw string) net.IP {
-	raw = strings.TrimSpace(strings.Trim(raw, "[]"))
-	if raw == "" {
-		return nil
+var (
+	ssrfDNSGroup singleflight.Group
+	ssrfDNSMu    sync.RWMutex
+	ssrfDNSCache = make(map[string]ssrfDNSCacheEntry, 128)
+)
+
+// SSRFOptions configures SSRF validation and dialing behavior.
+type SSRFOptions struct {
+	AllowAboutBlank              bool
+	BlockPrivate                 bool
+	RespectInternalTargetsConfig bool
+	FailClosedDNS                bool
+	BlockedPorts                 []int
+	DNSCacheTTL                  time.Duration
+}
+
+// DefaultSSRFOptions returns SSRFOptions honoring explicit blockPrivate,
+// blockedPorts, and config.Snapshot().Config.Sandbox.FailClosedDNS.
+func DefaultSSRFOptions(blockPrivate bool, blockedPorts ...int) SSRFOptions {
+	return SSRFOptions{
+		BlockPrivate:  blockPrivate,
+		FailClosedDNS: config.Snapshot().Config.Sandbox.FailClosedDNS,
+		BlockedPorts:  blockedPorts,
+		DNSCacheTTL:   ssrfDNSCacheTTL,
 	}
-	if zIdx := strings.Index(raw, "%"); zIdx > 0 && strings.Contains(raw, ":") {
+}
+
+func normalizeSSRFAddr(addr netip.Addr) netip.Addr {
+	if !addr.IsValid() {
+		return netip.Addr{}
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		if ssrfNAT64Prefix.Contains(addr) {
+			b := addr.As16()
+			return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		}
+		if ssrf6to4Prefix.Contains(addr) {
+			b := addr.As16()
+			return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+		}
+	}
+	return addr
+}
+
+func parseCanonicalSSRFAddr(raw string) (netip.Addr, bool) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) >= 2 && raw[0] == '[' && raw[len(raw)-1] == ']' {
+		raw = raw[1 : len(raw)-1]
+	}
+	if raw == "" {
+		return netip.Addr{}, false
+	}
+	if zIdx := strings.IndexByte(raw, '%'); zIdx > 0 && strings.IndexByte(raw, ':') >= 0 {
 		raw = raw[:zIdx]
 	}
-	if ip := net.ParseIP(raw); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			return ip4
-		}
-		return ip
+	if addr, err := netip.ParseAddr(raw); err == nil {
+		return normalizeSSRFAddr(addr), true
 	}
+
 	parseOctet := func(part string, maxVal uint64) (uint64, bool) {
 		p := strings.TrimSpace(part)
 		if p == "" {
@@ -49,9 +100,9 @@ func parseCanonicalSSRFIP(raw string) net.IP {
 		}
 		var val uint64
 		var err error
-		if strings.HasPrefix(p, "0x") || strings.HasPrefix(p, "0X") {
+		if len(p) > 2 && (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
 			val, err = strconv.ParseUint(p[2:], 16, 32)
-		} else if strings.HasPrefix(p, "0") && len(p) > 1 {
+		} else if len(p) > 1 && p[0] == '0' {
 			val, err = strconv.ParseUint(p[1:], 8, 32)
 		} else {
 			val, err = strconv.ParseUint(p, 10, 32)
@@ -61,20 +112,26 @@ func parseCanonicalSSRFIP(raw string) net.IP {
 		}
 		return val, true
 	}
-	if !strings.Contains(raw, ".") && !strings.Contains(raw, ":") {
-		var n *big.Int
-		var ok bool
-		if strings.HasPrefix(raw, "0x") || strings.HasPrefix(raw, "0X") {
-			n, ok = new(big.Int).SetString(raw[2:], 16)
-		} else if strings.HasPrefix(raw, "0") && len(raw) > 1 {
-			n, ok = new(big.Int).SetString(raw[1:], 8)
+
+	if strings.IndexByte(raw, '.') < 0 && strings.IndexByte(raw, ':') < 0 {
+		var val uint64
+		var err error
+		if len(raw) > 2 && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X') {
+			val, err = strconv.ParseUint(raw[2:], 16, 32)
+		} else if len(raw) > 1 && raw[0] == '0' {
+			val, err = strconv.ParseUint(raw[1:], 8, 32)
 		} else {
-			n, ok = new(big.Int).SetString(raw, 10)
+			val, err = strconv.ParseUint(raw, 10, 32)
 		}
-		if ok && n.Sign() >= 0 && n.Cmp(big.NewInt(0xFFFFFFFF)) <= 0 {
-			val := uint32(n.Uint64())
-			return net.IPv4(byte(val>>24), byte(val>>16), byte(val>>8), byte(val))
+		if err == nil && val <= 0xFFFFFFFF {
+			v := uint32(val)
+			return netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}), true
 		}
+		return netip.Addr{}, false
+	}
+
+	if strings.IndexByte(raw, ':') >= 0 {
+		return netip.Addr{}, false
 	}
 	parts := strings.Split(raw, ".")
 	switch len(parts) {
@@ -83,74 +140,169 @@ func parseCanonicalSSRFIP(raw string) net.IP {
 		for i, part := range parts {
 			val, ok := parseOctet(part, 255)
 			if !ok {
-				return nil
+				return netip.Addr{}, false
 			}
 			b[i] = byte(val)
 		}
-		return net.IPv4(b[0], b[1], b[2], b[3])
+		return netip.AddrFrom4(b), true
 	case 3:
 		a, okA := parseOctet(parts[0], 255)
 		b, okB := parseOctet(parts[1], 255)
 		c, okC := parseOctet(parts[2], 0xFFFF)
 		if okA && okB && okC {
-			return net.IPv4(byte(a), byte(b), byte(c>>8), byte(c))
+			return netip.AddrFrom4([4]byte{byte(a), byte(b), byte(c >> 8), byte(c)}), true
 		}
 	case 2:
 		a, okA := parseOctet(parts[0], 255)
 		b, okB := parseOctet(parts[1], 0xFFFFFF)
 		if okA && okB {
-			return net.IPv4(byte(a), byte(b>>16), byte(b>>8), byte(b))
+			return netip.AddrFrom4([4]byte{byte(a), byte(b >> 16), byte(b >> 8), byte(b)}), true
 		}
 	}
-	return nil
+	return netip.Addr{}, false
 }
 
-// CheckIPSSRF verifies an IP and optional port do not target metadata, link-local,
-// multicast, unspecified addresses, protected local control ports, or (when
-// blockPrivate is true) private RFC1918/ULA networks.
-func CheckIPSSRF(ip net.IP, port int, blockPrivate bool, blockedPorts ...int) error {
-	if ip == nil {
+func parseCanonicalSSRFIP(raw string) net.IP {
+	addr, ok := parseCanonicalSSRFAddr(raw)
+	if !ok {
+		return nil
+	}
+	s := addr.AsSlice()
+	return net.IP(s)
+}
+
+func checkSSRFAddr(addr netip.Addr, port int, blockPrivate bool, blockedPorts ...int) error {
+	if !addr.IsValid() {
 		return fmt.Errorf("empty IP address")
 	}
-	if ip4 := ip.To4(); ip4 != nil {
-		ip = ip4
+	addr = normalizeSSRFAddr(addr)
+	if addr.IsUnspecified() || (addr.Is4() && ssrfThisNetV4.Contains(addr)) {
+		return fmt.Errorf("unspecified IP %s is blocked", addr.String())
 	}
-	if ip.IsUnspecified() || (ip.To4() != nil && ssrfThisNetV4.Contains(ip)) {
-		return fmt.Errorf("unspecified IP %s is blocked", ip.String())
+	if addr.IsMulticast() {
+		return fmt.Errorf("multicast IP %s is blocked", addr.String())
 	}
-	if ip.IsMulticast() {
-		return fmt.Errorf("multicast IP %s is blocked", ip.String())
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		ssrfLinkLocalV4.Contains(addr) || ssrfLinkLocalV6.Contains(addr) ||
+		addr == ssrfAWSIMDSv6 || addr == ssrfAlibabaIMDSv4 {
+		return fmt.Errorf("link-local / cloud metadata IP %s is blocked", addr.String())
 	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ssrfLinkLocalV4.Contains(ip) || ssrfLinkLocalV6.Contains(ip) ||
-		ip.Equal(ssrfAWSIMDSv6) || ip.Equal(ssrfAlibabaIMDSv4) {
-		return fmt.Errorf("link-local / cloud metadata IP %s is blocked", ip.String())
-	}
-	if ip.IsLoopback() {
+	if addr.IsLoopback() {
 		for _, bp := range blockedPorts {
 			if bp > 0 && port == bp {
 				return fmt.Errorf("loopback control-plane port %d is blocked", port)
 			}
 		}
 		if blockPrivate {
-			return fmt.Errorf("loopback IP %s is blocked under strict external policy", ip.String())
+			return fmt.Errorf("loopback IP %s is blocked under strict external policy", addr.String())
 		}
 		return nil
 	}
-	if blockPrivate && (ip.IsPrivate() || ssrfCGNAT.Contains(ip)) {
-		return fmt.Errorf("private network IP %s is blocked", ip.String())
+	if blockPrivate && (addr.IsPrivate() || ssrfCGNAT.Contains(addr)) {
+		return fmt.Errorf("private network IP %s is blocked", addr.String())
 	}
 	return nil
+}
+
+// CheckIPSSRF verifies an IP and optional port do not target metadata, link-local,
+// multicast, unspecified addresses, protected local control ports, NAT64/6to4-wrapped
+// internal addresses, or (when blockPrivate is true) private RFC1918/ULA networks.
+func CheckIPSSRF(ip net.IP, port int, blockPrivate bool, blockedPorts ...int) error {
+	if ip == nil {
+		return fmt.Errorf("empty IP address")
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return fmt.Errorf("invalid IP address")
+	}
+	return checkSSRFAddr(addr, port, blockPrivate, blockedPorts...)
+}
+
+func resolveSSRFAddrsCached(ctx context.Context, host string, ttl time.Duration) ([]netip.Addr, error) {
+	if ttl <= 0 {
+		ttl = ssrfDNSCacheTTL
+	}
+	key := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
+	now := time.Now()
+
+	ssrfDNSMu.RLock()
+	if ent, ok := ssrfDNSCache[key]; ok && now.Before(ent.expiresAt) {
+		out := ent.addrs
+		ssrfDNSMu.RUnlock()
+		return out, nil
+	}
+	ssrfDNSMu.RUnlock()
+
+	v, err, _ := ssrfDNSGroup.Do(key, func() (any, error) {
+		resolveCtx := ctx
+		var cancel context.CancelFunc
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			resolveCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
+		} else {
+			resolveCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
+		}
+		defer cancel()
+
+		ips, err := net.DefaultResolver.LookupIPAddr(resolveCtx, key)
+		if err != nil {
+			return nil, err
+		}
+		addrs := make([]netip.Addr, 0, len(ips))
+		for _, ip := range ips {
+			if addr, ok := netip.AddrFromSlice(ip.IP); ok {
+				addrs = append(addrs, normalizeSSRFAddr(addr))
+			}
+		}
+		ssrfDNSMu.Lock()
+		if len(ssrfDNSCache) >= 4096 {
+			for k, e := range ssrfDNSCache {
+				if now.After(e.expiresAt) {
+					delete(ssrfDNSCache, k)
+				}
+			}
+			if len(ssrfDNSCache) >= 4096 {
+				ssrfDNSCache = make(map[string]ssrfDNSCacheEntry, 128)
+			}
+		}
+		ssrfDNSCache[key] = ssrfDNSCacheEntry{
+			addrs:     addrs,
+			expiresAt: time.Now().Add(ttl),
+		}
+		ssrfDNSMu.Unlock()
+		return addrs, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.([]netip.Addr), nil
+}
+
+func effectiveBlockPrivate(opts SSRFOptions) bool {
+	if opts.RespectInternalTargetsConfig && config.AllowInternalTargets() {
+		return false
+	}
+	return opts.BlockPrivate
+}
+
+func effectiveFailClosedDNS(opts SSRFOptions) bool {
+	return opts.FailClosedDNS || config.Snapshot().Config.Sandbox.FailClosedDNS
 }
 
 // ValidateExternalURL enforces HTTP/HTTPS (or optional about:blank) schemes and validates
 // destination host IPs against SSRF rules including metadata and control ports.
 func ValidateExternalURL(ctx context.Context, rawURL string, allowAboutBlank, blockPrivate bool, blockedPorts ...int) error {
+	opts := DefaultSSRFOptions(blockPrivate, blockedPorts...)
+	opts.AllowAboutBlank = allowAboutBlank
+	return ValidateExternalURLWithOptions(ctx, rawURL, opts)
+}
+
+// ValidateExternalURLWithOptions validates rawURL with explicit SSRF policy options.
+func ValidateExternalURLWithOptions(ctx context.Context, rawURL string, opts SSRFOptions) error {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return fmt.Errorf("empty URL")
 	}
-	if allowAboutBlank && strings.EqualFold(trimmed, "about:blank") {
+	if opts.AllowAboutBlank && strings.EqualFold(trimmed, "about:blank") {
 		return nil
 	}
 	u, err := url.Parse(trimmed)
@@ -166,27 +318,29 @@ func ValidateExternalURL(ctx context.Context, rawURL string, allowAboutBlank, bl
 		return fmt.Errorf("URL %q missing host", trimmed)
 	}
 	port := defaultSchemePort(scheme, u.Port())
+	blockPrivate := effectiveBlockPrivate(opts)
 
-	if ip := parseCanonicalSSRFIP(host); ip != nil {
-		return CheckIPSSRF(ip, port, blockPrivate, blockedPorts...)
+	if addr, ok := parseCanonicalSSRFAddr(host); ok {
+		return checkSSRFAddr(addr, port, blockPrivate, opts.BlockedPorts...)
 	}
 
 	if strings.EqualFold(host, "metadata.google.internal") || strings.EqualFold(host, "metadata") {
 		return fmt.Errorf("cloud metadata hostname %q is blocked", host)
 	}
 
-	resolveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+	addrs, err := resolveSSRFAddrsCached(ctx, host, opts.DNSCacheTTL)
 	if err != nil {
 		if strings.EqualFold(host, "localhost") {
-			return CheckIPSSRF(net.ParseIP("127.0.0.1"), port, blockPrivate, blockedPorts...)
+			return checkSSRFAddr(netip.AddrFrom4([4]byte{127, 0, 0, 1}), port, blockPrivate, opts.BlockedPorts...)
+		}
+		if effectiveFailClosedDNS(opts) {
+			return fmt.Errorf("fail-closed DNS resolution failed for %q: %w", host, err)
 		}
 		// Unresolvable host at pre-check time will still be verified at dial time if DialContext is wrapped.
 		return nil
 	}
 	for _, addr := range addrs {
-		if err := CheckIPSSRF(addr.IP, port, blockPrivate, blockedPorts...); err != nil {
+		if err := checkSSRFAddr(addr, port, blockPrivate, opts.BlockedPorts...); err != nil {
 			return err
 		}
 	}
@@ -195,6 +349,11 @@ func ValidateExternalURL(ctx context.Context, rawURL string, allowAboutBlank, bl
 
 // CheckHostPortSSRF validates a host:port pair (used by HTTP proxies and CONNECT tunnels).
 func CheckHostPortSSRF(ctx context.Context, hostport string, defaultPort int, blockPrivate bool, blockedPorts ...int) error {
+	return CheckHostPortSSRFWithOptions(ctx, hostport, defaultPort, DefaultSSRFOptions(blockPrivate, blockedPorts...))
+}
+
+// CheckHostPortSSRFWithOptions validates a host:port pair using explicit SSRFOptions.
+func CheckHostPortSSRFWithOptions(ctx context.Context, hostport string, defaultPort int, opts SSRFOptions) error {
 	host := strings.TrimRight(strings.TrimSpace(hostport), ".")
 	port := defaultPort
 	if h, p, err := net.SplitHostPort(hostport); err == nil {
@@ -208,24 +367,26 @@ func CheckHostPortSSRF(ctx context.Context, hostport string, defaultPort int, bl
 	if host == "" {
 		return fmt.Errorf("empty target host")
 	}
-	if ip := parseCanonicalSSRFIP(host); ip != nil {
-		return CheckIPSSRF(ip, port, blockPrivate, blockedPorts...)
+	blockPrivate := effectiveBlockPrivate(opts)
+	if addr, ok := parseCanonicalSSRFAddr(host); ok {
+		return checkSSRFAddr(addr, port, blockPrivate, opts.BlockedPorts...)
 	}
 	if strings.EqualFold(host, "metadata.google.internal") || strings.EqualFold(host, "metadata") {
 		return fmt.Errorf("cloud metadata hostname %q is blocked", host)
 	}
 	if strings.EqualFold(host, "localhost") {
-		return CheckIPSSRF(net.ParseIP("127.0.0.1"), port, blockPrivate, blockedPorts...)
+		return checkSSRFAddr(netip.AddrFrom4([4]byte{127, 0, 0, 1}), port, blockPrivate, opts.BlockedPorts...)
 	}
 
-	resolveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+	addrs, err := resolveSSRFAddrsCached(ctx, host, opts.DNSCacheTTL)
 	if err != nil {
+		if effectiveFailClosedDNS(opts) {
+			return fmt.Errorf("fail-closed DNS resolution failed for %q: %w", host, err)
+		}
 		return nil
 	}
 	for _, addr := range addrs {
-		if err := CheckIPSSRF(addr.IP, port, blockPrivate, blockedPorts...); err != nil {
+		if err := checkSSRFAddr(addr, port, blockPrivate, opts.BlockedPorts...); err != nil {
 			return err
 		}
 	}
@@ -235,6 +396,11 @@ func CheckHostPortSSRF(ctx context.Context, hostport string, defaultPort int, bl
 // SSRFProtectedDialContext returns a DialContext function verifying every resolved IP
 // against CheckIPSSRF at TCP connection time (defeating DNS rebinding / TOCTOU).
 func SSRFProtectedDialContext(blockPrivate bool, blockedPorts ...int) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return SSRFProtectedDialContextWithOptions(DefaultSSRFOptions(blockPrivate, blockedPorts...))
+}
+
+// SSRFProtectedDialContextWithOptions returns a DialContext function honoring explicit SSRFOptions.
+func SSRFProtectedDialContextWithOptions(opts SSRFOptions) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, portStr, err := net.SplitHostPort(addr)
@@ -242,32 +408,41 @@ func SSRFProtectedDialContext(blockPrivate bool, blockedPorts ...int) func(ctx c
 			return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
 		}
 		port, _ := strconv.Atoi(portStr)
-		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
-			if err := CheckIPSSRF(ip, port, blockPrivate, blockedPorts...); err != nil {
+		blockPrivate := effectiveBlockPrivate(opts)
+
+		if parsedAddr, ok := parseCanonicalSSRFAddr(host); ok {
+			if err := checkSSRFAddr(parsedAddr, port, blockPrivate, opts.BlockedPorts...); err != nil {
 				return nil, fmt.Errorf("SSRF blocked dial to %s: %w", addr, err)
 			}
-			return dialer.DialContext(ctx, network, addr)
+			return dialer.DialContext(ctx, network, net.JoinHostPort(parsedAddr.String(), portStr))
 		}
 		if strings.EqualFold(host, "metadata.google.internal") || strings.EqualFold(host, "metadata") {
 			return nil, fmt.Errorf("SSRF blocked dial to metadata hostname %q", host)
 		}
-		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		addrs, err := resolveSSRFAddrsCached(ctx, host, opts.DNSCacheTTL)
 		if err != nil {
 			return nil, err
 		}
-		var safeIP string
-		for _, cand := range ips {
-			if err := CheckIPSSRF(cand.IP, port, blockPrivate, blockedPorts...); err != nil {
-				return nil, fmt.Errorf("SSRF blocked dial to %s (%s): %w", host, cand.IP.String(), err)
-			}
-			if safeIP == "" {
-				safeIP = cand.IP.String()
-			}
-		}
-		if safeIP == "" {
+		if len(addrs) == 0 {
 			return nil, fmt.Errorf("no addresses resolved for %s", host)
 		}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(safeIP, portStr))
+		for _, cand := range addrs {
+			if err := checkSSRFAddr(cand, port, blockPrivate, opts.BlockedPorts...); err != nil {
+				return nil, fmt.Errorf("SSRF blocked dial to %s (%s): %w", host, cand.String(), err)
+			}
+		}
+		var lastErr error
+		for _, cand := range addrs {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(cand.String(), portStr))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
 	}
 }
 

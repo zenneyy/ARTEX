@@ -38,14 +38,6 @@ func sanitizeMirrors(in []string) []string {
 }
 
 // UpgradeSelf 把助手自己换装到指定 Release 版本。
-//
-// 为什么必须由助手自己做：它装在 root 拥有的 /usr/local/bin，而主服务受
-// ProtectSystem=strict 限制写不进去。
-//
-// 为什么是「自己下载」而不是「接收主服务递来的文件」：主服务只以运行业务用户的
-// 权限跑，一旦它被攻破，让助手安装它指定的任意二进制就等于把 root 执行权交出去。
-// 这里坚持自己从官方 Release 拉包、自己按 SHA256SUMS 校验、自己冒烟测试，
-// 主服务能影响的只有「装哪个已发布版本」，影响不到「装什么内容」。
 func (s *Server) UpgradeSelf(ctx context.Context, tag, proxy string, mirrors []string) error {
 	tag = strings.TrimSpace(tag)
 	if !ValidVersionTag(tag) {
@@ -64,19 +56,18 @@ func (s *Server) UpgradeSelf(ctx context.Context, tag, proxy string, mirrors []s
 	if err != nil {
 		return err
 	}
-	// zip 与临时二进制都落在目标目录：跨文件系统 rename 会失败，
-	// 而 /tmp 常常是独立挂载点。mirrors 只影响下载路径，内容仍由官方
-	// SHA256SUMS 兜底。
 	zipPath, err := selfupdate.FetchVerifiedZip(ctx, c, rel, mirrors, dir, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(zipPath) }()
 
-	tmp := filepath.Join(dir, ".pojun-hostd.new")
+	tmp := filepath.Join(dir, ".artex-hostd.new")
 	defer func() { _ = os.Remove(tmp) }()
-	if err := selfupdate.ExtractMember(zipPath, "pojun-hostd", tmp); err != nil {
-		return fmt.Errorf("发布包里没有 pojun-hostd：%w", err)
+	if err := selfupdate.ExtractMember(zipPath, "artex-hostd", tmp); err != nil {
+		if legErr := selfupdate.ExtractMember(zipPath, "pojun-hostd", tmp); legErr != nil {
+			return fmt.Errorf("发布包里没有 artex-hostd（或 pojun-hostd）：%w", err)
+		}
 	}
 	if err := selfupdate.SmokeTestBinary(tmp, "-version"); err != nil {
 		return fmt.Errorf("新版本无法在当前系统运行：%w", err)

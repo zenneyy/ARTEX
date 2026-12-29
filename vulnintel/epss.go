@@ -27,10 +27,15 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // defaultEPSSURL 是 FIRST 官方的每日评分地址（gz 形态，约 2.8MB）。
-const defaultEPSSURL = "https://epss.empiricalsecurity.com/epss_scores-current.csv.gz"
+const (
+	defaultEPSSURL   = "https://epss.empiricalsecurity.com/epss_scores-current.csv.gz"
+	maxEPSSReadBytes = 64 << 20
+)
 
 // EPSSScore 是 CSV 里的一行评分。
 type EPSSScore struct {
@@ -61,7 +66,7 @@ func ParseEPSS(r io.Reader) ([]EPSSScore, error) {
 			}
 		}
 	}
-	cr := csv.NewReader(r)
+	cr := csv.NewReader(io.LimitReader(r, maxEPSSReadBytes))
 	cr.FieldsPerRecord = -1
 	cr.LazyQuotes = true
 	var out []EPSSScore
@@ -193,9 +198,12 @@ func (s *Store) upsertEPSSBatch(ctx context.Context, scores []EPSSScore) (int64,
 func syncEPSS(ctx context.Context, st *Store, cfg Config) error {
 	u := strings.TrimSpace(cfg.EPSSURL)
 	if u == "" {
+		u = strings.TrimSpace(config.Snapshot().Config.VulnIntel.EPSSURL)
+	}
+	if u == "" {
 		u = defaultEPSSURL
 	}
-	transport, err := newFallbackTransport(cfg.ProxyURL)
+	transport, err := newFallbackTransportWithFallback(cfg.ProxyURL, cfg.AllowDirectFallback)
 	if err != nil {
 		_ = st.recordError(ctx, "epss", err)
 		return err

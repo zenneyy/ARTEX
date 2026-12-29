@@ -81,21 +81,13 @@ func TestValidateProxyURLNormalizes(t *testing.T) {
 	}
 }
 
-// sticky_host_random 绑定表软上限：超过 maxHostPick 后整体清空重钉，不再无限增长。
+// sticky_host_random 绑定表使用 64 分片有界 clock/LRU 缓存，不再整表清空 10 万条记录。
 func TestCapHostPick(t *testing.T) {
-	s := &selector{}
-	for i := 0; i <= maxHostPick; i++ {
-		s.hostPick.Store(fmt.Sprintf("host-%d.example.test", i), "http://a:1")
+	c := newShardedCache(128)
+	for i := 0; i < 300; i++ {
+		c.Set(fmt.Sprintf("host-%d.example.test", i), "http://a:1")
 	}
-	// 让下一次写入跨过 4096 采样阈值。
-	for s.hostPickCount.Load()%4096 != 4095 {
-		s.hostPickCount.Add(1)
-	}
-	s.hostPick.Store("trigger.example.test", "http://a:1")
-	s.capHostPick()
-	n := 0
-	s.hostPick.Range(func(_, _ any) bool { n++; return true })
-	if n != 0 {
-		t.Fatalf("超过软上限后绑定表应清空，剩 %d 条", n)
+	if n := c.Len(); n > 128 || n == 0 {
+		t.Fatalf("sharded cache Len=%d, expected bounded (0, 128] without full wipe", n)
 	}
 }

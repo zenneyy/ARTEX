@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/go-acme/lego/v5/acme"
 	"github.com/go-acme/lego/v5/certcrypto"
 	"github.com/go-acme/lego/v5/certificate"
@@ -121,18 +122,19 @@ func validateACME(c ACMEConfig) error {
 	}
 	switch c.Challenge {
 	case "", "http-01":
+		expectedPort := effectiveHTTP01Port()
 		if c.HTTPAddr == "" {
-			c.HTTPAddr = ":80"
+			c.HTTPAddr = fmt.Sprintf(":%d", expectedPort)
 		}
 		if h, _, err := net.SplitHostPort(c.HTTPAddr); err != nil {
-			return fmt.Errorf("HTTP-01 监听地址无效（需 host:port，如 :80）: %w", err)
+			return fmt.Errorf("HTTP-01 监听地址无效（需 host:port，如 :%d）: %w", expectedPort, err)
 		} else if h == "localhost" {
 			return errors.New("HTTP-01 不能绑定 localhost/回环地址（Let's Encrypt 从公网回源）")
 		} else if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
 			return errors.New("HTTP-01 不能绑定回环地址（Let's Encrypt 从公网回源）")
 		}
-		if p := acmePort(c.HTTPAddr, 80); p != 80 {
-			return fmt.Errorf("HTTP-01 只能监听 80 端口（Let's Encrypt 固定从 80 回源），当前 %d", p)
+		if p := acmePort(c.HTTPAddr, expectedPort); p != expectedPort {
+			return fmt.Errorf("HTTP-01 只能监听 %d 端口，当前 %d", expectedPort, p)
 		}
 	case "tls-alpn-01":
 		if c.TLSAddr == "" {
@@ -162,6 +164,20 @@ func acmeProfile(ids []string) string {
 		}
 	}
 	return ""
+}
+
+func effectiveHTTP01Port() int {
+	if p := config.Snapshot().Config.TLS.HTTP01Port; p > 0 && p <= 65535 {
+		return p
+	}
+	return 80
+}
+
+func effectiveLeaseTTL() time.Duration {
+	if sec := config.Snapshot().Config.TLS.LeaseTTLSec; sec > 0 {
+		return time.Duration(sec) * time.Second
+	}
+	return 15 * time.Minute
 }
 
 func acmePort(addr string, def int) int {
@@ -247,15 +263,13 @@ func (m *Manager) RenewACME(ctx context.Context, cfg ACMEConfig) (CertInfo, erro
 	if err := validateACME(cfg); err != nil {
 		return CertInfo{}, err
 	}
+	m.renewMu.Lock()
+	defer m.renewMu.Unlock()
 	// Renew 会从现有证书 SAN 推导域名；自签/导入证书、或标识已变更时
 	// 必须重新 Obtain，否则会拿本机自签 SAN 去 ACME 下单并失败。
 	if !shouldRenewACME(m.CertInfo(), cfg.Identifiers, cfg.Staging) {
-		m.renewMu.Lock()
-		defer m.renewMu.Unlock()
 		return m.obtainACME(ctx, cfg)
 	}
-	m.renewMu.Lock()
-	defer m.renewMu.Unlock()
 	ctx, cancel := context.WithCancel(ctx)
 	m.setACMECancel(cancel)
 	defer m.clearACMECancel()
@@ -329,25 +343,36 @@ func (m *Manager) startChallenge(ctx context.Context, cfg ACMEConfig, provider *
 		}
 	}
 	if cfg.Challenge != "tls-alpn-01" {
+		expectedPort := effectiveHTTP01Port()
 		addr := cfg.HTTPAddr
 		if addr == "" {
-			addr = ":80"
+			addr = fmt.Sprintf(":%d", expectedPort)
 		}
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			return nil, fmt.Errorf("无法监听 ACME HTTP-01 端口 %s: %w（请检查端口占用/权限/防火墙）", addr, err)
 		}
-		srv := &http.Server{Handler: provider, ReadHeaderTimeout: 10 * time.Second}
+		srv := &http.Server{
+			Handler:           provider,
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       30 * time.Second,
+		}
 		go func() { _ = srv.Serve(ln) }()
-		closers = append(closers, func() { _ = srv.Close() })
+		closers = append(closers, func() {
+			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(sctx)
+		})
 	}
 	s := m.Settings()
 	if s.FirewallAuto && m.firewall != nil {
-		port := acmePort(cfg.HTTPAddr, 80)
+		port := acmePort(cfg.HTTPAddr, effectiveHTTP01Port())
 		if cfg.Challenge == "tls-alpn-01" {
 			port = acmePort(cfg.TLSAddr, 443)
 		}
-		lease, changed, err := m.firewall.Open(ctx, port, 15*time.Minute)
+		lease, changed, err := m.firewall.Open(ctx, port, effectiveLeaseTTL())
 		if err != nil {
 			closeAll()
 			return nil, fmt.Errorf("临时放行防火墙端口 %d 失败: %w", port, err)
@@ -379,12 +404,14 @@ func (m *Manager) acmeClient(ctx context.Context, cfg ACMEConfig) (*lego.Client,
 		return nil, err
 	}
 	user := &acmeUser{Email: cfg.Email, Key: key}
-	config := lego.NewConfig(user)
+	legoCfg := lego.NewConfig(user)
 	if cfg.Staging {
-		config.CADirURL = lego.DirectoryURLLetsEncryptStaging
+		legoCfg.CADirURL = lego.DirectoryURLLetsEncryptStaging
+	} else if caDir := strings.TrimSpace(config.Snapshot().Config.TLS.CADirURL); caDir != "" {
+		legoCfg.CADirURL = caDir
 	}
-	config.UserAgent = "artex-tls"
-	client, err := lego.NewClient(config)
+	legoCfg.UserAgent = "artex-tls"
+	client, err := lego.NewClient(legoCfg)
 	if err != nil {
 		return nil, err
 	}

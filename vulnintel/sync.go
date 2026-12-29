@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // Config controls one sync run.
@@ -20,11 +22,57 @@ type Config struct {
 	// 默认由 server 侧 setting 决定（公开版默认关闭，见 settingVulnIntelEPSSEnabled）。
 	EPSSEnabled bool
 	// EPSSURL 覆盖官方每日 CSV 地址；仅测试/镜像使用，空=官方地址。
-	EPSSURL      string
-	BackfillDays int    // first-run lookback; 0 (default) = full catalog (~409k records,
-	// ≈205 pages: ~22 min anonymous / ~3 min with a key, split across runs)
-	PageDelay  time.Duration // inter-request delay; 0 = derived from the key
-	MaxRuntime time.Duration // per-run ceiling (default 30m) — the rest waits for the next tick
+	EPSSURL             string
+	NVDURL              string        // optional NVD API base override
+	KEVURL              string        // optional CISA KEV feed URL override
+	GHSAURL             string        // optional GHSA API base override
+	ExploitDBURL        string        // optional ExploitDB CSV URL override
+	OSVURL              string        // optional OSV API base override
+	PoCFeedURL          string        // optional PoC JSON feed URL override
+	GhsaEnabled         *bool         // nil = inherit config.VulnIntel.GHSAEnabled (default false in Run)
+	ExploitDBEnabled    *bool         // nil = inherit config.VulnIntel.ExploitDBEnabled (else PocEnabled)
+	AllowDirectFallback *bool         // nil = inherit config.VulnIntel.AllowDirectFallback (default true unless strict egress)
+	BackfillDays        int           // first-run lookback; 0 (default) = full catalog
+	PageDelay           time.Duration // inter-request delay; 0 = derived from PageDelayMs or key
+	MaxRuntime          time.Duration // per-run ceiling (default 30m) — the rest waits for the next tick
+}
+
+func resolveConfigFromSnapshot(cfg Config) Config {
+	snap := config.Snapshot().Config.VulnIntel
+	if strings.TrimSpace(cfg.NVDURL) == "" {
+		cfg.NVDURL = strings.TrimSpace(snap.NVDURL)
+	}
+	if strings.TrimSpace(cfg.KEVURL) == "" {
+		cfg.KEVURL = strings.TrimSpace(snap.KEVURL)
+	}
+	if strings.TrimSpace(cfg.EPSSURL) == "" {
+		cfg.EPSSURL = strings.TrimSpace(snap.EPSSURL)
+	}
+	if strings.TrimSpace(cfg.GHSAURL) == "" {
+		cfg.GHSAURL = strings.TrimSpace(snap.GHSAURL)
+	}
+	if strings.TrimSpace(cfg.ExploitDBURL) == "" {
+		cfg.ExploitDBURL = strings.TrimSpace(snap.ExploitDBURL)
+	}
+	if strings.TrimSpace(cfg.OSVURL) == "" {
+		cfg.OSVURL = strings.TrimSpace(snap.OSVURL)
+	}
+	if strings.TrimSpace(cfg.PoCFeedURL) == "" {
+		cfg.PoCFeedURL = strings.TrimSpace(snap.PoCFeedURL)
+	}
+	if cfg.GhsaEnabled == nil {
+		cfg.GhsaEnabled = snap.GHSAEnabled
+	}
+	if cfg.ExploitDBEnabled == nil {
+		cfg.ExploitDBEnabled = snap.ExploitDBEnabled
+	}
+	if cfg.AllowDirectFallback == nil {
+		cfg.AllowDirectFallback = snap.AllowDirectFallback
+	}
+	if cfg.PageDelay <= 0 && snap.PageDelayMs > 0 {
+		cfg.PageDelay = time.Duration(snap.PageDelayMs) * time.Millisecond
+	}
+	return cfg
 }
 
 // Run executes one full sync: KEV flags first (cheap, high signal), then the
@@ -46,11 +94,12 @@ func PageDelayFor(apiKey string) time.Duration {
 // NVD window (incremental when a cursor exists, backfill otherwise). Errors are
 // recorded per source into vuln_sync_state and also returned joined.
 func Run(ctx context.Context, st *Store, cfg Config) error {
+	cfg = resolveConfigFromSnapshot(cfg)
 	if cfg.BackfillDays < 0 {
 		cfg.BackfillDays = 0
 	}
 	if cfg.PageDelay <= 0 {
-		cfg.PageDelay = PageDelayFor(cfg.NvdAPIKey)
+		cfg.PageDelay = PageDelayForConfig(cfg.NvdAPIKey, cfg.PageDelay)
 	}
 	if cfg.MaxRuntime <= 0 {
 		cfg.MaxRuntime = 30 * time.Minute
@@ -64,7 +113,7 @@ func Run(ctx context.Context, st *Store, cfg Config) error {
 		defer cancel()
 	}
 
-	var kevErr, nvdErr, epssErr, pocErr error
+	var kevErr, nvdErr, epssErr, ghsaErr, pocErr, exploitdbErr error
 	if err := syncKEV(ctx, st, cfg); err != nil {
 		kevErr = err
 		log.Printf("[vulnintel] kev sync: %v", err)
@@ -74,7 +123,7 @@ func Run(ctx context.Context, st *Store, cfg Config) error {
 		log.Printf("[vulnintel] nvd sync: %v", err)
 	}
 	// NVD 首轮全量回填可能把本轮 30 分钟预算全部吃掉；EPSS/PoC 不能因此被饿死。
-	// 主 ctx 已超时但父 ctx 仍活着时，给这两个轻量源各自 5 分钟独立预算；父 ctx
+	// 主 ctx 已超时但父 ctx 仍活着时，给这些轻量源各自 5 分钟独立预算；父 ctx
 	// 已被取消（用户中断）时不再续跑，保持「中断即停」的语义。
 	secondary := func(name string, fn func(context.Context) error) error {
 		runCtx := ctx
@@ -92,16 +141,54 @@ func Run(ctx context.Context, st *Store, cfg Config) error {
 			log.Printf("[vulnintel] epss sync: %v", err)
 		}
 	}
+	if cfg.GhsaEnabled != nil && *cfg.GhsaEnabled {
+		if err := secondary("ghsa", func(c context.Context) error { return syncGHSA(c, st, cfg) }); err != nil {
+			ghsaErr = err
+			log.Printf("[vulnintel] ghsa sync: %v", err)
+		}
+	}
 	if cfg.PocEnabled {
 		if err := secondary("poc", func(c context.Context) error { return syncPoCs(c, st, cfg) }); err != nil {
 			pocErr = err
 			log.Printf("[vulnintel] poc sync: %v", err)
 		}
+	}
+	edbOn := cfg.PocEnabled
+	if cfg.ExploitDBEnabled != nil {
+		edbOn = *cfg.ExploitDBEnabled
+	}
+	if edbOn {
 		if err := secondary("exploitdb", func(c context.Context) error { return syncExploitDB(c, st, cfg) }); err != nil {
+			exploitdbErr = err
 			log.Printf("[vulnintel] exploitdb sync: %v", err)
 		}
 	}
-	return errors.Join(kevErr, nvdErr, epssErr, pocErr)
+	return errors.Join(kevErr, nvdErr, epssErr, ghsaErr, pocErr, exploitdbErr)
+}
+
+func syncGHSA(ctx context.Context, st *Store, cfg Config) error {
+	client, err := NewGhsaClientWithConfig(cfg.GitHubToken, cfg.ProxyURL, cfg)
+	if err != nil {
+		return err
+	}
+	state, err := st.GetSyncState(ctx, "ghsa")
+	if err != nil {
+		return err
+	}
+	since := time.Now().Add(-7 * 24 * time.Hour)
+	if state.Cursor != "" {
+		if t, perr := time.Parse(time.RFC3339, state.Cursor); perr == nil {
+			since = t
+		}
+	}
+	res, err := st.SyncGhsa(ctx, client, since, 3)
+	if err != nil {
+		return err
+	}
+	if len(res.Errors) > 0 && res.Upserted == 0 && res.Merged == 0 {
+		return errors.New(res.Errors[0])
+	}
+	return nil
 }
 
 // syncPoCs aggregates GitHub PoC repos for CVEs synced since the previous PoC
@@ -109,9 +196,18 @@ func Run(ctx context.Context, st *Store, cfg Config) error {
 // vuln_cves are queried — the pool of KEV + recent high-severity first, since
 // 409k × 1 search each is neither feasible nor useful.
 func syncPoCs(ctx context.Context, st *Store, cfg Config) error {
-	client, err := NewGitHubClient(cfg.GitHubToken, cfg.ProxyURL)
+	client, err := NewGitHubClientWithConfig(cfg.GitHubToken, cfg.ProxyURL, cfg)
 	if err != nil {
 		return err
+	}
+	if client.PoCFeedURL != "" && strings.HasSuffix(strings.ToLower(client.PoCFeedURL), ".json") {
+		if feedPoCs, ferr := client.FetchPoCFeed(ctx); ferr == nil && len(feedPoCs) > 0 {
+			if _, uerr := st.UpsertPoCs(ctx, feedPoCs); uerr != nil {
+				log.Printf("[vulnintel] poc feed upsert: %v", uerr)
+			}
+		} else if ferr != nil {
+			log.Printf("[vulnintel] poc feed fetch: %v", ferr)
+		}
 	}
 	state, err := st.GetSyncState(ctx, "poc")
 	if err != nil {
@@ -159,29 +255,40 @@ func syncPoCs(ctx context.Context, st *Store, cfg Config) error {
 	}
 	fetched := 0
 	failures := 0
+pocLoop:
 	for _, cveID := range targets {
 		if err := ctx.Err(); err != nil {
-			break
+			break pocLoop
 		}
-		pocs, err := client.SearchPoCs(ctx, cveID)
-		if err != nil {
+		var pocs []PoC
+		var searchErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			pocs, searchErr = client.SearchPoCs(ctx, cveID)
+			if searchErr == nil {
+				break
+			}
 			var rl *RateLimited
-			if errors.As(err, &rl) {
+			if errors.As(searchErr, &rl) {
 				wait := rl.RetryAfter
 				if wait <= 0 {
 					wait = 70 * time.Second // unauthenticated search: 10/min window resets
 				}
+				t := time.NewTimer(wait)
 				select {
 				case <-ctx.Done():
-					break // outer
-				case <-time.After(wait):
+					t.Stop()
+					break pocLoop
+				case <-t.C:
 				}
 				continue
 			}
+			break
+		}
+		if searchErr != nil {
 			failures++
 			if failures > 5 { // source down / quirk — abandon for this run
-				log.Printf("[vulnintel] poc sync aborting after %d failures: %v", failures, err)
-				break
+				log.Printf("[vulnintel] poc sync aborting after %d failures: %v", failures, searchErr)
+				break pocLoop
 			}
 			continue
 		}
@@ -191,7 +298,13 @@ func syncPoCs(ctx context.Context, st *Store, cfg Config) error {
 			}
 		}
 		fetched++
-		time.Sleep(2 * time.Second) // stay far under the 10/min search cap
+		t := time.NewTimer(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			break pocLoop
+		case <-t.C:
+		}
 	}
 	state.LastSyncAt = nowPtr()
 	state.TotalSynced += int64(fetched)
@@ -219,7 +332,7 @@ func syncPoCs(ctx context.Context, st *Store, cfg Config) error {
 // faster than NVD, so entries absent from vuln_cves get a stub row visible to
 // search until the NVD sync fills in details.
 func syncKEV(ctx context.Context, st *Store, cfg Config) error {
-	client, err := NewNvdClient(cfg.NvdAPIKey, cfg.ProxyURL)
+	client, err := NewNvdClientWithConfig(cfg.NvdAPIKey, cfg.ProxyURL, cfg)
 	if err != nil {
 		return err
 	}
@@ -260,7 +373,7 @@ func syncKEV(ctx context.Context, st *Store, cfg Config) error {
 // The cursor advances per completed WINDOW (not per run), so a run cut short by
 // MaxRuntime resumes from the next window instead of starting over.
 func syncNVD(ctx context.Context, st *Store, cfg Config) error {
-	client, err := NewNvdClient(cfg.NvdAPIKey, cfg.ProxyURL)
+	client, err := NewNvdClientWithConfig(cfg.NvdAPIKey, cfg.ProxyURL, cfg)
 	if err != nil {
 		return err
 	}
@@ -284,6 +397,13 @@ func syncNVD(ctx context.Context, st *Store, cfg Config) error {
 	if from.IsZero() {
 		from = time.Date(1988, 1, 1, 0, 0, 0, 0, time.UTC)
 	}
+	// Preserve mid-window PageCursor anchor across runs even when BackfillDays > 0
+	// (where now.AddDate would otherwise shift the window start every run).
+	if ws, _, ok := parsePageCursor(state.PageCursor); ok && ws.Before(now) {
+		if state.Cursor == "" || ws.Equal(from) || (from.After(ws) && from.Sub(ws) <= 48*time.Hour) {
+			from = ws
+		}
+	}
 	total := 0
 	for winStart := from; winStart.Before(now); {
 		winEnd := winStart.AddDate(0, 0, 120)
@@ -302,6 +422,9 @@ func syncNVD(ctx context.Context, st *Store, cfg Config) error {
 		n, err := syncNVDWindow(ctx, client, st, winStart, winEnd, cfg.PageDelay, startIndex, &state)
 		total += n
 		state.TotalSynced += int64(n)
+		if n > 0 {
+			state.LastSyncAt = nowPtr()
+		}
 		if err != nil {
 			state.LastError = err.Error()
 			_ = st.SaveSyncState(ctx, state)
@@ -376,10 +499,12 @@ func syncNVDWindow(ctx context.Context, client *NvdClient, st *Store, start, end
 				if wait <= 0 {
 					wait = delay * 2
 				}
+				t := time.NewTimer(wait)
 				select {
 				case <-ctx.Done():
+					t.Stop()
 					return total, ctx.Err()
-				case <-time.After(wait):
+				case <-t.C:
 				}
 				continue // retry same page
 			}
@@ -399,6 +524,9 @@ func syncNVDWindow(ctx context.Context, client *NvdClient, st *Store, start, end
 		// is the one to re-fetch if this run dies.
 		if state != nil {
 			state.PageCursor = formatPageCursor(start, idx+pageSize)
+			if total > 0 {
+				state.LastSyncAt = nowPtr()
+			}
 			if serr := st.SaveSyncState(ctx, *state); serr != nil {
 				return total, serr
 			}
@@ -406,11 +534,8 @@ func syncNVDWindow(ctx context.Context, client *NvdClient, st *Store, start, end
 		if idx+resp.ResultsPerPage >= resp.TotalResults || len(resp.Vulnerabilities) == 0 {
 			return total, nil
 		}
-		select {
-		case <-ctx.Done():
-			return total, ctx.Err()
-		case <-time.After(delay):
-		}
+		// Rate limiting is already enforced inside client.FetchPage via the shared
+		// nvdLimiter slot; no duplicate per-page sleep here.
 	}
 }
 

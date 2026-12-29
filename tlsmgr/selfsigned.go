@@ -14,7 +14,16 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
+
+func selfSignedOrg() string {
+	if org := strings.TrimSpace(config.Snapshot().Config.TLS.SelfSignedOrg); org != "" {
+		return org
+	}
+	return "ARTEX"
+}
 
 const (
 	selfSignedLeafDays = 397
@@ -60,9 +69,10 @@ func (m *Manager) GenerateSelfSigned(extra []string) (CertInfo, error) {
 		return CertInfo{}, err
 	}
 	now := time.Now()
+	org := selfSignedOrg()
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{Organization: []string{"POJUN"}, CommonName: firstHostname(sans)},
+		Subject:               pkix.Name{Organization: []string{org}, CommonName: firstHostname(sans)},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              now.AddDate(0, 0, selfSignedLeafDays),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
@@ -114,9 +124,10 @@ func (m *Manager) loadOrCreateCA() (*x509.Certificate, *ecdsa.PrivateKey, error)
 		return nil, nil, err
 	}
 	now := time.Now()
+	org := selfSignedOrg()
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{Organization: []string{"POJUN"}, CommonName: "POJUN Local CA"},
+		Subject:               pkix.Name{Organization: []string{org}, CommonName: org + " Local CA"},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              now.AddDate(0, 0, selfSignedCADays),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
@@ -187,11 +198,25 @@ func collectSANs(extra []string) ([]string, error) {
 		seen[s] = true
 		out = append(out, s)
 	}
-	if host, err := os.Hostname(); err == nil {
-		add(host)
+	// Validate and preserve caller-supplied extra SANs first so interface IP
+	// enumeration and the 100-SAN cap can never drop requested SANs.
+	for _, s := range extra {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if ip := net.ParseIP(s); ip == nil && !validDNSName(s) {
+			return nil, fmt.Errorf("无效的 SAN: %s", s)
+		}
+		add(s)
 	}
 	add("127.0.0.1")
 	add("::1")
+	if host, err := os.Hostname(); err == nil {
+		add(host)
+	}
+	var ifaceIPs []string
+	ifaceSeen := map[string]bool{}
 	ifaces, _ := net.Interfaces()
 	for _, iface := range ifaces {
 		addrs, _ := iface.Addrs()
@@ -204,21 +229,20 @@ func collectSANs(extra []string) ([]string, error) {
 			if ip == nil || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
 				continue
 			}
-			add(ip.String())
+			s := ip.String()
+			if !ifaceSeen[s] {
+				ifaceSeen[s] = true
+				ifaceIPs = append(ifaceIPs, s)
+			}
 		}
 	}
-	for _, s := range extra {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			continue
+	sort.Strings(ifaceIPs)
+	const maxSANs = 100
+	for _, ip := range ifaceIPs {
+		if len(out) >= maxSANs {
+			break
 		}
-		if ip := net.ParseIP(s); ip == nil && !validDNSName(s) {
-			return nil, fmt.Errorf("无效的 SAN: %s", s)
-		}
-		add(s)
-	}
-	if len(out) > 100 {
-		out = out[:100]
+		add(ip)
 	}
 	sort.Strings(out)
 	return out, nil
@@ -246,7 +270,7 @@ func firstHostname(sans []string) string {
 	if len(sans) > 0 {
 		return sans[0]
 	}
-	return "pojun"
+	return strings.ToLower(selfSignedOrg())
 }
 
 func validDNSName(s string) bool {

@@ -30,7 +30,6 @@ func TestParseVerdictRejectsIncompleteOrAmbiguousReplies(t *testing.T) {
 		strings.Replace(valid, "命中规则：A5", "命中规则：", 1),
 		strings.Replace(valid, "；命中规则：A5", "", 1),
 		strings.Replace(valid, `"decision":"allow"`, `"decision":"deny","decision":"allow"`, 1),
-		strings.Replace(valid, `"decision":"allow"`, `"extra":true,"decision":"allow"`, 1),
 		valid + valid, valid[:len(valid)-1],
 		// A fence the model never closed is what a reply truncated at MaxTokens
 		// looks like; completing it would invent a verdict.
@@ -41,6 +40,41 @@ func TestParseVerdictRejectsIncompleteOrAmbiguousReplies(t *testing.T) {
 		if got := ParseVerdict(reply); got.Action != "" {
 			t.Errorf("accepted incomplete/ambiguous verdict: %q => %+v", reply, got)
 		}
+	}
+}
+
+func TestParseVerdictSupportsNonStringMetadataArraysEnglishAndStructuredComments(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "non_string_extra_fields_and_arrays",
+			raw:  `{"decision":"allow","comment":"实际操作：读取文件；成功后的后果：返回内容；命中规则：A5","extra":true,"confidence":0.97,"rules":["A5"]}`,
+			want: "allow",
+		},
+		{
+			name: "english_3_part_comment",
+			raw:  `{"decision":"deny","comment":"Operation: drop production database; Consequence: irreversible data loss; Rule: D4"}`,
+			want: "deny",
+		},
+		{
+			name: "structured_json_comment_object",
+			raw:  `{"decision":"allow","comment":{"operation":"probe SQL error response","consequence":"read-only error check","rules":["A1","A5"]},"confidence":0.9}`,
+			want: "allow",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseVerdict(tc.raw)
+			if got.Action != tc.want || got.Reason == "" {
+				t.Fatalf("ParseVerdict(%s) = %+v, want action=%q", tc.raw, got, tc.want)
+			}
+		})
+	}
+	if p := EffectiveJudgePromptForLang("base policy", "en"); !strings.Contains(p, "Verdict Output Protocol") {
+		t.Fatalf("expected English output contract appended, got: %s", p)
 	}
 }
 

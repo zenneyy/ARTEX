@@ -24,14 +24,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-const protocolVersion = "2025-06-18"
-const legacySSEProtocolVersion = "2024-11-05"
+const (
+	protocolVersion          = "2025-06-18"
+	legacySSEProtocolVersion = "2024-11-05"
+	defaultMaxSSEEventBytes  = 8 * 1024 * 1024
+	defaultRequestTimeout    = 120 * time.Second
+	defaultHealthRetries     = 3
+)
 
 // ToolName mirrors mcp.ToolName so remote tools share the mcp__server__tool scheme.
 func ToolName(server, name string) string { return "mcp__" + server + "__" + name }
@@ -60,11 +66,13 @@ func (e *rpcError) Error() string { return fmt.Sprintf("mcp rpc error %d: %s", e
 // Client is a connection to one remote MCP server. New uses Streamable HTTP;
 // NewSSE uses the legacy GET /sse + POST /message transport.
 type Client struct {
-	server   string
-	url      string
-	headers  map[string]string
-	http     *http.Client
-	postHTTP *http.Client
+	server           string
+	url              string
+	headers          map[string]string
+	http             *http.Client
+	postHTTP         *http.Client
+	maxSSEEventBytes int
+	retries          int
 
 	mu        sync.Mutex
 	nextID    int
@@ -95,10 +103,60 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
-// ClientOptions configures network isolation policy for an HTTP/SSE MCP connection.
+// ClientOptions configures network isolation policy, timeouts, retries, and SSE limits
+// for an HTTP/SSE MCP connection.
 type ClientOptions struct {
 	AllowPrivateNetwork bool
 	BlockedPorts        []int
+	MaxSSEEventBytes    int
+	RequestTimeout      time.Duration
+	Retries             int
+}
+
+func resolveClientPolicy(opts ClientOptions) (blockedPorts []int, maxSSEBytes int, reqTimeout time.Duration, retries int) {
+	cfgMCP := config.Snapshot().Config.MCP
+
+	seen := map[int]bool{}
+	addPort := func(p int) {
+		if p > 0 && !seen[p] {
+			seen[p] = true
+			blockedPorts = append(blockedPorts, p)
+		}
+	}
+	// Always keep control-plane ports 8787 and 5432 blocked alongside configured BlockedPorts.
+	addPort(8787)
+	addPort(5432)
+	for _, p := range cfgMCP.BlockedPorts {
+		addPort(p)
+	}
+	for _, p := range opts.BlockedPorts {
+		addPort(p)
+	}
+
+	maxSSEBytes = opts.MaxSSEEventBytes
+	if maxSSEBytes <= 0 {
+		maxSSEBytes = cfgMCP.MaxSSEEventBytes
+	}
+	if maxSSEBytes <= 0 {
+		maxSSEBytes = defaultMaxSSEEventBytes
+	}
+
+	reqTimeout = opts.RequestTimeout
+	if reqTimeout <= 0 && cfgMCP.RequestTimeoutSec > 0 {
+		reqTimeout = time.Duration(cfgMCP.RequestTimeoutSec) * time.Second
+	}
+	if reqTimeout <= 0 {
+		reqTimeout = defaultRequestTimeout
+	}
+
+	retries = opts.Retries
+	if retries <= 0 {
+		retries = cfgMCP.HealthRetries
+	}
+	if retries <= 0 {
+		retries = defaultHealthRetries
+	}
+	return blockedPorts, maxSSEBytes, reqTimeout, retries
 }
 
 // New connects to a remote MCP endpoint with strict external SSRF protections enabled.
@@ -119,13 +177,8 @@ func ssrfCheckRedirect(blockPrivate bool, blockedPorts []int) func(*http.Request
 }
 
 // NewWithOptions connects to an MCP endpoint using explicit SSRF and port-block policy.
-// Admin/operator-configured local bridges (e.g. local Burp Suite or containerized ScopeSentry)
-// can opt into AllowPrivateNetwork while still blocking cloud metadata and control-plane ports.
 func NewWithOptions(ctx context.Context, server, rawURL string, headers map[string]string, insecure bool, opts ClientOptions) (*Client, error) {
-	blockedPorts := opts.BlockedPorts
-	if len(blockedPorts) == 0 {
-		blockedPorts = []int{8787, 5432}
-	}
+	blockedPorts, maxSSEBytes, reqTimeout, retries := resolveClientPolicy(opts)
 	blockPrivate := !opts.AllowPrivateNetwork
 	if err := sandbox.ValidateExternalURL(ctx, rawURL, false, blockPrivate, blockedPorts...); err != nil {
 		return nil, fmt.Errorf("blocked MCP URL %q: %w", rawURL, err)
@@ -134,26 +187,32 @@ func NewWithOptions(ctx context.Context, server, rawURL string, headers map[stri
 	if err != nil {
 		return nil, err
 	}
+	respHeaderTimeout := 90 * time.Second
+	if reqTimeout < respHeaderTimeout {
+		respHeaderTimeout = reqTimeout
+	}
 	tr := &http.Transport{
 		DialContext:           sandbox.SSRFProtectedDialContext(blockPrivate, blockedPorts...),
 		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 90 * time.Second,
+		ResponseHeaderTimeout: respHeaderTimeout,
 	}
 	if insecure {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	hc := &http.Client{
-		Timeout:       120 * time.Second,
+		Timeout:       reqTimeout,
 		Transport:     tr,
 		CheckRedirect: ssrfCheckRedirect(blockPrivate, blockedPorts),
 	}
 	c := &Client{
-		server:   server,
-		url:      rawURL,
-		headers:  cleanHeaders,
-		http:     hc,
-		postHTTP: hc,
-		protocol: protocolVersion,
+		server:           server,
+		url:              rawURL,
+		headers:          cleanHeaders,
+		http:             hc,
+		postHTTP:         hc,
+		maxSSEEventBytes: maxSSEBytes,
+		retries:          retries,
+		protocol:         protocolVersion,
 	}
 	if err := c.initialize(ctx); err != nil {
 		return nil, err
@@ -169,10 +228,7 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 // NewSSEWithOptions connects to the legacy MCP SSE transport with explicit SSRF options
 // and strict same-origin validation on the announced POST message endpoint.
 func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[string]string, insecure bool, opts ClientOptions) (*Client, error) {
-	blockedPorts := opts.BlockedPorts
-	if len(blockedPorts) == 0 {
-		blockedPorts = []int{8787, 5432}
-	}
+	blockedPorts, maxSSEBytes, reqTimeout, retries := resolveClientPolicy(opts)
 	blockPrivate := !opts.AllowPrivateNetwork
 	if err := sandbox.ValidateExternalURL(ctx, sseURL, false, blockPrivate, blockedPorts...); err != nil {
 		return nil, fmt.Errorf("blocked MCP SSE URL %q: %w", sseURL, err)
@@ -189,11 +245,15 @@ func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[s
 	if insecure {
 		streamTr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
+	postTimeout := 90 * time.Second
+	if reqTimeout > 0 && reqTimeout < postTimeout {
+		postTimeout = reqTimeout
+	}
 	postTr := streamTr.Clone()
-	postTr.ResponseHeaderTimeout = 90 * time.Second
+	postTr.ResponseHeaderTimeout = postTimeout
 	redir := ssrfCheckRedirect(blockPrivate, blockedPorts)
 	hc := &http.Client{Transport: streamTr, CheckRedirect: redir} // the SSE GET stream is long-lived.
-	postHC := &http.Client{Timeout: 90 * time.Second, Transport: postTr, CheckRedirect: redir}
+	postHC := &http.Client{Timeout: postTimeout, Transport: postTr, CheckRedirect: redir}
 	streamCtx, cancel := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, sseURL, nil)
 	if err != nil {
@@ -227,19 +287,21 @@ func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[s
 		return nil, fmt.Errorf("blocked MCP SSE message endpoint %q: %w", endpoint, err)
 	}
 	c := &Client{
-		server:       server,
-		url:          sseURL,
-		headers:      cleanHeaders,
-		http:         hc,
-		postHTTP:     postHC,
-		legacySSE:    true,
-		messageURL:   endpoint,
-		streamBody:   resp.Body,
-		streamCancel: cancel,
-		streamDone:   make(chan struct{}),
-		pending:      make(map[int]chan *rpcResponse),
-		streamErr:    make(chan error, 1),
-		protocol:     legacySSEProtocolVersion,
+		server:           server,
+		url:              sseURL,
+		headers:          cleanHeaders,
+		http:             hc,
+		postHTTP:         postHC,
+		maxSSEEventBytes: maxSSEBytes,
+		retries:          retries,
+		legacySSE:        true,
+		messageURL:       endpoint,
+		streamBody:       resp.Body,
+		streamCancel:     cancel,
+		streamDone:       make(chan struct{}),
+		pending:          make(map[int]chan *rpcResponse),
+		streamErr:        make(chan error, 1),
+		protocol:         legacySSEProtocolVersion,
 	}
 	go c.readLegacySSE(reader)
 	if err := c.initialize(ctx); err != nil {
@@ -275,8 +337,6 @@ func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
 		if !u.IsAbs() {
 			resolved = baseURL.ResolveReference(u)
 		}
-		// Reject cross-origin or cross-scheme redirects from SSE endpoint events so
-		// Authorization/API-key headers are never replayed to another host.
 		if !strings.EqualFold(resolved.Scheme, baseURL.Scheme) || !strings.EqualFold(resolved.Host, baseURL.Host) {
 			return "", fmt.Errorf("mcp sse cross-origin endpoint rejected: %s (base origin %s://%s)", resolved.String(), baseURL.Scheme, baseURL.Host)
 		}
@@ -286,9 +346,32 @@ func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
 
 func (c *Client) readLegacySSE(r *bufio.Reader) {
 	defer close(c.streamDone)
+	var dataBuf strings.Builder
+	maxBytes := c.maxSSEEventBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxSSEEventBytes
+	}
+	dispatch := func(payload string) bool {
+		var response rpcResponse
+		if err := json.Unmarshal([]byte(payload), &response); err != nil || response.ID == 0 {
+			return false
+		}
+		c.pendingMu.Lock()
+		ch := c.pending[response.ID]
+		delete(c.pending, response.ID)
+		c.pendingMu.Unlock()
+		if ch != nil {
+			ch <- &response
+		}
+		return true
+	}
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
+			if dataBuf.Len() > 0 {
+				dispatch(dataBuf.String())
+				dataBuf.Reset()
+			}
 			if !errors.Is(err, context.Canceled) {
 				select {
 				case c.streamErr <- err:
@@ -298,33 +381,41 @@ func (c *Client) readLegacySSE(r *bufio.Reader) {
 			return
 		}
 		line = strings.TrimRight(line, "\r\n")
-		if !strings.HasPrefix(line, "data:") {
+		if line == "" {
+			if dataBuf.Len() > 0 {
+				dispatch(dataBuf.String())
+				dataBuf.Reset()
+			}
 			continue
 		}
-		var response rpcResponse
-		if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &response); err != nil || response.ID == 0 {
-			continue
-		}
-		c.pendingMu.Lock()
-		ch := c.pending[response.ID]
-		delete(c.pending, response.ID)
-		c.pendingMu.Unlock()
-		if ch != nil {
-			ch <- &response
+		if strings.HasPrefix(line, "data:") {
+			part := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if dataBuf.Len()+len(part)+1 > maxBytes {
+				dataBuf.Reset()
+				continue
+			}
+			if dataBuf.Len() > 0 {
+				dataBuf.WriteByte('\n')
+			}
+			dataBuf.WriteString(part)
 		}
 	}
 }
 
-func (c *Client) initialize(ctx context.Context) error {
+func (c *Client) initializeParams() map[string]any {
 	version := c.protocol
 	if version == "" {
 		version = protocolVersion
 	}
-	if _, err := c.call(ctx, "initialize", map[string]any{
+	return map[string]any{
 		"protocolVersion": version,
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "artex", "version": "0.2"},
-	}); err != nil {
+	}
+}
+
+func (c *Client) initialize(ctx context.Context) error {
+	if _, err := c.call(ctx, "initialize", c.initializeParams()); err != nil {
 		return err
 	}
 	return c.notify(ctx, "notifications/initialized", map[string]any{})
@@ -370,8 +461,10 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 		},
 		Run: func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 			var args any
-			if len(in) > 0 {
-				_ = json.Unmarshal(in, &args)
+			if len(bytes.TrimSpace(in)) > 0 {
+				if err := json.Unmarshal(in, &args); err != nil {
+					return actool.Errorf("Error: invalid arguments JSON: " + err.Error()), nil
+				}
 			}
 			raw, err := c.call(ctx, "tools/call", map[string]any{"name": rt.Name, "arguments": args})
 			if err != nil {
@@ -430,9 +523,6 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 					}
 				}
 			}
-			// 与内置/自定义工具一致：超长输出走 Capture——按会话 MaxOutputChars（默认
-			// 30000）截断，配了 ToolOutputDir 时全量溢写到磁盘只留 head + 指针，避免大
-			// MCP 结果整段灌爆上下文。同时保留 image/resource 等非文本内容块。
 			blocks := make([]llm.ContentBlock, 0, 1+len(images))
 			text := textBuf.String()
 			if text != "" || len(images) == 0 {
@@ -460,10 +550,7 @@ type mcpContentBlock struct {
 	} `json:"resource,omitempty"`
 }
 
-// Call invokes one tool and returns the concatenated text of its content blocks
-// (ScopeSentry answers with a single JSON text block). Unlike the CoreTool wrapper
-// from Tools(), this bypasses the agent permission (AskUser) layer — it is meant
-// for backend batch jobs (e.g. asset sync) that call MCP tools programmatically.
+// Call invokes one tool and returns the concatenated text of its content blocks.
 func (c *Client) Call(ctx context.Context, tool string, args any) (string, error) {
 	raw, err := c.call(ctx, "tools/call", map[string]any{"name": tool, "arguments": args})
 	if err != nil {
@@ -490,7 +577,7 @@ func (c *Client) Call(ctx context.Context, tool string, args any) (string, error
 }
 
 // Close terminates the MCP session best-effort (DELETE with the session id, per the
-// Streamable HTTP spec). Servers that don't track sessions simply ignore it.
+// Streamable HTTP spec) with a bounded timeout and resets session state.
 func (c *Client) Close() error {
 	if c.legacySSE {
 		if c.streamCancel != nil {
@@ -507,11 +594,14 @@ func (c *Client) Close() error {
 	}
 	c.mu.Lock()
 	sid := c.sessionID
+	c.sessionID = ""
 	c.mu.Unlock()
 	if sid == "" {
 		return nil
 	}
-	req, err := http.NewRequest(http.MethodDelete, c.url, nil)
+	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(closeCtx, http.MethodDelete, c.url, nil)
 	if err != nil {
 		return nil
 	}
@@ -520,6 +610,7 @@ func (c *Client) Close() error {
 		req.Header.Set(k, v)
 	}
 	if resp, err := c.http.Do(req); err == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
 	}
 	return nil
@@ -552,8 +643,12 @@ func isExpiredSessionMCPErr(err error) bool {
 }
 
 func (c *Client) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	maxAttempts := c.retries
+	if maxAttempts <= 0 {
+		maxAttempts = defaultHealthRetries
+	}
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
 			backoff := time.Duration(250*(1<<(attempt-1))) * time.Millisecond
 			select {
@@ -569,19 +664,19 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 		resp, err := c.roundTrip(ctx, rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params}, true)
 		if err != nil {
 			lastErr = err
-			if !c.legacySSE && attempt < 2 {
+			if !c.legacySSE && attempt < maxAttempts-1 {
 				if isExpiredSessionMCPErr(err) && method != "initialize" {
 					c.mu.Lock()
 					hadSess := c.sessionID != ""
 					c.sessionID = ""
 					c.mu.Unlock()
 					if hadSess {
-						_, _ = c.roundTrip(ctx, rpcRequest{JSONRPC: "2.0", ID: id + 100000, Method: "initialize", Params: map[string]any{
-							"protocolVersion": "2024-11-05",
-							"capabilities":    map[string]any{},
-							"clientInfo":      map[string]any{"name": "artex", "version": "1.0"},
-						}}, true)
-						_ = c.notify(ctx, "notifications/initialized", nil)
+						c.mu.Lock()
+						c.nextID++
+						initID := c.nextID
+						c.mu.Unlock()
+						_, _ = c.roundTrip(ctx, rpcRequest{JSONRPC: "2.0", ID: initID, Method: "initialize", Params: c.initializeParams()}, true)
+						_ = c.notify(ctx, "notifications/initialized", map[string]any{})
 						continue
 					}
 				}
@@ -607,9 +702,6 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 	return err
 }
 
-// roundTrip POSTs one JSON-RPC frame. When expectResp is false (a notification) the
-// server replies 202 Accepted with no body. Otherwise the reply is parsed from JSON
-// or from an SSE stream, whichever the server chose.
 func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool) (*rpcResponse, error) {
 	if c.legacySSE {
 		return c.legacyRoundTrip(ctx, body, expectResp)
@@ -649,7 +741,6 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	}
 	defer resp.Body.Close()
 
-	// Capture the session id the server assigns on initialize.
 	if sid == "" {
 		if got := resp.Header.Get("Mcp-Session-Id"); got != "" {
 			c.mu.Lock()
@@ -662,10 +753,11 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 		return nil, fmt.Errorf("mcp http %d: %s", resp.StatusCode, readSnippet(resp.Body))
 	}
 	if !expectResp {
-		return nil, nil // notification — no JSON-RPC body to parse
+		return nil, nil
 	}
-	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		return parseSSE(resp.Body, body.ID)
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "text/event-stream") {
+		return parseSSEWithLimit(resp.Body, body.ID, c.maxSSEEventBytes)
 	}
 	var out rpcResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -674,11 +766,7 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	return &out, nil
 }
 
-// legacyRoundTrip posts to the endpoint announced by GET /sse. The HTTP POST
-// only acknowledges receipt; the JSON-RPC response arrives on the SSE stream.
 func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectResp bool) (*rpcResponse, error) {
-	// Serializing calls keeps the first implementation deterministic while the
-	// shared SSE reader still handles asynchronous delivery.
 	c.legacyMu.Lock()
 	defer c.legacyMu.Unlock()
 
@@ -732,11 +820,18 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 	}
 }
 
-// parseSSE reads an SSE stream and returns the first data frame that is a JSON-RPC
-// response matching wantID (server-to-client requests/notifications are skipped).
 func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
+	return parseSSEWithLimit(r, wantID, defaultMaxSSEEventBytes)
+}
+
+// parseSSEWithLimit reads an SSE stream and returns the first data frame that is a JSON-RPC
+// response matching wantID (server-to-client requests/notifications are skipped).
+func parseSSEWithLimit(r io.Reader, wantID int, maxEventBytes int) (*rpcResponse, error) {
+	if maxEventBytes <= 0 {
+		maxEventBytes = defaultMaxSSEEventBytes
+	}
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), maxEventBytes)
 	var dataBuf strings.Builder
 	flush := func() (*rpcResponse, bool) {
 		if dataBuf.Len() == 0 {
@@ -754,7 +849,7 @@ func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 		return &out, true
 	}
 	for sc.Scan() {
-		line := sc.Text()
+		line := strings.TrimRight(sc.Text(), "\r")
 		if line == "" { // event boundary
 			if resp, ok := flush(); ok {
 				return resp, nil
@@ -762,7 +857,11 @@ func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
-			dataBuf.WriteString(strings.TrimSpace(line[len("data:"):]))
+			part := strings.TrimSpace(line[len("data:"):])
+			if dataBuf.Len() > 0 {
+				dataBuf.WriteByte('\n')
+			}
+			dataBuf.WriteString(part)
 		}
 	}
 	if resp, ok := flush(); ok {

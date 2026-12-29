@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -17,13 +18,147 @@ type pathPolicyCtxKey int
 
 const policyKey pathPolicyCtxKey = 1
 
+type canonicalRoot struct {
+	raw        string
+	abs        string
+	real       string
+	slashLower string
+}
+
+type canonicalDeny struct {
+	raw        string
+	abs        string
+	slashLower string
+	isAbs      bool
+	posixSeg   bool
+}
+
+type compiledPathPolicy struct {
+	writeRoots      []canonicalRoot
+	readRoots       []canonicalRoot
+	isolatedParents []canonicalRoot
+	denied          []canonicalDeny
+	rawDeniedLen    int
+	shadowAudit     bool
+}
+
+func (cp *compiledPathPolicy) matches(p PathPolicy) bool {
+	if cp == nil || cp.shadowAudit != p.AllowTargetShadowAudit ||
+		len(cp.writeRoots) != len(p.AllowedWriteRoots) ||
+		len(cp.readRoots) != len(p.AllowedReadRoots) ||
+		len(cp.isolatedParents) != len(p.IsolatedParents) ||
+		cp.rawDeniedLen != len(p.DeniedPaths) {
+		return false
+	}
+	if n := len(p.AllowedReadRoots); n > 0 && cp.readRoots[n-1].raw != p.AllowedReadRoots[n-1] {
+		return false
+	}
+	if n := len(p.AllowedWriteRoots); n > 0 && cp.writeRoots[n-1].raw != p.AllowedWriteRoots[n-1] {
+		return false
+	}
+	return true
+}
+
 // PathPolicy confines SDK file/shell operations (Read, Write, Edit, MultiEdit, LS, Glob, Grep)
 // to authorized task/session workspaces while unconditionally protecting control secrets.
 type PathPolicy struct {
-	AllowedWriteRoots []string
-	AllowedReadRoots  []string
-	DeniedPaths       []string
-	IsolatedParents   []string
+	AllowedWriteRoots      []string
+	AllowedReadRoots       []string
+	DeniedPaths            []string
+	IsolatedParents        []string
+	AllowTargetShadowAudit bool // opt-in for task-authorized container /etc/shadow inspection
+	compiled               *compiledPathPolicy
+}
+
+func canonicalizeRoot(raw string) canonicalRoot {
+	clean := filepath.Clean(strings.TrimSpace(raw))
+	abs, err := filepath.Abs(clean)
+	if err != nil {
+		abs = clean
+	}
+	real := abs
+	if r, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		real = r
+	}
+	return canonicalRoot{
+		raw:        raw,
+		abs:        abs,
+		real:       real,
+		slashLower: strings.ToLower(filepath.ToSlash(real)),
+	}
+}
+
+func pathWithinCleanBase(base, cand string) bool {
+	rel, err := filepath.Rel(base, cand)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func buildCompiledPathPolicy(p PathPolicy) *compiledPathPolicy {
+	cp := &compiledPathPolicy{
+		writeRoots:      make([]canonicalRoot, 0, len(p.AllowedWriteRoots)),
+		readRoots:       make([]canonicalRoot, 0, len(p.AllowedReadRoots)),
+		isolatedParents: make([]canonicalRoot, 0, len(p.IsolatedParents)),
+		denied:          make([]canonicalDeny, 0, len(p.DeniedPaths)),
+		rawDeniedLen:    len(p.DeniedPaths),
+		shadowAudit:     p.AllowTargetShadowAudit,
+	}
+	for _, r := range p.AllowedWriteRoots {
+		if strings.TrimSpace(r) != "" {
+			cp.writeRoots = append(cp.writeRoots, canonicalizeRoot(r))
+		}
+	}
+	for _, r := range p.AllowedReadRoots {
+		if strings.TrimSpace(r) != "" {
+			cp.readRoots = append(cp.readRoots, canonicalizeRoot(r))
+		}
+	}
+	for _, ip := range p.IsolatedParents {
+		if strings.TrimSpace(ip) != "" {
+			cp.isolatedParents = append(cp.isolatedParents, canonicalizeRoot(ip))
+		}
+	}
+	for _, d := range p.DeniedPaths {
+		dClean := strings.TrimSpace(d)
+		if dClean == "" {
+			continue
+		}
+		if p.AllowTargetShadowAudit && strings.EqualFold(filepath.ToSlash(dClean), "/etc/shadow") {
+			continue
+		}
+		if !filepath.IsAbs(dClean) {
+			slashD := strings.ToLower(filepath.ToSlash(filepath.Clean(dClean)))
+			cp.denied = append(cp.denied, canonicalDeny{
+				raw:        dClean,
+				slashLower: slashD,
+				isAbs:      false,
+				posixSeg:   strings.HasPrefix(slashD, "/"),
+			})
+			continue
+		}
+		absDeny, derr := filepath.Abs(dClean)
+		if derr != nil {
+			absDeny = filepath.Clean(dClean)
+		}
+		if realDeny, rerr := filepath.EvalSymlinks(absDeny); rerr == nil {
+			absDeny = realDeny
+		}
+		cp.denied = append(cp.denied, canonicalDeny{
+			raw:   dClean,
+			abs:   absDeny,
+			isAbs: true,
+		})
+	}
+	return cp
+}
+
+// Compile pre-canonicalizes roots and denied paths once so repeated ValidatePath calls
+// perform at most one EvalSymlinks syscall on the candidate path.
+func (p PathPolicy) Compile() PathPolicy {
+	p.compiled = buildCompiledPathPolicy(p)
+	return p
 }
 
 // WithPathPolicy attaches a PathPolicy to ctx for Guard.PreToolUse evaluation.
@@ -118,19 +253,33 @@ func DefaultTaskPathPolicy(workDir, runDir, skillDir, secretDir, configPath stri
 	if workDir != "" {
 		isolated = append(isolated, filepath.Clean(workDir))
 	}
+	if snap := config.Snapshot(); snap != nil {
+		for _, r := range snap.Config.Guard.ExtraAllowedRoots {
+			if t := strings.TrimSpace(r); t != "" {
+				readRoots = append(readRoots, filepath.Clean(t))
+			}
+		}
+		for _, d := range snap.Config.Guard.ExtraDeniedPaths {
+			if t := strings.TrimSpace(d); t != "" {
+				denied = append(denied, filepath.Clean(t))
+			}
+		}
+	}
 
-	return PathPolicy{
+	return (PathPolicy{
 		AllowedWriteRoots: writeRoots,
 		AllowedReadRoots:  readRoots,
 		DeniedPaths:       denied,
 		IsolatedParents:   isolated,
-	}
+	}).Compile()
 }
 
 var (
-	reProcEnviron = regexp.MustCompile(`(?i)(?:/proc/(?:self|\d+)/environ|/proc/self/fd/|/etc/shadow|/var/run/docker\.sock)`)
-	reSecretFiles = regexp.MustCompile(`(?i)(?:^|[\s"'=/\\])(?:jwt\.key|artex-secrets|config\.json|crs_checkpoint\.json)(?:$|[\s"'/\\])`)
-	reURLContext  = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
+	reProcEnviron         = regexp.MustCompile(`(?i)(?:/proc/(?:self|\d+)/environ|/proc/self/fd/|/etc/shadow|/var/run/docker\.sock)`)
+	reProcEnvironNoShadow = regexp.MustCompile(`(?i)(?:/proc/(?:self|\d+)/environ|/proc/self/fd/|/var/run/docker\.sock)`)
+	reSecretFiles         = regexp.MustCompile(`(?i)(?:^|[\s"'=/\\])(?:jwt\.key|artex-secrets|crs_checkpoint\.json)(?:$|[\s"'/\\])`)
+	reConfigJSONToken     = regexp.MustCompile(`(?i)(?:^|[\s"'=])([^\s"'=]*config\.json)(?:$|[\s"'])`)
+	reURLContext          = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
 )
 
 type toolPathSpec struct {
@@ -388,17 +537,27 @@ func IsUnsafePartialOrRootedPath(raw string) bool {
 }
 
 // ValidatePath checks a single candidate read/write path against DeniedPaths,
-// AllowedWriteRoots/AllowedReadRoots, and IsolatedParents.
+// AllowedWriteRoots/AllowedReadRoots, and IsolatedParents using <=1 EvalSymlinks syscall.
 func (p PathPolicy) ValidatePath(rawPath, baseDir string, isWrite bool) (string, bool) {
 	if IsUnsafePartialOrRootedPath(rawPath) {
 		return fmt.Sprintf("拒绝使用不安全的驱动器相对或根相对路径: %s", rawPath), true
 	}
-	if reProcEnviron.MatchString(rawPath) {
+	envRe := reProcEnviron
+	if p.AllowTargetShadowAudit {
+		envRe = reProcEnvironNoShadow
+	}
+	if envRe.MatchString(rawPath) {
 		return fmt.Sprintf("拒绝访问受保护的系统凭据/套接字路径: %s", rawPath), true
 	}
-	roots := p.AllowedReadRoots
+	cp := p.compiled
+	if !cp.matches(p) {
+		cp = buildCompiledPathPolicy(p)
+	}
+	roots := cp.readRoots
+	rawRoots := p.AllowedReadRoots
 	if isWrite {
-		roots = p.AllowedWriteRoots
+		roots = cp.writeRoots
+		rawRoots = p.AllowedWriteRoots
 	}
 	if baseDir == "" {
 		if len(p.AllowedWriteRoots) > 0 {
@@ -407,19 +566,7 @@ func (p PathPolicy) ValidatePath(rawPath, baseDir string, isWrite bool) (string,
 			baseDir = p.AllowedReadRoots[0]
 		}
 	}
-	if blocked, reason := p.matchesDenied(rawPath, baseDir); blocked {
-		return reason, true
-	}
-	if len(roots) > 0 && !pathWithinAny(rawPath, baseDir, roots, p.IsolatedParents) {
-		if isWrite {
-			return fmt.Sprintf("写入路径 %q 超出当前任务工作区沙箱限制", rawPath), true
-		}
-		return fmt.Sprintf("读取路径 %q 超出授权工作区与只读技能目录范围", rawPath), true
-	}
-	return "", false
-}
 
-func (p PathPolicy) matchesDenied(rawPath, baseDir string) (bool, string) {
 	cand := rawPath
 	if !filepath.IsAbs(cand) && baseDir != "" {
 		cand = filepath.Join(baseDir, cand)
@@ -428,62 +575,69 @@ func (p PathPolicy) matchesDenied(rawPath, baseDir string) (bool, string) {
 	if err != nil {
 		absCand = filepath.Clean(cand)
 	}
-	if realCand, rerr := filepath.EvalSymlinks(absCand); rerr == nil {
-		absCand = realCand
-	}
-	for _, d := range p.DeniedPaths {
-		dClean := strings.TrimSpace(d)
-		if dClean == "" {
-			continue
+	_, statErr := os.Lstat(absCand)
+	exists := statErr == nil
+	realCand := absCand
+	if rerr := error(nil); exists {
+		if resolved, rerr2 := filepath.EvalSymlinks(absCand); rerr2 == nil {
+			realCand = resolved
+		} else {
+			_ = rerr
 		}
-		if !filepath.IsAbs(dClean) {
-			slashCand := strings.ToLower(filepath.ToSlash(absCand))
-			slashD := strings.ToLower(filepath.ToSlash(filepath.Clean(dClean)))
-			// POSIX-rooted denied paths (e.g. "/etc/shadow" evaluated on Windows) must match suffix/path segments,
-			// not arbitrary workspace basenames like "<task>/shadow".
-			if strings.HasPrefix(slashD, "/") {
-				if strings.HasSuffix(slashCand, slashD) || strings.Contains(slashCand, slashD+"/") {
+	} else {
+		// Still resolve parent symlinks if existing parent dir is a symlink.
+		if parentResolved, perr := filepath.EvalSymlinks(filepath.Dir(absCand)); perr == nil {
+			realCand = filepath.Join(parentResolved, filepath.Base(absCand))
+		}
+	}
+
+	if blocked, reason := cp.matchesDeniedCanonical(rawPath, absCand, realCand); blocked {
+		return reason, true
+	}
+	if len(rawRoots) > 0 && !cp.pathWithinAnyCanonical(rawPath, cand, absCand, realCand, exists, roots, isWrite) {
+		if isWrite {
+			return fmt.Sprintf("写入路径 %q 超出当前任务工作区沙箱限制", rawPath), true
+		}
+		return fmt.Sprintf("读取路径 %q 超出授权工作区与只读技能目录范围", rawPath), true
+	}
+	return "", false
+}
+
+func (cp *compiledPathPolicy) matchesDeniedCanonical(rawPath, absCand, realCand string) (bool, string) {
+	slashReal := strings.ToLower(filepath.ToSlash(realCand))
+	slashAbs := strings.ToLower(filepath.ToSlash(absCand))
+	baseReal := filepath.Base(realCand)
+	for _, d := range cp.denied {
+		if !d.isAbs {
+			if d.posixSeg {
+				if strings.HasSuffix(slashReal, d.slashLower) || strings.Contains(slashReal, d.slashLower+"/") ||
+					strings.HasSuffix(slashAbs, d.slashLower) || strings.Contains(slashAbs, d.slashLower+"/") {
 					return true, fmt.Sprintf("拒绝访问平台密钥/敏感配置路径: %s", rawPath)
 				}
 				continue
 			}
-			// Avoid binding relative denied entries like "crs_checkpoint.json" to arbitrary process CWD.
-			if strings.HasSuffix(slashCand, "/"+slashD) || strings.EqualFold(filepath.Base(absCand), dClean) {
+			// Only block bare relative filename when candidate ends with /<name> (or is in root),
+			// not arbitrary target project subtrees containing unrelated filenames.
+			if strings.HasSuffix(slashReal, "/"+d.slashLower) || strings.EqualFold(baseReal, d.raw) {
 				return true, fmt.Sprintf("拒绝访问平台密钥/敏感配置路径: %s", rawPath)
 			}
 			continue
 		}
-		absDeny, derr := filepath.Abs(dClean)
-		if derr != nil {
-			absDeny = filepath.Clean(dClean)
-		}
-		if realDeny, rerr := filepath.EvalSymlinks(absDeny); rerr == nil {
-			absDeny = realDeny
-		}
-		if rel, rerr := filepath.Rel(absDeny, absCand); rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if pathWithinCleanBase(d.abs, realCand) || pathWithinCleanBase(d.abs, absCand) {
 			return true, fmt.Sprintf("拒绝访问平台密钥/敏感配置路径: %s", rawPath)
 		}
 	}
 	return false, ""
 }
 
-func pathWithinAny(rawPath, defaultBase string, roots, isolatedParents []string) bool {
-	cand := rawPath
-	if !filepath.IsAbs(cand) && defaultBase != "" {
-		cand = filepath.Join(defaultBase, cand)
-	}
-	_, statErr := os.Lstat(cand)
-	exists := statErr == nil
+func (cp *compiledPathPolicy) pathWithinAnyCanonical(rawPath, cand, absCand, realCand string, exists bool, roots []canonicalRoot, _ bool) bool {
 	for _, root := range roots {
-		// Prevent broad host roots (e.g. /tmp when workDir lives under /tmp) from
-		// implicitly bypassing finer task/session isolation under IsolatedParents.
-		if isBroadAncestorOfCandidateParent(root, cand, exists, isolatedParents) {
+		if cp.isBroadAncestorCanonical(root, absCand, realCand, exists) {
 			continue
 		}
-		if _, err := sandbox.ResolveConfinedPath(root, cand, false); err == nil {
-			// If the path already exists (e.g., an existing symlink), verify the real resolved target as well.
+		if _, err := sandbox.ResolveConfinedPath(root.raw, cand, false); err == nil {
 			if exists {
-				if _, existErr := sandbox.ResolveConfinedPath(root, cand, true); existErr != nil {
+				if _, existErr := sandbox.ResolveConfinedPath(root.raw, cand, true); existErr != nil {
 					continue
 				}
 			}
@@ -493,40 +647,18 @@ func pathWithinAny(rawPath, defaultBase string, roots, isolatedParents []string)
 	return false
 }
 
-func isBroadAncestorOfCandidateParent(root, cand string, candExists bool, isolatedParents []string) bool {
-	if len(isolatedParents) == 0 {
+func (cp *compiledPathPolicy) isBroadAncestorCanonical(root canonicalRoot, absLexCand, realCand string, candExists bool) bool {
+	if len(cp.isolatedParents) == 0 {
 		return false
 	}
-	absRoot, err := sandbox.ResolveConfinedPath(root, root, false)
-	if err != nil {
-		return false
-	}
-	absLexCand, err := filepath.Abs(cand)
-	if err != nil {
-		absLexCand = filepath.Clean(cand)
-	}
-	for _, ip := range isolatedParents {
-		if ip == "" {
+	for _, ip := range cp.isolatedParents {
+		inLex := pathWithinCleanBase(ip.abs, absLexCand)
+		inReal := candExists && pathWithinCleanBase(ip.real, realCand)
+		if !inLex && !inReal {
 			continue
 		}
-		absIP, err := filepath.Abs(ip)
-		if err != nil {
-			absIP = filepath.Clean(ip)
-		}
-		lexRel, lexErr := filepath.Rel(absIP, absLexCand)
-		inLex := lexErr == nil && lexRel != ".." && !strings.HasPrefix(lexRel, ".."+string(filepath.Separator))
-		if !inLex {
-			if _, err := sandbox.ResolveConfinedPath(ip, cand, candExists); err != nil {
-				continue
-			}
-		}
-		// Candidate is lexically or canonically inside ip. Reject root if root is a strict
-		// ancestor of ip (so /tmp can never bypass tasks/<id> or symlink-out-of-workDir).
-		realIP := absIP
-		if r, rerr := filepath.EvalSymlinks(absIP); rerr == nil {
-			realIP = r
-		}
-		rel, rerr := filepath.Rel(absRoot, realIP)
+		// Reject root if root.real (or root.abs) is a strict ancestor of ip.real.
+		rel, rerr := filepath.Rel(root.real, ip.real)
 		if rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return true
 		}
@@ -535,7 +667,7 @@ func isBroadAncestorOfCandidateParent(root, cand string, candExists bool, isolat
 }
 
 // CheckSensitiveCommandText rejects shell commands attempting to inspect host secrets,
-// process environments, JWT keys, config.json, or host Docker sockets.
+// process environments, JWT keys, canonical config.json, or host Docker sockets.
 func CheckSensitiveCommandText(cmd string, deniedPaths []string) (string, bool) {
 	if strings.TrimSpace(cmd) == "" {
 		return "", false
@@ -554,6 +686,18 @@ func CheckSensitiveCommandText(cmd string, deniedPaths []string) (string, bool) 
 	}
 	if reSecretFiles.MatchString(cmdNoURLs) {
 		return "禁止访问平台 JWT 签名密钥或控制面配置文件", true
+	}
+	if matches := reConfigJSONToken.FindAllStringSubmatch(cmdNoURLs, -1); len(matches) > 0 {
+		cfgCanonical := strings.ToLower(filepath.ToSlash(filepath.Clean(config.Path())))
+		for _, m := range matches {
+			tok := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(m[1])), "\\", "/")
+			// Block bare config.json / ./config.json / /config.json / canonical control-plane config path;
+			// allow target project paths like ./src/config.json or target_repo/config.json.
+			if tok == "config.json" || tok == "./config.json" || tok == "/config.json" ||
+				(cfgCanonical != "" && (tok == cfgCanonical || strings.HasSuffix(tok, "/"+filepath.Base(cfgCanonical)) && strings.Contains(tok, cfgCanonical))) {
+				return "禁止访问平台 JWT 签名密钥或控制面配置文件", true
+			}
+		}
 	}
 	return "", false
 }

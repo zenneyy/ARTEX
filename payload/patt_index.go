@@ -8,13 +8,54 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
-	pattMaxIndexFileBytes = 2 << 20 // 2 MB cap per indexed markdown/wordlist file
+	pattMaxIndexFileBytes = 2 << 20 // 2 MB default cap per indexed markdown/wordlist file
 	pattDefaultSnippetLen = 420
 	pattMaxReadLines      = 1000
+	pattDefaultMaxResults = 500
 )
+
+// PATTIndexLimits configures PATT indexing and search bounds without blocking hot paths.
+type PATTIndexLimits struct {
+	MaxIndexFileBytes int64
+	DefaultSnippetLen int
+	MaxReadLines      int
+	MaxSearchLimit    int
+}
+
+var pattLimits atomic.Pointer[PATTIndexLimits]
+
+func currentPATTIndexLimits() PATTIndexLimits {
+	if p := pattLimits.Load(); p != nil {
+		return *p
+	}
+	return PATTIndexLimits{
+		MaxIndexFileBytes: pattMaxIndexFileBytes,
+		DefaultSnippetLen: pattDefaultSnippetLen,
+		MaxReadLines:      pattMaxReadLines,
+		MaxSearchLimit:    pattDefaultMaxResults,
+	}
+}
+
+// SetPATTIndexLimits updates PATT indexing and search bounds atomically.
+func SetPATTIndexLimits(lim PATTIndexLimits) {
+	if lim.MaxIndexFileBytes <= 0 {
+		lim.MaxIndexFileBytes = pattMaxIndexFileBytes
+	}
+	if lim.DefaultSnippetLen <= 0 {
+		lim.DefaultSnippetLen = pattDefaultSnippetLen
+	}
+	if lim.MaxReadLines <= 0 {
+		lim.MaxReadLines = pattMaxReadLines
+	}
+	if lim.MaxSearchLimit <= 0 {
+		lim.MaxSearchLimit = pattDefaultMaxResults
+	}
+	pattLimits.Store(&lim)
+}
 
 // PATTCategory summarizes one top-level PayloadsAllTheThings attack topic.
 type PATTCategory struct {
@@ -44,6 +85,7 @@ type PATTHit struct {
 	RelPath    string `json:"rel_path"`
 	Section    string `json:"section,omitempty"`
 	Snippet    string `json:"snippet"`
+	Content    string `json:"-"` // full PATTChunk.Content for zero-I/O inline payload extraction
 	Score      int    `json:"score"`
 	IsWordlist bool   `json:"is_wordlist"`
 	LineCount  int    `json:"line_count,omitempty"`
@@ -108,6 +150,7 @@ func isMarkdownRelPath(relSlash string) bool {
 
 type pattLowerChunk struct {
 	catLow  string
+	slugLow string
 	secLow  string
 	pathLow string
 	bodyLow string
@@ -133,6 +176,7 @@ func getPATTLowerChunks(idx *PATTIndex) []pattLowerChunk {
 	for i, ch := range idx.Chunks {
 		built[i] = pattLowerChunk{
 			catLow:  strings.ToLower(ch.Category),
+			slugLow: strings.ToLower(ch.Slug),
 			secLow:  strings.ToLower(ch.Section),
 			pathLow: strings.ToLower(ch.RelPath),
 			bodyLow: strings.ToLower(ch.Content),
@@ -184,7 +228,7 @@ func buildPATTIndex(cleanDir string) (*PATTIndex, error) {
 	if err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("PayloadsAllTheThings directory unavailable at %s", cleanDir)
 	}
-
+	lim := currentPATTIndexLimits()
 	idx := &PATTIndex{Dir: cleanDir}
 	catMap := map[string]*PATTCategory{}
 
@@ -239,7 +283,7 @@ func buildPATTIndex(cleanDir string) (*PATTIndex, error) {
 
 			preview := ""
 			lineCount := 0
-			if fInfo.Size() <= pattMaxIndexFileBytes {
+			if fInfo.Size() <= lim.MaxIndexFileBytes {
 				if raw, rErr := os.ReadFile(path); rErr == nil {
 					txt := string(raw)
 					lines := strings.Split(txt, "\n")
@@ -255,7 +299,8 @@ func buildPATTIndex(cleanDir string) (*PATTIndex, error) {
 				Slug:       cat.Slug,
 				RelPath:    relSlash,
 				Section:    filepath.Base(relSlash),
-				Snippet:    truncateSnippet(preview, pattDefaultSnippetLen),
+				Snippet:    truncateSnippet(preview, lim.DefaultSnippetLen),
+				Content:    preview,
 				IsWordlist: true,
 				LineCount:  lineCount,
 			}
@@ -275,7 +320,7 @@ func buildPATTIndex(cleanDir string) (*PATTIndex, error) {
 		if isMarkdownRelPath(relSlash) {
 			cat.MarkdownCount++
 			cat.DocFiles = append(cat.DocFiles, relSlash)
-			if fInfo.Size() > pattMaxIndexFileBytes {
+			if fInfo.Size() > lim.MaxIndexFileBytes {
 				return nil
 			}
 			raw, rErr := os.ReadFile(path)
@@ -392,8 +437,11 @@ func SearchPATT(dir, query, category string, wordlistsOnly bool, limit int) ([]P
 	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 || limit > 50 {
+	lim := currentPATTIndexLimits()
+	if limit <= 0 {
 		limit = 10
+	} else if limit > lim.MaxSearchLimit {
+		limit = lim.MaxSearchLimit
 	}
 	q := strings.ToLower(strings.TrimSpace(query))
 	catFilter := strings.ToLower(strings.TrimSpace(category))
@@ -407,7 +455,7 @@ func SearchPATT(dir, query, category string, wordlistsOnly bool, limit int) ([]P
 		}
 		lc := lowered[i]
 		if catFilter != "" {
-			if !strings.Contains(lc.catLow, catFilter) && !strings.Contains(strings.ToLower(ch.Slug), catFilter) {
+			if !strings.Contains(lc.catLow, catFilter) && !strings.Contains(lc.slugLow, catFilter) {
 				continue
 			}
 		}
@@ -423,7 +471,8 @@ func SearchPATT(dir, query, category string, wordlistsOnly bool, limit int) ([]P
 			Slug:       ch.Slug,
 			RelPath:    ch.RelPath,
 			Section:    ch.Section,
-			Snippet:    extractBestSnippet(ch.Content, tokens, pattDefaultSnippetLen),
+			Snippet:    extractBestSnippet(ch.Content, tokens, lim.DefaultSnippetLen),
+			Content:    ch.Content,
 			Score:      score,
 			IsWordlist: ch.IsWordlist,
 			LineCount:  ch.LineCount,
@@ -494,8 +543,9 @@ func ReadPATTFile(dir, relPath string, startLine, limitLines int) (string, int, 
 	if limitLines <= 0 {
 		limitLines = 200
 	}
-	if limitLines > pattMaxReadLines {
-		limitLines = pattMaxReadLines
+	lim := currentPATTIndexLimits()
+	if limitLines > lim.MaxReadLines {
+		limitLines = lim.MaxReadLines
 	}
 	if startLine > total {
 		return "", total, filepath.ToSlash(relCheck), nil

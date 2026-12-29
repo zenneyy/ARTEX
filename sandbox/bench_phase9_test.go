@@ -37,3 +37,10 @@ func BenchmarkScrubEnvironment(b *testing.B) {
 		_ = ScrubEnvironment(env)
 	}
 }
+
+func BenchmarkScrubEnvironment_NoExtra(b *testing.B) {
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = ScrubEnvironment(nil)
+	}
+}

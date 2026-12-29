@@ -168,10 +168,7 @@ WHERE COALESCE(ts,0) <= ? AND host IN (SELECT host FROM _cleanup_hosts)`, cutoff
 	if deleted > 0 {
 		// Blob files are content-addressed and shared across hosts; only a
 		// reference sweep after all rows are gone can know which are orphaned.
-		t.wmu.Lock()
-		gcErr := t.gcBlobs()
-		t.wmu.Unlock()
-		if gcErr != nil {
+		if gcErr := t.gcBlobs(); gcErr != nil {
 			log.Printf("[traffic] 批量删除后回收 blob 失败（下轮继续）：%v", gcErr)
 		}
 		t.checkpointTruncateBestEffort(conn)

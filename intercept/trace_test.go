@@ -133,3 +133,27 @@ func TestTraceConcurrentDistinctCalls(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestTraceParallelIdenticalReadsExactCorrelation(t *testing.T) {
+	ctx, trace := WithTrace(context.Background(), "parallel read check", nil)
+	input := []byte(`{"file_path":"main.go"}`)
+	trace.Start("read-1", "Read", input)
+	trace.Start("read-2", "Read", input)
+
+	a1 := auditFor(WithCall(ctx, "Read", input), Decision{Action: "allow"}, input, "allowed")
+	a2 := auditFor(WithCall(ctx, "Read", input), Decision{Action: "allow"}, input, "allowed")
+	if a1.Correlation != "exact" || a1.ToolUseID != "read-1" {
+		t.Fatalf("expected first Read to correlate read-1, got %+v", a1)
+	}
+	if a2.Correlation != "exact" || a2.ToolUseID != "read-2" {
+		t.Fatalf("expected second Read to correlate read-2, got %+v", a2)
+	}
+	// Exact WithToolUseID bypasses even mutating parallel ambiguity.
+	bashIn := []byte(`{"command":"id"}`)
+	trace.Start("b1", "Bash", bashIn)
+	trace.Start("b2", "Bash", bashIn)
+	b1 := auditFor(WithCall(WithToolUseID(ctx, "b1"), "Bash", bashIn), Decision{}, bashIn, "pending")
+	if b1.Correlation != "exact" || b1.ToolUseID != "b1" {
+		t.Fatalf("expected WithToolUseID correlation exact b1, got %+v", b1)
+	}
+}

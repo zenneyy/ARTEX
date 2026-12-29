@@ -1,6 +1,7 @@
 package payload
 
 import (
+	"encoding/base64"
 	"net/http"
 	"strings"
 	"testing"
@@ -59,6 +60,12 @@ func TestSynthesizeAdaptivePayloadsAllDomains(t *testing.T) {
 		joined := ""
 		for _, c := range cands {
 			joined += c.Payload + "\n"
+			if tc.cls == "jwt" && strings.Count(c.Payload, ".") == 2 {
+				parts := strings.Split(c.Payload, ".")
+				if hdr, err := base64.RawURLEncoding.DecodeString(parts[0]); err == nil {
+					joined += string(hdr) + "\n"
+				}
+			}
 		}
 		if !strings.Contains(joined, tc.sub) {
 			t.Errorf("%s expected substring %q in payloads, got:\n%s", tc.cls, tc.sub, joined)
@@ -244,5 +251,204 @@ func TestZeroHardcodingAtomicProbesConstraintsAndCryptoSigning(t *testing.T) {
 	}
 	if len(SupportedWebEncoders()) < 10 || len(SupportedWrapModes()) < 4 {
 		t.Fatalf("expected populated SupportedWebEncoders & SupportedWrapModes")
+	}
+}
+
+func TestSynthesizeAdaptivePayloadsExpandedVectors(t *testing.T) {
+	cases := []struct {
+		cls      string
+		expected []string
+	}{
+		{"smuggling", []string{"Content-Length: 4\r\nTransfer-Encoding: chunked", "H2.CL", "H2.TE", "xchunked"}},
+		{"prototype_pollution", []string{"__proto__.artexPp", "constructor.prototype.artexPp", `"constructor":{"prototype":`}},
+		{"jwt", []string{
+			base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"None","typ":"JWT"}`)),
+			"eyJhbGciOiJub25l",
+			base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT","jwk":{"kty":"RSA","kid":"n77","n":"sXch3q9","e":"AQAB"}}`)),
+			"dev/null",
+			base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT","jku":"https://oast.live.test/cb/.well-known/jwks.json"}`)),
+		}},
+		{"graphql", []string{"__schema", `[{"query":"{__typename}"}`, "...F", "directives"}},
+		{"race_condition", []string{"h2_single_packet_sync", "h1_last_byte_sync", "toctou_idempotency", "state_transition_window"}},
+	}
+	for _, tc := range cases {
+		cands := SynthesizeAdaptivePayloads(AdaptiveSpec{
+			VulnClass:   tc.cls,
+			TargetHost:  "app.example",
+			CallbackURL: "https://oast.live.test/cb",
+			Nonce:       "n77",
+		})
+		joined := ""
+		for _, c := range cands {
+			joined += c.Payload + "\n"
+			if tc.cls == "jwt" && strings.Count(c.Payload, ".") == 2 {
+				parts := strings.Split(c.Payload, ".")
+				if hdr, err := base64.RawURLEncoding.DecodeString(parts[0]); err == nil {
+					joined += string(hdr) + "\n"
+				}
+			}
+		}
+		for _, sub := range tc.expected {
+			if !strings.Contains(joined, sub) {
+				t.Errorf("%s missing expected vector substring %q in:\n%s", tc.cls, sub, joined)
+			}
+		}
+	}
+}
+
+func TestDetectXSSContextFullTagAndAttrInspection(t *testing.T) {
+	bodyAttr := `<input type="text" value="very long prefix before MARKER and more text beyond twelve bytes '()">`
+	ctx, surv := DetectXSSContext(bodyAttr, "MARKER")
+	if ctx != "html_attr_dq" {
+		t.Fatalf("expected html_attr_dq, got %q", ctx)
+	}
+	if !strings.Contains(surv, "'") || !strings.Contains(surv, "(") || !strings.Contains(surv, ">") {
+		t.Fatalf("expected full tag inspection past 12 bytes to capture ', (, >; got %q", surv)
+	}
+
+	bodyURI := `<a href="https://trusted.example/redirect?next=MARKER&ok=1">`
+	ctxURI, _ := DetectXSSContext(bodyURI, "MARKER")
+	if ctxURI != "uri_attr" {
+		t.Fatalf("expected uri_attr for long href value, got %q", ctxURI)
+	}
+
+	bodyStyle := `<div style="color:red;background:url(MARKER)">`
+	ctxStyle, _ := DetectXSSContext(bodyStyle, "MARKER")
+	if ctxStyle != "css_style" {
+		t.Fatalf("expected css_style, got %q", ctxStyle)
+	}
+}
+
+func TestAttrTagCloseInputOnfocusNonceAndRandomNonce(t *testing.T) {
+	cands := SynthesizeAdaptivePayloads(AdaptiveSpec{
+		VulnClass: "xss",
+		Context:   "html_attr_dq",
+		Nonce:     "custom99",
+	})
+	found := false
+	for _, c := range cands {
+		if c.Technique == "attr_tag_close_input_onfocus" {
+			found = true
+			wantB64 := base64.StdEncoding.EncodeToString([]byte(`document.title="custom99"`))
+			if !strings.Contains(c.Payload, wantB64) {
+				t.Fatalf("expected parameterized atob(%q) in %s", wantB64, c.Payload)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("missing attr_tag_close_input_onfocus candidate")
+	}
+
+	// Random nonces via crypto/rand when Nonce is empty, with deterministic test override support
+	a := SynthesizeAdaptivePayloads(AdaptiveSpec{VulnClass: "xss", Context: "html_text"})
+	b := SynthesizeAdaptivePayloads(AdaptiveSpec{VulnClass: "xss", Context: "html_text"})
+	if a[0].Payload == b[0].Payload {
+		t.Fatalf("expected distinct crypto/rand nonces across empty-Nonce calls, got %q", a[0].Payload)
+	}
+
+	origGen := nonceGenerator
+	t.Cleanup(func() { nonceGenerator = origGen })
+	nonceGenerator = func() string { return "det42" }
+	det := SynthesizeAdaptivePayloads(AdaptiveSpec{VulnClass: "xss", Context: "html_text"})
+	if !strings.Contains(det[0].Payload, "det42") {
+		t.Fatalf("expected deterministic nonce override det42, got %q", det[0].Payload)
+	}
+}
+
+func TestLiveOASTCallbackReplacesInvalidPlaceholders(t *testing.T) {
+	for _, cls := range []string{"xss", "deserialization", "cors", "websocket", "jwt", "android_intent", "android_webview"} {
+		cands := SynthesizeAdaptivePayloads(AdaptiveSpec{
+			VulnClass:   cls,
+			Context:     "html_text",
+			WAFVendor:   "generic",
+			CSPHeader:   "script-src 'nonce-abc'",
+			TargetHost:  "target.example",
+			CallbackURL: "https://oast.live.test/cb1",
+			Nonce:       "n1",
+		})
+		joined := ""
+		for _, c := range cands {
+			joined += c.Payload + "\n"
+			if cls == "jwt" && strings.Count(c.Payload, ".") == 2 {
+				parts := strings.Split(c.Payload, ".")
+				if hdr, err := base64.RawURLEncoding.DecodeString(parts[0]); err == nil {
+					joined += string(hdr) + "\n"
+				}
+			}
+		}
+		if strings.Contains(joined, ".invalid") || strings.Contains(joined, "evil.example") {
+			t.Errorf("%s still emitted placeholder domain when live CallbackURL was provided:\n%s", cls, joined)
+		}
+		if !strings.Contains(joined, "oast.live.test") {
+			t.Errorf("%s did not inject live OAST host oast.live.test:\n%s", cls, joined)
+		}
+	}
+}
+
+func TestMutateForConstraintsCaseInsensitiveAndNoTrackCap(t *testing.T) {
+	muts := MutateForConstraints([]string{"<SCRIPT>alert(1)</SCRIPT>"}, AdaptiveSpec{
+		VulnClass:      "xss",
+		BlockedTokens:  []string{"<script>", "(", `"`},
+		SurvivingChars: "'`",
+	})
+	hasNested := false
+	encTracks := 0
+	for _, m := range muts {
+		if m.Technique == "procedural_nested_strip_evasion" && strings.Contains(m.Payload, "<SCR<SCRIPT>IPT>") {
+			hasNested = true
+		}
+		if strings.HasPrefix(m.Technique, "procedural_enc_") {
+			encTracks++
+		}
+	}
+	if !hasNested {
+		t.Fatalf("expected case-insensitive nested strip evasion on <SCRIPT>, got %+v", muts)
+	}
+	if encTracks <= 4 {
+		t.Fatalf("expected > 4 transform tracks without ti>=4 cap, got %d", encTracks)
+	}
+}
+
+func TestBypassOracleFeedsSurvivingCharsAndFramingsToMutateForConstraints(t *testing.T) {
+	atomicProbes := BuildAtomicConstraintProbes("1", "t1")
+	var results []ProbeResult
+	var base ProbeResult
+	for _, p := range atomicProbes {
+		pr := ProbeResult{Probe: p}
+		switch {
+		case p.Layer == "baseline":
+			pr.StatusCode = http.StatusOK
+			base = pr
+		case p.TokenTested == `"` || p.TokenTested == `<` || p.TokenTested == `>` || p.TokenTested == `(` || p.TokenTested == `)`:
+			pr.StatusCode = http.StatusForbidden
+			pr.BlockedByWAF = true
+		case p.TokenTested == `'` || p.TokenTested == "`" || p.TokenTested == "POST_json":
+			pr.StatusCode = http.StatusOK
+			pr.ReflectedRaw = true
+		default:
+			pr.StatusCode = http.StatusForbidden
+			pr.BlockedByWAF = true
+		}
+		results = append(results, pr)
+	}
+	rep := AnalyzeBypassResponses("web", "xss", base, results, "")
+	if strings.Contains(rep.SurvivingChars, "POST") {
+		t.Fatalf("SurvivingChars must only contain atomic delimiters, not framing labels: %q", rep.SurvivingChars)
+	}
+	if !strings.Contains(rep.SurvivingChars, `'`) || !strings.Contains(rep.SurvivingChars, "`") {
+		t.Fatalf("expected SurvivingChars to include ' and `, got %q", rep.SurvivingChars)
+	}
+	if len(rep.SurvivingFramings) == 0 || rep.SurvivingFramings[0] != "json" {
+		t.Fatalf("expected SurvivingFramings to include json, got %v", rep.SurvivingFramings)
+	}
+	hasFramingMut := false
+	for _, c := range rep.RecommendedPayloads {
+		if strings.Contains(c.Technique, "procedural_framing_json_unicode") || strings.Contains(c.Technique, "procedural_surv_") {
+			hasFramingMut = true
+			break
+		}
+	}
+	if !hasFramingMut {
+		t.Fatalf("expected BypassOracle to feed surviving chars/framings into MutateForConstraints, got %+v", rep.RecommendedPayloads)
 	}
 }

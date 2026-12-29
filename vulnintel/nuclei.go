@@ -207,6 +207,7 @@ func verifyTemplates(dir string) error {
 		resetCorruptTemplatesDir(dir)
 		return fmt.Errorf("nuclei templates 校验失败：目录无 yaml 模板（已清理残留，等下轮重试）")
 	}
+	InvalidateNucleiTemplateIndex(dir)
 	return nil
 }
 
@@ -229,8 +230,12 @@ func CountTemplates(dir string) int {
 // lookupBinaryOnPATH resolves an executable on PATH without spawning os/exec.
 func lookupBinaryOnPATH(name string) (string, bool) {
 	names := []string{name}
-	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
-		names = []string{name + ".exe", name}
+	if runtime.GOOS == "windows" {
+		low := strings.ToLower(name)
+		hasExt := strings.HasSuffix(low, ".exe") || strings.HasSuffix(low, ".cmd") || strings.HasSuffix(low, ".bat") || strings.HasSuffix(low, ".com")
+		if !hasExt {
+			names = []string{name + ".exe", name + ".cmd", name + ".bat", name + ".com", name}
+		}
 	}
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		if dir == "" {
@@ -260,7 +265,18 @@ func NucleiInstalled() bool {
 			Args:    []string{"nuclei"},
 			Timeout: 5 * time.Second,
 		})
-		return err == nil && strings.TrimSpace(string(out)) != ""
+		if err == nil && strings.TrimSpace(string(out)) != "" {
+			return true
+		}
+		if runtime.GOOS == "windows" {
+			out, err = sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+				Program: "where",
+				Args:    []string{"nuclei"},
+				Timeout: 5 * time.Second,
+			})
+			return err == nil && strings.TrimSpace(string(out)) != ""
+		}
+		return false
 	}
 	_, ok := lookupBinaryOnPATH("nuclei")
 	return ok
@@ -269,6 +285,7 @@ func NucleiInstalled() bool {
 // NucleiCommand describes a validated nuclei argv vector for shell assembly without spawning a process.
 type NucleiCommand struct {
 	Args []string
+	Ctx  context.Context
 }
 
 // ScanArgs is scan_with_nuclei's validated input.
@@ -321,9 +338,9 @@ func normalizeNucleiProxy(raw string) (string, error) {
 		return "", fmt.Errorf("代理地址无法解析(%q): %v", p, err)
 	}
 	switch strings.ToLower(u.Scheme) {
-	case "http", "https", "socks5":
+	case "http", "https", "socks5", "socks5h":
 	default:
-		return "", fmt.Errorf("不支持的代理协议(%q):只接受 http/https/socks5", u.Scheme)
+		return "", fmt.Errorf("不支持的代理协议(%q):只接受 http/https/socks5/socks5h", u.Scheme)
 	}
 	if u.Host == "" {
 		return "", fmt.Errorf("代理地址缺少主机(%q)", p)
@@ -347,24 +364,10 @@ func BuildNucleiCmd(ctx context.Context, templatesDir string, a ScanArgs) (*Nucl
 		return nil, nil, fmt.Errorf("模板树不可用(%s):先等同步器完成初始化", templatesDir)
 	}
 	timeout := EffectiveTimeout(a.TimeoutTotal)
-	_, cancel := context.WithTimeout(ctx, timeout)
+	tctx, cancel := context.WithTimeout(ctx, timeout)
 
 	args := []string{
 		"-target", a.Target,
-		"-t", templatesDir,
-		"-jsonl",
-		"-silent",
-		"-no-color",
-		"-disable-update-check",
-	}
-	// 出口代理：Traffic 捕获 / 全局代理 / 严格出口哨兵都经 ToolSet.egressProxy 流进来。
-	// 必须在这里发射：scan_with_nuclei 只组命令，nuclei 由 Bash 执行，
-	// “nuclei 对 env 支持不稳”这条约束光靠提示词无法强制。
-	if prox, perr := normalizeNucleiProxy(a.Proxy); perr != nil {
-		cancel()
-		return nil, nil, perr
-	} else if prox != "" {
-		args = append(args, "-proxy", prox)
 	}
 	if cve := strings.TrimSpace(a.CVEID); cve != "" {
 		templates := FindNucleiTemplates(templatesDir, cve)
@@ -375,6 +378,23 @@ func BuildNucleiCmd(ctx context.Context, templatesDir string, a ScanArgs) (*Nucl
 		for _, rel := range templates {
 			args = append(args, "-t", filepath.Join(templatesDir, filepath.FromSlash(rel)))
 		}
+	} else {
+		args = append(args, "-t", templatesDir)
+	}
+	args = append(args,
+		"-jsonl",
+		"-silent",
+		"-no-color",
+		"-disable-update-check",
+	)
+	// 出口代理：Traffic 捕获 / 全局代理 / 严格出口哨兵都经 ToolSet.egressProxy 流进来。
+	// 必须在这里发射：scan_with_nuclei 只组命令，nuclei 由 Bash 执行，
+	// “nuclei 对 env 支持不稳”这条约束光靠提示词无法强制。
+	if prox, perr := normalizeNucleiProxy(a.Proxy); perr != nil {
+		cancel()
+		return nil, nil, perr
+	} else if prox != "" {
+		args = append(args, "-proxy", prox)
 	}
 	if sev := strings.TrimSpace(a.Severity); sev != "" {
 		args = append(args, "-severity", sev)
@@ -384,5 +404,5 @@ func BuildNucleiCmd(ctx context.Context, templatesDir string, a ScanArgs) (*Nucl
 	if a.RateLimit > 0 {
 		args = append(args, "-rate-limit", strconv.Itoa(a.RateLimit))
 	}
-	return &NucleiCommand{Args: append([]string{"nuclei"}, args...)}, cancel, nil
+	return &NucleiCommand{Args: append([]string{"nuclei"}, args...), Ctx: tctx}, cancel, nil
 }

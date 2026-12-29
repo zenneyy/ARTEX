@@ -69,16 +69,16 @@ const (
 	PatternProcessSubstitution = `(?i)((ba|z|da|k)?sh|source|\.)\s+<\(\s*(curl|wget)\b`
 	// PatternBase64DecodeExec base64 解码后管道进 shell。
 	PatternBase64DecodeExec = `(?i)\bbase64\b[^;\n]{0,200}(-d\b|--decode\b)[^;\n]{0,300}\|\s*(sudo\s+)?(ba|z|da|k)?sh(\s|$)`
-	// PatternDownloadExecChain 同一条命令内「下载 → chmod +x → 执行」。
-	PatternDownloadExecChain = `(?i)\b(curl|wget)\b[^;\n]{0,300}(&&|;)[^;\n]{0,200}\bchmod\b[^;\n]{0,40}\+x[^;\n]{0,200}(&&|;)[^;\n]{0,200}(\.{0,2}/|(ba|z|da|k)?sh\s+|python3?\s+)`
+	// PatternDownloadExecChain 同一条命令内「下载 → chmod +x → 执行」（支持多行与长 URL）。
+	PatternDownloadExecChain = `(?is)\b(curl|wget)\b[\s\S]{0,1000}?(?:&&|;|\r?\n)[\s\S]{0,500}?\bchmod\b[^\n;]{0,80}\+x[^\n;]{0,200}(?:&&|;|\r?\n)\s*(?:\.{0,2}/|(?:ba|z|da|k)?sh\s+|python3?\s+)`
 	// PatternPickleDeserialize pickle/joblib/shelve/torch 反序列化执行面。
 	PatternPickleDeserialize = `(?i)\b(pickle\.(loads?|Unpickler)\s*\(|joblib\.load\s*\(|shelve\.(open|DbfilenameShelf)\s*\(|torch\.load\s*\(|numpy\.load\s*\([^)]*allow_pickle\s*=\s*True)`
 	// PatternPipInstallUntrusted pip 从远端/本地路径安装（目标来源包形态）。
 	PatternPipInstallUntrusted = `(?i)\b(pip3?|python3?\s+-m\s+pip)\s+(install|i)\b[^;\n]{0,300}(git\+|https?://|file://|-e\b|requirements\.txt|setup\.py|(^|[\s;&])(\.\.?|\./)[^\s;]*)`
 	// PatternNpmInstallUntrusted npm/pnpm/yarn 从远端/本地路径安装。
 	PatternNpmInstallUntrusted = `(?i)\b(npm|pnpm|yarn)\s+(install|i|add)\b[^;\n]{0,300}(git\+|https?://|(^|[\s;&])(\.\.?|\./)[^\s;]*|--registry\s+)`
-	// PatternGitCheckout git clone/checkout/pull 等 checkout 触发面。
-	PatternGitCheckout = `(?i)\bgit\b[^;\n]{0,200}\b(clone|checkout|pull|fetch|switch|restore|am|apply)\b`
+	// PatternGitCheckout git clone/checkout/pull 等处于真实命令位的触发面（避开注释与 grep/echo 文本）。
+	PatternGitCheckout = `(?im)(?:^|[;&|]\s*|\n\s*|(?:(?:env|sudo|doas|nice|nohup|command|exec|timeout\s+\S+)\s+){1,4})\bgit\b(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+))*\s+(clone|checkout|pull|fetch|switch|restore|am|apply)\b`
 	// PatternDevTCP /dev/tcp/ bash 内建网络原语。
 	PatternDevTCP = `/dev/tcp/`
 )
@@ -171,8 +171,13 @@ const matchTruncate = 200
 // 纯函数：不做任何 I/O、不依赖环境；命中按规则表顺序返回（调用方可用 Report.Top 取最高危）。
 func Scan(cmd string) Report {
 	var out Report
+	stripped := stripShellCommentLines(cmd)
 	for _, r := range detectRules {
-		if m := r.re.FindString(cmd); m != "" {
+		subject := stripped
+		if r.name == "dev-tcp" {
+			subject = cmd
+		}
+		if m := r.re.FindString(subject); m != "" {
 			if len(m) > matchTruncate {
 				m = m[:matchTruncate]
 			}
@@ -189,6 +194,21 @@ func Scan(cmd string) Report {
 		return sevRank(out.Findings[i].Severity) > sevRank(out.Findings[j].Severity)
 	})
 	return out
+}
+
+func stripShellCommentLines(cmd string) string {
+	if !strings.Contains(cmd, "#") {
+		return cmd
+	}
+	lines := strings.Split(cmd, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
 }
 
 // ScanAny 对多条命令（如命令 + 脚本正文）扫描并合并结果。

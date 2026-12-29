@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"syscall"
 	"unsafe"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 var (
@@ -17,6 +19,8 @@ var (
 
 const (
 	jobObjectExtendedLimitInfo  = 9
+	jobObjectLimitProcessMemory = 0x00000100
+	jobObjectLimitJobMemory     = 0x00000200
 	jobObjectLimitKillOnClose   = 0x00002000
 	processAllAccessRights      = 0x001F0FFF
 )
@@ -51,14 +55,23 @@ type jobObjectExtendedLimitInfoStruct struct {
 	PeakJobMemoryUsed     uintptr
 }
 
+func configureProcessGroup(_ *exec.Cmd) {}
+
+func configureProcessGroupWithLimits(_ *exec.Cmd, _ int64) {}
+
 // attachProcessGroup assigns cmd's started process to a Windows JobObject with
 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so closing the returned handle guarantees
 // process-tree termination on timeout or cancellation.
-func configureProcessGroup(_ *exec.Cmd) {}
-
 func attachProcessGroup(cmd *exec.Cmd) func() {
+	return attachProcessGroupWithLimits(cmd, 0)
+}
+
+func attachProcessGroupWithLimits(cmd *exec.Cmd, memLimitBytes int64) func() {
 	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return func() {}
+	}
+	if memLimitBytes <= 0 {
+		memLimitBytes = config.Snapshot().Config.Sandbox.MemoryLimitBytes
 	}
 	jobHandle, _, _ := procCreateJobObjectW.Call(0, 0)
 	if jobHandle == 0 {
@@ -66,6 +79,14 @@ func attachProcessGroup(cmd *exec.Cmd) func() {
 	}
 	info := jobObjectExtendedLimitInfoStruct{}
 	info.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnClose
+	if memLimitBytes > 0 {
+		limit := uintptr(memLimitBytes)
+		if uint64(limit) == uint64(memLimitBytes) {
+			info.BasicLimitInformation.LimitFlags |= jobObjectLimitJobMemory | jobObjectLimitProcessMemory
+			info.ProcessMemoryLimit = limit
+			info.JobMemoryLimit = limit
+		}
+	}
 	ok, _, _ := procSetInformationJobObject.Call(
 		jobHandle,
 		uintptr(jobObjectExtendedLimitInfo),

@@ -15,8 +15,18 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+const streamRPCControlTimeout = 15 * time.Second
+
+var streamCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
 
 // RemoteRunner dispatches command and background executions to an isolated
 // artex-runner sidecar over an authenticated Unix domain socket or TCP endpoint.
@@ -167,7 +177,9 @@ type remoteStreamHandle struct {
 func (h *remoteStreamHandle) ID() string { return h.id }
 func (h *remoteStreamHandle) PID() int   { return h.pid }
 func (h *remoteStreamHandle) StdinWrite(data []byte) error {
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+	ctx, cancel := context.WithTimeout(context.Background(), streamRPCControlTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		h.runner.baseURL+"/v1/stream/"+url.PathEscape(h.id)+"/stdin", bytes.NewReader(data))
 	if err != nil {
 		return err
@@ -180,6 +192,7 @@ func (h *remoteStreamHandle) StdinWrite(data []byte) error {
 	if err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("runner stream stdin HTTP %d", resp.StatusCode)
@@ -188,7 +201,9 @@ func (h *remoteStreamHandle) StdinWrite(data []byte) error {
 }
 func (h *remoteStreamHandle) StdoutReader() io.ReadCloser { return h.body }
 func (h *remoteStreamHandle) Close() error {
-	_ = h.runner.doJSON(context.Background(), http.MethodPost, "/v1/stream/"+url.PathEscape(h.id)+"/stop", nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), streamRPCControlTimeout)
+	_ = h.runner.doJSON(ctx, http.MethodPost, "/v1/stream/"+url.PathEscape(h.id)+"/stop", nil, nil)
+	cancel()
 	if h.body != nil {
 		return h.body.Close()
 	}
@@ -206,7 +221,9 @@ func (r *RemoteRunner) StartStream(ctx context.Context, req ExecRequest) (Stream
 	outReq, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		r.baseURL+"/v1/stream/"+url.PathEscape(startResp.StreamID)+"/stdout", nil)
 	if err != nil {
-		_ = r.doJSON(context.Background(), http.MethodPost, "/v1/stream/"+url.PathEscape(startResp.StreamID)+"/stop", nil, nil)
+		stopCtx, cancel := context.WithTimeout(context.Background(), streamRPCControlTimeout)
+		_ = r.doJSON(stopCtx, http.MethodPost, "/v1/stream/"+url.PathEscape(startResp.StreamID)+"/stop", nil, nil)
+		cancel()
 		return nil, err
 	}
 	if r.token != "" {
@@ -214,12 +231,16 @@ func (r *RemoteRunner) StartStream(ctx context.Context, req ExecRequest) (Stream
 	}
 	resp, err := r.client.Do(outReq)
 	if err != nil {
-		_ = r.doJSON(context.Background(), http.MethodPost, "/v1/stream/"+url.PathEscape(startResp.StreamID)+"/stop", nil, nil)
+		stopCtx, cancel := context.WithTimeout(context.Background(), streamRPCControlTimeout)
+		_ = r.doJSON(stopCtx, http.MethodPost, "/v1/stream/"+url.PathEscape(startResp.StreamID)+"/stop", nil, nil)
+		cancel()
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
 		resp.Body.Close()
-		_ = r.doJSON(context.Background(), http.MethodPost, "/v1/stream/"+url.PathEscape(startResp.StreamID)+"/stop", nil, nil)
+		stopCtx, cancel := context.WithTimeout(context.Background(), streamRPCControlTimeout)
+		_ = r.doJSON(stopCtx, http.MethodPost, "/v1/stream/"+url.PathEscape(startResp.StreamID)+"/stop", nil, nil)
+		cancel()
 		return nil, fmt.Errorf("runner stream stdout HTTP %d", resp.StatusCode)
 	}
 	return &remoteStreamHandle{
@@ -326,10 +347,12 @@ func (s *RunnerServer) Handler() http.Handler {
 		id := r.PathValue("id")
 		tail := 16384
 		if q := r.URL.Query().Get("tail"); q != "" {
-			if n, err := fmt.Sscanf(q, "%d", &tail); n == 0 || err != nil || tail <= 0 {
+			if parsed, err := strconv.Atoi(q); err != nil || parsed <= 0 {
 				tail = 16384
-			} else if tail > 1<<20 {
+			} else if parsed > 1<<20 {
 				tail = 1 << 20
+			} else {
+				tail = parsed
 			}
 		}
 		st, err := s.local.StatusBackground(r.Context(), id, tail)
@@ -405,7 +428,9 @@ func (s *RunnerServer) Handler() http.Handler {
 		if flusher != nil {
 			flusher.Flush()
 		}
-		buf := make([]byte, 32*1024)
+		bufPtr := streamCopyBufPool.Get().(*[]byte)
+		buf := *bufPtr
+		defer streamCopyBufPool.Put(bufPtr)
 		for {
 			n, err := st.StdoutReader().Read(buf)
 			if n > 0 {
@@ -458,13 +483,11 @@ func ListenAndServeRunner(ctx context.Context, listenAddr, token string, allowed
 		if err != nil {
 			return err
 		}
-		// Ensure shared IPC group owns the socket when present (so UID 1000 control plane can connect to UID 1001 runner).
 		if grp, gerr := user.LookupGroup("artex-ipc"); gerr == nil {
 			if gid, perr := strconv.Atoi(grp.Gid); perr == nil {
 				_ = os.Chown(sockPath, -1, gid)
 			}
 		}
-		// Readable/writable only by runner UID and control-plane shared group.
 		_ = os.Chmod(sockPath, 0o660)
 		sockToRemove = sockPath
 	} else {

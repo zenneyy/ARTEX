@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/honeyguard"
 	"github.com/Autumn-27/artex/sandbox"
 )
@@ -43,10 +44,14 @@ var (
 )
 
 // DefaultPATTDir resolves the local PayloadsAllTheThings repository path.
-// Respects ARTEX_PATT_DIR if set; otherwise defaults to <dataDir>/payloadsallthethings.
+// Respects ARTEX_PATT_DIR, then config.Snapshot().Config.Payload.PATTDir,
+// otherwise defaults to <dataDir>/payloadsallthethings.
 func DefaultPATTDir(dataDir string) string {
 	if env := strings.TrimSpace(os.Getenv("ARTEX_PATT_DIR")); env != "" {
 		return filepath.Clean(env)
+	}
+	if cfgDir := strings.TrimSpace(config.Snapshot().Config.Payload.PATTDir); cfgDir != "" {
+		return filepath.Clean(cfgDir)
 	}
 	if strings.TrimSpace(dataDir) != "" {
 		return filepath.Join(filepath.Clean(dataDir), "payloadsallthethings")
@@ -54,12 +59,31 @@ func DefaultPATTDir(dataDir string) string {
 	return ""
 }
 
-// PATTRepoURL returns the configured upstream clone URL (ARTEX_PATT_REPO_URL override allowed).
-func PATTRepoURL() string {
+// PATTMirrors returns the configured PayloadsAllTheThings repository mirrors in priority order
+// (ARTEX_PATT_REPO_URL override, then config.Snapshot().Config.Payload.PATTMirrors, then DefaultPATTRepoURL).
+func PATTMirrors() []string {
 	if env := strings.TrimSpace(os.Getenv("ARTEX_PATT_REPO_URL")); env != "" {
-		return env
+		return []string{env}
 	}
-	return DefaultPATTRepoURL
+	cfgMirrors := config.Snapshot().Config.Payload.PATTMirrors
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range cfgMirrors {
+		u := strings.TrimSpace(raw)
+		if u != "" && !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	return []string{DefaultPATTRepoURL}
+}
+
+// PATTRepoURL returns the primary configured upstream clone URL (ARTEX_PATT_REPO_URL override allowed).
+func PATTRepoURL() string {
+	return PATTMirrors()[0]
 }
 
 func runPATTGitExec(ctx context.Context, repoDir string, args []string, envPairs []string) ([]byte, error) {
@@ -95,9 +119,9 @@ func normalizePATTProxy(raw string) (string, error) {
 		return "", fmt.Errorf("invalid proxy URL %q: %w", raw, err)
 	}
 	switch strings.ToLower(u.Scheme) {
-	case "http", "https", "socks5":
+	case "http", "https", "socks5", "socks5h":
 	default:
-		return "", fmt.Errorf("unsupported proxy scheme %q (want http/https/socks5)", u.Scheme)
+		return "", fmt.Errorf("unsupported proxy scheme %q (want http/https/socks5/socks5h)", u.Scheme)
 	}
 	if u.Host == "" {
 		return "", fmt.Errorf("proxy URL %q missing host", raw)
@@ -304,55 +328,49 @@ func EnsurePATTRepo(ctx context.Context, dir, proxy string) (*PATTStatus, error)
 		return nil, err
 	}
 	cfg := pattGitConfigFlags(cleanDir)
-	repoURL := PATTRepoURL()
+	mirrors := PATTMirrors()
 
-	fetchShallowOrFallback := func(extraFetchArgs ...string) ([]byte, error) {
-		shallowArgs := append(append([]string{}, cfg...), "-C", cleanDir, "fetch", "--depth", "1", "--no-tags")
-		shallowArgs = append(shallowArgs, extraFetchArgs...)
-		out, fErr := runPATTGitExec(ctx, cleanDir, shallowArgs, env)
-		if fErr != nil && gitSupportsShallowError(string(out)) {
-			fullArgs := append(append([]string{}, cfg...), "-C", cleanDir, "fetch", "--no-tags")
-			fullArgs = append(fullArgs, extraFetchArgs...)
-			return runPATTGitExec(ctx, cleanDir, fullArgs, env)
-		}
-		return out, fErr
-	}
-
-	gitMarker := filepath.Join(cleanDir, ".git")
-	if _, statErr := os.Stat(gitMarker); statErr == nil && isDirWritable(cleanDir) {
-		setURLArgs := append(append([]string{}, cfg...), "-C", cleanDir, "remote", "set-url", "origin", repoURL)
-		if _, sErr := runPATTGitExec(ctx, cleanDir, setURLArgs, env); sErr != nil {
-			addArgs := append(append([]string{}, cfg...), "-C", cleanDir, "remote", "add", "origin", repoURL)
-			_, _ = runPATTGitExec(ctx, cleanDir, addArgs, env)
-		}
-		if out, fErr := fetchShallowOrFallback("--prune", "--quiet", "origin"); fErr != nil {
-			if idx, _ := LoadPATTIndex(cleanDir); idx == nil || len(idx.Categories) == 0 {
-				cleanDirContentsOrRemove(cleanDir)
+	syncFromMirror := func(repoURL string) error {
+		fetchShallowOrFallback := func(extraFetchArgs ...string) ([]byte, error) {
+			shallowArgs := append(append([]string{}, cfg...), "-C", cleanDir, "fetch", "--depth", "1", "--no-tags")
+			shallowArgs = append(shallowArgs, extraFetchArgs...)
+			out, fErr := runPATTGitExec(ctx, cleanDir, shallowArgs, env)
+			if fErr != nil && gitSupportsShallowError(string(out)) {
+				fullArgs := append(append([]string{}, cfg...), "-C", cleanDir, "fetch", "--no-tags")
+				fullArgs = append(fullArgs, extraFetchArgs...)
+				return runPATTGitExec(ctx, cleanDir, fullArgs, env)
 			}
-			wrapped := fmt.Errorf("PayloadsAllTheThings fetch failed: %v: %s", fErr, strings.TrimSpace(string(out)))
-			recordPATTError(cleanDir, wrapped)
-			return nil, wrapped
+			return out, fErr
 		}
 
-		targetRef := resolvePATTRemoteRef(ctx, cleanDir, cfg, env)
-		resetArgs := append([]string{}, cfg...)
-		resetArgs = append(resetArgs, "-C", cleanDir, "reset", "--hard", targetRef)
-		if out, rErr := runPATTGitExec(ctx, cleanDir, resetArgs, env); rErr != nil {
-			wrapped := fmt.Errorf("PayloadsAllTheThings reset --hard %s failed: %v: %s", targetRef, rErr, strings.TrimSpace(string(out)))
-			recordPATTError(cleanDir, wrapped)
-			return nil, wrapped
+		gitMarker := filepath.Join(cleanDir, ".git")
+		if _, statErr := os.Stat(gitMarker); statErr == nil && isDirWritable(cleanDir) {
+			setURLArgs := append(append([]string{}, cfg...), "-C", cleanDir, "remote", "set-url", "origin", repoURL)
+			if _, sErr := runPATTGitExec(ctx, cleanDir, setURLArgs, env); sErr != nil {
+				addArgs := append(append([]string{}, cfg...), "-C", cleanDir, "remote", "add", "origin", repoURL)
+				_, _ = runPATTGitExec(ctx, cleanDir, addArgs, env)
+			}
+			if out, fErr := fetchShallowOrFallback("--prune", "--quiet", "origin"); fErr != nil {
+				return fmt.Errorf("PayloadsAllTheThings fetch failed: %v: %s", fErr, strings.TrimSpace(string(out)))
+			}
+
+			targetRef := resolvePATTRemoteRef(ctx, cleanDir, cfg, env)
+			resetArgs := append([]string{}, cfg...)
+			resetArgs = append(resetArgs, "-C", cleanDir, "reset", "--hard", targetRef)
+			if out, rErr := runPATTGitExec(ctx, cleanDir, resetArgs, env); rErr != nil {
+				return fmt.Errorf("PayloadsAllTheThings reset --hard %s failed: %v: %s", targetRef, rErr, strings.TrimSpace(string(out)))
+			}
+			cleanArgs := append([]string{}, cfg...)
+			cleanArgs = append(cleanArgs, "-C", cleanDir, "clean", "-fd")
+			_, _ = runPATTGitExec(ctx, cleanDir, cleanArgs, env)
+			return nil
 		}
-		cleanArgs := append([]string{}, cfg...)
-		cleanArgs = append(cleanArgs, "-C", cleanDir, "clean", "-fd")
-		_, _ = runPATTGitExec(ctx, cleanDir, cleanArgs, env)
-	} else {
+
 		if mkErr := os.MkdirAll(filepath.Dir(cleanDir), 0o755); mkErr != nil {
-			recordPATTError(cleanDir, mkErr)
-			return nil, mkErr
+			return mkErr
 		}
 		if prepErr := prepareEmptyCloneDir(cleanDir); prepErr != nil {
-			recordPATTError(cleanDir, prepErr)
-			return nil, prepErr
+			return prepErr
 		}
 		// Mountpoint-safe shallow init + fetch + checkout so an active Docker volume mountpoint is never unlinked.
 		// Match upstream object-format (SHA-1 vs SHA-256) so sanitized sandbox env works regardless of GIT_DEFAULT_HASH.
@@ -363,22 +381,16 @@ func EnsurePATTRepo(ctx context.Context, dir, proxy string) (*PATTStatus, error)
 		initArgs = append(initArgs, cleanDir)
 		if out, iErr := runPATTGitExec(ctx, cleanDir, initArgs, env); iErr != nil {
 			cleanDirContentsOrRemove(cleanDir)
-			wrapped := fmt.Errorf("PayloadsAllTheThings init failed: %v: %s", iErr, strings.TrimSpace(string(out)))
-			recordPATTError(cleanDir, wrapped)
-			return nil, wrapped
+			return fmt.Errorf("PayloadsAllTheThings init failed: %v: %s", iErr, strings.TrimSpace(string(out)))
 		}
 		addArgs := append(append([]string{}, cfg...), "-C", cleanDir, "remote", "add", "origin", repoURL)
 		if out, aErr := runPATTGitExec(ctx, cleanDir, addArgs, env); aErr != nil {
 			cleanDirContentsOrRemove(cleanDir)
-			wrapped := fmt.Errorf("PayloadsAllTheThings remote add failed: %v: %s", aErr, strings.TrimSpace(string(out)))
-			recordPATTError(cleanDir, wrapped)
-			return nil, wrapped
+			return fmt.Errorf("PayloadsAllTheThings remote add failed: %v: %s", aErr, strings.TrimSpace(string(out)))
 		}
 		if out, fErr := fetchShallowOrFallback("--quiet", "origin"); fErr != nil {
 			cleanDirContentsOrRemove(cleanDir)
-			wrapped := fmt.Errorf("PayloadsAllTheThings shallow sync failed (leftovers cleaned): %v: %s", fErr, strings.TrimSpace(string(out)))
-			recordPATTError(cleanDir, wrapped)
-			return nil, wrapped
+			return fmt.Errorf("PayloadsAllTheThings shallow sync failed (leftovers cleaned): %v: %s", fErr, strings.TrimSpace(string(out)))
 		}
 		setHeadArgs := append(append([]string{}, cfg...), "-C", cleanDir, "remote", "set-head", "origin", "-a")
 		_, _ = runPATTGitExec(ctx, cleanDir, setHeadArgs, env)
@@ -391,10 +403,30 @@ func EnsurePATTRepo(ctx context.Context, dir, proxy string) (*PATTStatus, error)
 		checkoutArgs := append(append([]string{}, cfg...), "-C", cleanDir, "checkout", "-f", "-B", branch, targetRef)
 		if out, coErr := runPATTGitExec(ctx, cleanDir, checkoutArgs, env); coErr != nil {
 			cleanDirContentsOrRemove(cleanDir)
-			wrapped := fmt.Errorf("PayloadsAllTheThings checkout %s failed: %v: %s", targetRef, coErr, strings.TrimSpace(string(out)))
-			recordPATTError(cleanDir, wrapped)
-			return nil, wrapped
+			return fmt.Errorf("PayloadsAllTheThings checkout %s failed: %v: %s", targetRef, coErr, strings.TrimSpace(string(out)))
 		}
+		return nil
+	}
+
+	var lastSyncErr error
+	for _, mirrorURL := range mirrors {
+		if ctx.Err() != nil {
+			lastSyncErr = ctx.Err()
+			break
+		}
+		if sErr := syncFromMirror(mirrorURL); sErr == nil {
+			lastSyncErr = nil
+			break
+		} else {
+			lastSyncErr = sErr
+		}
+	}
+	if lastSyncErr != nil {
+		if idx, _ := LoadPATTIndex(cleanDir); idx == nil || len(idx.Categories) == 0 {
+			cleanDirContentsOrRemove(cleanDir)
+		}
+		recordPATTError(cleanDir, lastSyncErr)
+		return nil, lastSyncErr
 	}
 
 	ensureGroupReadableTree(cleanDir)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,8 +43,8 @@ type ArchiveExchange struct {
 }
 
 // ExportHosts writes an exact-host snapshot to dir. It holds the traffic writer
-// lock while reading SQLite and blobs, so each body and its index row come from
-// one consistent point in time.
+// lock only for the SQLite snapshot and opening legacy files/pinning blobs,
+// streaming blobs and serializing traffic.json outside t.wmu.
 func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	if t == nil || len(hosts) == 0 {
 		return 0, nil
@@ -51,8 +52,16 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	if err := os.MkdirAll(filepath.Join(dir, "blobs"), 0o700); err != nil {
 		return 0, err
 	}
+	snapshot := ArchiveSnapshot{Version: 1}
+	blobs := map[string]struct{}{}
+	pinned := make([]string, 0)
+	defer func() {
+		for _, h := range pinned {
+			t.unpinBlobHash(h)
+		}
+	}()
+
 	t.wmu.Lock()
-	defer t.wmu.Unlock()
 	unique := uniqueArchiveHosts(hosts)
 	placeholders := make([]string, len(unique))
 	args := make([]any, len(unique))
@@ -63,55 +72,72 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	rows, err := t.db.Query(`SELECT `+exchangeMetaColsWithReqLen+`
 FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,id`, args...)
 	if err != nil {
+		t.wmu.Unlock()
 		return 0, err
 	}
-	defer rows.Close()
-	snapshot := ArchiveSnapshot{Version: 1}
-	blobs := map[string]struct{}{}
 	for rows.Next() {
 		var item ArchiveExchange
 		var legacyPath string
 		if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
 			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath); err != nil {
+			rows.Close()
+			t.wmu.Unlock()
 			return 0, err
 		}
 		var reqBlob, respBlob sql.NullString
 		err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
 FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob)
 		if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
-			req, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
+			relClean := filepath.Clean(filepath.FromSlash(strings.TrimSpace(legacyPath)))
+			if !filepath.IsLocal(relClean) {
+				rows.Close()
+				t.wmu.Unlock()
+				return 0, errors.New("旧流量路径无效")
+			}
+			req, readErr := os.ReadFile(filepath.Join(t.dir, relClean, "request.http"))
 			if readErr != nil && !os.IsNotExist(readErr) {
+				rows.Close()
+				t.wmu.Unlock()
 				return 0, readErr
 			}
-			resp, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "response.http"))
+			resp, readErr := os.ReadFile(filepath.Join(t.dir, relClean, "response.http"))
 			if readErr != nil && !os.IsNotExist(readErr) {
+				rows.Close()
+				t.wmu.Unlock()
 				return 0, readErr
 			}
 			item.ReqHead, item.RespHead = string(req), string(resp)
 		} else if err != nil {
+			rows.Close()
+			t.wmu.Unlock()
 			return 0, err
 		}
 		item.ReqBlob, item.RespBlob = reqBlob.String, respBlob.String
 		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
 			if hash != "" {
-				blobs[hash] = struct{}{}
+				if _, seen := blobs[hash]; !seen {
+					blobs[hash] = struct{}{}
+					t.pinBlobHash(hash)
+					pinned = append(pinned, hash)
+				}
 			}
 		}
 		snapshot.Exchanges = append(snapshot.Exchanges, item)
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.wmu.Unlock()
 		return 0, err
 	}
+	rows.Close()
+	t.wmu.Unlock()
+
 	for hash := range blobs {
 		source, err := t.blobPath(hash)
 		if err != nil {
 			return 0, err
 		}
-		data, err := os.ReadFile(source)
-		if err != nil {
-			return 0, err
-		}
-		if err := os.WriteFile(filepath.Join(dir, "blobs", hash+".bin"), data, 0o600); err != nil {
+		if err := copyFileAtomic(source, filepath.Join(dir, "blobs", hash+".bin"), 0o600); err != nil {
 			return 0, err
 		}
 		snapshot.Blobs = append(snapshot.Blobs, hash)
@@ -121,14 +147,14 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 	if err != nil {
 		return 0, err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "traffic.json"), raw, 0o600); err != nil {
+	if err := writeFileAtomic(filepath.Join(dir, "traffic.json"), raw, 0o600); err != nil {
 		return 0, err
 	}
 	return int64(len(snapshot.Exchanges)), nil
 }
 
-// ImportArchive imports only missing exchange IDs. Current hot rows always win,
-// and repeated restore attempts are safe after a partial external failure.
+// ImportArchive imports only missing exchange IDs. Blob verification and disk
+// staging run outside t.wmu.Lock().
 func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if t == nil {
 		return 0, nil
@@ -147,30 +173,31 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if snapshot.Version != 1 {
 		return 0, fmt.Errorf("unsupported traffic archive version %d", snapshot.Version)
 	}
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	pinned := make([]string, 0, len(snapshot.Blobs))
+	defer func() {
+		for _, h := range pinned {
+			t.unpinBlobHash(h)
+		}
+	}()
 	for _, hash := range snapshot.Blobs {
 		if !blobHashRe.MatchString(hash) {
 			return 0, fmt.Errorf("invalid archived traffic blob %q", hash)
 		}
-		data, err := os.ReadFile(filepath.Join(dir, "blobs", hash+".bin"))
-		if err != nil {
-			return 0, err
-		}
-		sum := sha256.Sum256(data)
-		if hex.EncodeToString(sum[:]) != hash {
-			return 0, fmt.Errorf("traffic blob checksum mismatch: %s", hash)
-		}
+		t.pinBlobHash(hash)
+		pinned = append(pinned, hash)
 		destination := filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin")
 		if _, err := os.Stat(destination); os.IsNotExist(err) {
-			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+			if err := verifyAndCopyBlobAtomic(filepath.Join(dir, "blobs", hash+".bin"), destination, hash, 0o644); err != nil {
 				return 0, err
 			}
-			if err := os.WriteFile(destination, data, 0o644); err != nil {
+		} else {
+			if err := verifyBlobSHA256(filepath.Join(dir, "blobs", hash+".bin"), hash); err != nil {
 				return 0, err
 			}
 		}
 	}
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
 	tx, err := t.db.Begin()
 	if err != nil {
 		return 0, err
@@ -234,4 +261,101 @@ func uniqueArchiveHosts(hosts []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func copyFileAtomic(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if _, err := io.Copy(tmp, in); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func verifyBlobSHA256(src, wantHash string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, in); err != nil {
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != wantHash {
+		return fmt.Errorf("traffic blob checksum mismatch: %s", wantHash)
+	}
+	return nil
+}
+
+func verifyAndCopyBlobAtomic(src, dst, wantHash string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), in); err != nil {
+		cleanup()
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != wantHash {
+		cleanup()
+		return fmt.Errorf("traffic blob checksum mismatch: %s", wantHash)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }

@@ -2,6 +2,8 @@ package vulnintel
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -42,6 +44,11 @@ type GhsaSyncResult struct {
 	Errors []string `json:"errors,omitempty"`
 }
 
+type sqlExecQueryer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // UpsertGhsa 把一条 GHSA finding 写入库。
 //
 // 返回 "merged" 表示该 CVE 已在库（NVD 写的），这次只补了版本区间。
@@ -49,20 +56,29 @@ func (s *Store) UpsertGhsa(ctx context.Context, f GhsaFinding) (string, error) {
 	if f.ID == "" {
 		return "", fmt.Errorf("vulnintel: empty ghsa id")
 	}
-	exists, err := s.cveExists(ctx, f.ID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("begin ghsa tx %s: %w", f.ID, err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	exists, err := cveExistsTx(ctx, tx, f.ID)
 	if err != nil {
 		return "", err
 	}
 	if exists {
 		// NVD 已经写过这条 CVE ——只补 GHSA 的版本区间，不覆盖 NVD 的内容。
 		// NVD 的描述/评分/标题质量更高，不能被 GHSA 的摘要盖掉。
-		if err := s.mergeGhsaVersion(ctx, f); err != nil {
+		if err := mergeGhsaVersionTx(ctx, tx, f); err != nil {
 			return "", err
 		}
 		// CWE 同理是补充语义：NVD weaknesses 常缺（尤其新披露），GHSA 的
 		// cwes 并进去做 skill 联动；已有值不被抹掉。
-		if err := s.mergeGhsaCWEs(ctx, f); err != nil {
+		if err := mergeGhsaCWEsTx(ctx, tx, f); err != nil {
 			return "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", fmt.Errorf("commit ghsa merge %s: %w", f.ID, err)
 		}
 		return "merged", nil
 	}
@@ -74,7 +90,7 @@ func (s *Store) UpsertGhsa(ctx context.Context, f GhsaFinding) (string, error) {
 	published := nullTime(f.Published)
 	modified := nullTime(f.Updated)
 
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO vuln_cves
+	if _, err := tx.ExecContext(ctx, `INSERT INTO vuln_cves
 		(cve_id, source, title, description, severity, cvss_score, cvss_vector,
 		 published_at, modified_at, cpe_criteria, refs, cwes, synced_at)
 		VALUES ($1,'ghsa',$2,$3,$4,$5,'',$6,$7,$8,$9,$10::text[],now())
@@ -89,27 +105,44 @@ func (s *Store) UpsertGhsa(ctx context.Context, f GhsaFinding) (string, error) {
 		f.ID, f.Title, "", f.Severity, f.Score, published, modified, criteria, refs, cwes); err != nil {
 		return "", fmt.Errorf("upsert ghsa %s: %w", f.ID, err)
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM vuln_cpe_products WHERE cve_id=$1`, f.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM vuln_cpe_products WHERE cve_id=$1`, f.ID); err != nil {
 		return "", fmt.Errorf("clear ghsa index %s: %w", f.ID, err)
 	}
+	if err := upsertGhsaProductRangesTx(ctx, tx, f); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("commit ghsa %s: %w", f.ID, err)
+	}
+	return "upserted", nil
+}
+
+func upsertGhsaProductRangesTx(ctx context.Context, q sqlExecQueryer, f GhsaFinding) error {
 	for _, p := range f.Packages {
+		r := ghsaRangeToCPERange(p.Range)
+		var rangesJSON any
+		if r != (CPERange{}) {
+			if rb, jerr := json.Marshal([]CPERange{r}); jerr == nil {
+				rangesJSON = string(rb)
+			}
+		}
 		for _, idx := range ghsaIndexRows(p) {
-			r := ghsaRangeToCPERange(p.Range)
-			if _, err := s.db.ExecContext(ctx, `INSERT INTO vuln_cpe_products
-				(cve_id, vendor, product, version_start_incl, version_start_excl, version_end_incl, version_end_excl)
-				VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),NULLIF($7,''))
+			if _, err := q.ExecContext(ctx, `INSERT INTO vuln_cpe_products
+				(cve_id, vendor, product, version_start_incl, version_start_excl, version_end_incl, version_end_excl, ranges_json)
+				VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),NULLIF($7,''),$8::jsonb)
 				ON CONFLICT (cve_id, vendor, product) DO UPDATE SET
 				  version_start_incl = COALESCE(vuln_cpe_products.version_start_incl, NULLIF($4,'')),
 				  version_start_excl = COALESCE(vuln_cpe_products.version_start_excl, NULLIF($5,'')),
 				  version_end_incl   = COALESCE(vuln_cpe_products.version_end_incl,   NULLIF($6,'')),
-				  version_end_excl   = COALESCE(vuln_cpe_products.version_end_excl,   NULLIF($7,''))`,
+				  version_end_excl   = COALESCE(vuln_cpe_products.version_end_excl,   NULLIF($7,'')),
+				  ranges_json        = COALESCE(vuln_cpe_products.ranges_json, EXCLUDED.ranges_json)`,
 				f.ID, idx.vendor, idx.product, r.StartIncluding, r.StartExcluding,
-				r.EndIncluding, r.EndExcluding); err != nil {
-				return "", fmt.Errorf("index ghsa %s: %w", f.ID, err)
+				r.EndIncluding, r.EndExcluding, rangesJSON); err != nil {
+				return fmt.Errorf("index ghsa %s: %w", f.ID, err)
 			}
 		}
 	}
-	return "upserted", nil
+	return nil
 }
 
 // mergeGhsaVersion 给已有的 CVE 补 GHSA 的版本区间。
@@ -117,22 +150,12 @@ func (s *Store) UpsertGhsa(ctx context.Context, f GhsaFinding) (string, error) {
 // 只补 `vuln_cpe_products` 的区间列——**不动 vuln_cves 的内容**。
 // 若已有同 product 的行且区间列已填，就不覆盖（NVD 的区间更可信）。
 func (s *Store) mergeGhsaVersion(ctx context.Context, f GhsaFinding) error {
-	for _, p := range f.Packages {
-		r := ghsaRangeToCPERange(p.Range)
-		for _, idx := range ghsaIndexRows(p) {
-			if _, err := s.db.ExecContext(ctx, `INSERT INTO vuln_cpe_products
-				(cve_id, vendor, product, version_start_incl, version_start_excl, version_end_incl, version_end_excl)
-				VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),NULLIF($7,''))
-				ON CONFLICT (cve_id, vendor, product) DO UPDATE SET
-				  version_start_incl = COALESCE(vuln_cpe_products.version_start_incl, NULLIF($4,'')),
-				  version_start_excl = COALESCE(vuln_cpe_products.version_start_excl, NULLIF($5,'')),
-				  version_end_incl   = COALESCE(vuln_cpe_products.version_end_incl,   NULLIF($6,'')),
-				  version_end_excl   = COALESCE(vuln_cpe_products.version_end_excl,   NULLIF($7,''))`,
-				f.ID, idx.vendor, idx.product, r.StartIncluding, r.StartExcluding,
-				r.EndIncluding, r.EndExcluding); err != nil {
-				return fmt.Errorf("merge ghsa %s: %w", f.ID, err)
-			}
-		}
+	return mergeGhsaVersionTx(ctx, s.db, f)
+}
+
+func mergeGhsaVersionTx(ctx context.Context, q sqlExecQueryer, f GhsaFinding) error {
+	if err := upsertGhsaProductRangesTx(ctx, q, f); err != nil {
+		return fmt.Errorf("merge ghsa %s: %w", f.ID, err)
 	}
 	return nil
 }
@@ -140,10 +163,14 @@ func (s *Store) mergeGhsaVersion(ctx context.Context, f GhsaFinding) error {
 // mergeGhsaCWEs 把 GHSA 的弱点编号并进已有行的 cwes 数组（并集去重）。
 // GHSA 没给 CWE 时不动行。
 func (s *Store) mergeGhsaCWEs(ctx context.Context, f GhsaFinding) error {
+	return mergeGhsaCWEsTx(ctx, s.db, f)
+}
+
+func mergeGhsaCWEsTx(ctx context.Context, q sqlExecQueryer, f GhsaFinding) error {
 	if len(f.Cwes) == 0 {
 		return nil
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE vuln_cves SET
+	if _, err := q.ExecContext(ctx, `UPDATE vuln_cves SET
 		cwes=(SELECT ARRAY(SELECT DISTINCT unnest(cwes || $1::text[])))
 		WHERE cve_id=$2`,
 		marshalTextArray(f.Cwes), f.ID); err != nil {
@@ -154,8 +181,12 @@ func (s *Store) mergeGhsaCWEs(ctx context.Context, f GhsaFinding) error {
 
 // cveExists 判断 CVE 是否已在库。
 func (s *Store) cveExists(ctx context.Context, cveID string) (bool, error) {
+	return cveExistsTx(ctx, s.db, cveID)
+}
+
+func cveExistsTx(ctx context.Context, q sqlExecQueryer, cveID string) (bool, error) {
 	var one int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM vuln_cves WHERE cve_id=$1`, cveID).Scan(&one)
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM vuln_cves WHERE cve_id=$1`, cveID).Scan(&one)
 	if err != nil {
 		if strings.Contains(err.Error(), "no rows") {
 			return false, nil
@@ -189,31 +220,52 @@ func ghsaIndexRows(p GhsaPackage) []ghsaIdxRow {
 		return nil
 	}
 	out := []ghsaIdxRow{}
+	seen := map[ghsaIdxRow]bool{}
+	addRow := func(v, prod string) {
+		if prod == "" {
+			return
+		}
+		row := ghsaIdxRow{vendor: v, product: prod}
+		if !seen[row] {
+			seen[row] = true
+			out = append(out, row)
+		}
+	}
+
 	vendor, product := "", name
 	if i := strings.Index(name, "/"); i >= 0 {
-		vendor = name[:i]
-		product = name[i+1:]
+		first := name[:i]
+		rest := name[i+1:]
+		// Strip Go/registry host prefixes (github.com/org/repo, golang.org/x/net)
+		// so "github.com" never pollutes the product index.
+		if strings.Contains(first, ".") && strings.Contains(rest, "/") {
+			parts := strings.SplitN(rest, "/", 2)
+			vendor = parts[0]
+			product = parts[1]
+		} else if !strings.Contains(first, ".") {
+			vendor = first
+			product = rest
+		} else {
+			// Host-only two-segment path like "golang.org/pkg" -> keep vendor empty.
+			product = rest
+		}
 	}
 	// 连字符 → 下划线：GHSA 包名是 `core-bundle`，CPE product 是 `core_bundle`。
 	// 不转的话这条索引永远匹配不上资产的技术指纹。
 	underscored := strings.ReplaceAll(product, "-", "_")
 	if underscored != "" {
-		out = append(out, ghsaIdxRow{vendor: vendor, product: underscored})
+		addRow(vendor, underscored)
 	}
 	if underscored != product && len(underscored) >= 2 {
 		// 去连字符形态：core_bundle → corebundle。
-		out = append(out, ghsaIdxRow{vendor: "", product: strings.ReplaceAll(product, "-", "")})
+		addRow("", strings.ReplaceAll(product, "-", ""))
 	}
 	// 完整包名也存一份（vendor/package 形态的精确匹配）。
 	if vendor != "" {
-		out = append(out, ghsaIdxRow{vendor: vendor, product: name})
-		// **vendor 段单独作为 product 存一行**。
-		//
-		// 理由：composer 包名 `contao/core-bundle` 里，资产技术指纹写的是
-		// "Contao" ——只有 vendor 段对得上（package 段是 bundle/component，
-		// 指纹里不会出现）。存这一行才让 GHSA 能匹配上「Contao 5.3」这类资产。
-		if len(vendor) >= 2 {
-			out = append(out, ghsaIdxRow{vendor: "", product: vendor})
+		addRow(vendor, name)
+		// **vendor 段单独作为 product 存一行**（跳过含 "." 的主机名与作用域前缀）。
+		if len(vendor) >= 2 && !strings.Contains(vendor, ".") && !strings.HasPrefix(vendor, "@") {
+			addRow("", vendor)
 		}
 	}
 	return out
@@ -239,8 +291,11 @@ func ghsaRangeToCPERange(expr string) CPERange {
 				r.StartIncluding = incl
 			}
 			if r.StartExcluding != "" {
-				if cmpVersions(incl, r.StartExcluding) >= 0 {
-					r.StartIncluding, r.StartExcluding = incl, ""
+				// >= 2.0.0 is tighter than > 1.0.0; > 2.0.0 is tighter than >= 2.0.0.
+				if cmpVersions(r.StartIncluding, r.StartExcluding) > 0 {
+					r.StartExcluding = ""
+				} else {
+					r.StartIncluding = ""
 				}
 			}
 		}
@@ -249,8 +304,11 @@ func ghsaRangeToCPERange(expr string) CPERange {
 				r.StartExcluding = excl
 			}
 			if r.StartIncluding != "" {
-				if cmpVersions(excl, r.StartIncluding) <= 0 {
-					r.StartExcluding, r.StartIncluding = excl, ""
+				// > 2.0.0 is tighter than >= 2.0.0 and >= 1.0.0.
+				if cmpVersions(r.StartExcluding, r.StartIncluding) >= 0 {
+					r.StartIncluding = ""
+				} else {
+					r.StartExcluding = ""
 				}
 			}
 		}
@@ -261,8 +319,11 @@ func ghsaRangeToCPERange(expr string) CPERange {
 				r.EndIncluding = incl
 			}
 			if r.EndExcluding != "" {
-				if cmpVersions(incl, r.EndExcluding) <= 0 {
-					r.EndIncluding, r.EndExcluding = incl, ""
+				// <= 1.0.0 is tighter than < 2.0.0; < 1.0.0 is tighter than <= 1.0.0.
+				if cmpVersions(r.EndIncluding, r.EndExcluding) < 0 {
+					r.EndExcluding = ""
+				} else {
+					r.EndIncluding = ""
 				}
 			}
 		}
@@ -271,8 +332,11 @@ func ghsaRangeToCPERange(expr string) CPERange {
 				r.EndExcluding = excl
 			}
 			if r.EndIncluding != "" {
-				if cmpVersions(excl, r.EndIncluding) >= 0 {
-					r.EndExcluding, r.EndIncluding = excl, ""
+				// < 1.0.0 is tighter than <= 1.0.0 and <= 2.0.0.
+				if cmpVersions(r.EndExcluding, r.EndIncluding) <= 0 {
+					r.EndIncluding = ""
+				} else {
+					r.EndExcluding = ""
 				}
 			}
 		}
@@ -320,8 +384,17 @@ func (s *Store) SyncGhsa(ctx context.Context, c *GhsaClient, since time.Time, ma
 	if maxPages <= 0 {
 		maxPages = 3
 	}
+	perPage := c.PerPag
+	if perPage <= 0 || perPage > 100 {
+		perPage = 100
+	}
 	res := &GhsaSyncResult{}
+	var latestUpdated time.Time
 	for page := 1; page <= maxPages; page++ {
+		if ctx.Err() != nil {
+			res.Errors = append(res.Errors, ctx.Err().Error())
+			break
+		}
 		advs, err := c.FetchAdvisories(ctx, since, page)
 		if err != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("ghsa page %d: %v", page, err))
@@ -333,6 +406,9 @@ func (s *Store) SyncGhsa(ctx context.Context, c *GhsaClient, since time.Time, ma
 		}
 		for _, a := range advs {
 			f := ParseGhsa(a)
+			if f.Updated.After(latestUpdated) {
+				latestUpdated = f.Updated
+			}
 			outcome, err := s.UpsertGhsa(ctx, f)
 			if err != nil {
 				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", f.ID, err))
@@ -344,6 +420,30 @@ func (s *Store) SyncGhsa(ctx context.Context, c *GhsaClient, since time.Time, ma
 			default:
 				res.Upserted++
 			}
+		}
+		// FetchAdvisories requests sort=updated&direction=desc and filters <= since;
+		// fewer than perPage items means we crossed the since boundary or reached the end.
+		if !since.IsZero() && len(advs) < perPage {
+			break
+		}
+	}
+	if s != nil && s.db != nil {
+		st, gerr := s.GetSyncState(ctx, "ghsa")
+		if gerr == nil {
+			st.Enabled = true
+			if res.Upserted > 0 || res.Merged > 0 || len(res.Errors) == 0 {
+				st.LastSyncAt = nowPtr()
+			}
+			if !latestUpdated.IsZero() {
+				st.Cursor = latestUpdated.UTC().Format(time.RFC3339)
+			}
+			st.TotalSynced += int64(res.Upserted + res.Merged)
+			if len(res.Errors) > 0 {
+				st.LastError = res.Errors[0]
+			} else {
+				st.LastError = ""
+			}
+			_ = s.SaveSyncState(ctx, st)
 		}
 	}
 	return res, nil

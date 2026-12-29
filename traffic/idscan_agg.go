@@ -17,6 +17,8 @@ type identityAgg struct {
 	findings      []IdentityFinding
 	findingsTotal int64
 	samples       []IdentitySample
+	maxFindings   int // 0 = unlimited
+	maxSamples    int // 0 = unlimited
 	suppressed    map[string]*IdentitySuppressedRule
 	suppressedNum int64
 }
@@ -114,7 +116,7 @@ func (a *identityAgg) addHit(row identityRow, rec identityHitRecord) {
 		a.exchanges[rec.term.List][row.id] = true
 		a.lists[rec.term.List].Exchanges++
 	}
-	if len(a.samples) >= identitySamplesCap {
+	if a.maxSamples > 0 && len(a.samples) >= a.maxSamples {
 		return
 	}
 	if h.samplesPerList[rec.term.List] >= identitySamplesPerHostList {
@@ -155,7 +157,7 @@ func (a *identityAgg) addFinding(f IdentityFinding) {
 	a.findingsTotal++
 	a.host(f.Host).stat.Findings++
 	a.lists[f.List].Findings++
-	if len(a.findings) < identityFindingsCap {
+	if a.maxFindings <= 0 || len(a.findings) < a.maxFindings {
 		a.findings = append(a.findings, f)
 	}
 }

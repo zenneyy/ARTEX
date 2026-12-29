@@ -3,6 +3,7 @@
 import (
 	"context"
 	"encoding/binary"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -43,12 +44,12 @@ func (f *fakeTCPDNS) serve() {
 		go func(conn net.Conn) {
 			defer conn.Close()
 			var lenBuf [2]byte
-			if _, err := readFull(conn, lenBuf[:]); err != nil {
+			if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
 				return
 			}
 			n := int(lenBuf[0])<<8 | int(lenBuf[1])
 			query := make([]byte, n)
-			if _, err := readFull(conn, query); err != nil {
+			if _, err := io.ReadFull(conn, query); err != nil {
 				return
 			}
 			f.queries <- query
@@ -184,14 +185,24 @@ func TestDNSForwardDropsResponses(t *testing.T) {
 	}
 }
 
-// TestDNSForwardTruncatesOversizedResponse 响应超过 UDP 封装上限时截断并置
+// TestDNSForwardTruncatesOversizedResponse 响应超过 UDP 封装上限时在 RR 边界截断并置
 // TC 位（客户端按协议回退 TCP 重查）。
 func TestDNSForwardTruncatesOversizedResponse(t *testing.T) {
 	t.Parallel()
+	const rrCount = 120
 	responder := func(query []byte) []byte {
 		resp := echoResponder(query)
-		pad := make([]byte, maxUDPDNSResponse+512)
-		return append(resp, pad...)
+		binary.BigEndian.PutUint16(resp[6:8], rrCount) // ANCOUNT
+		// Each RR: compression ptr (2B) + TYPE(2) + CLASS(2) + TTL(4) + RDLENGTH(2) + RDATA(4) = 16 bytes
+		for i := 0; i < rrCount; i++ {
+			resp = append(resp, 0xC0, 0x0C) // pointer to query name
+			resp = binary.BigEndian.AppendUint16(resp, 1)
+			resp = binary.BigEndian.AppendUint16(resp, 1)
+			resp = binary.BigEndian.AppendUint32(resp, 60)
+			resp = binary.BigEndian.AppendUint16(resp, 4)
+			resp = append(resp, 93, 184, 216, byte(i))
+		}
+		return resp
 	}
 	fake := newFakeTCPDNS(t, responder)
 	fwd := startTestDNSForwarder(t, fake.addr())
@@ -203,7 +214,8 @@ func TestDNSForwardTruncatesOversizedResponse(t *testing.T) {
 	defer client.Close()
 	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
 
-	if _, err := client.Write(buildDNSQuery(0x0007)); err != nil {
+	query := buildDNSQuery(0x0007)
+	if _, err := client.Write(query); err != nil {
 		t.Fatal(err)
 	}
 	resp := make([]byte, 65535)
@@ -212,10 +224,17 @@ func TestDNSForwardTruncatesOversizedResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp = resp[:n]
-	if len(resp) != maxUDPDNSResponse {
-		t.Fatalf("截断长度 = %d，应等于上限 %d", len(resp), maxUDPDNSResponse)
+	if len(resp) > maxUDPDNSResponse || len(resp) < len(query)+16 {
+		t.Fatalf("截断长度 = %d，应在 [%d, %d] 内", len(resp), len(query)+16, maxUDPDNSResponse)
 	}
 	if resp[2]&0x02 == 0 {
 		t.Fatal("截断应答未置 TC 位")
+	}
+	keptAN := int(binary.BigEndian.Uint16(resp[6:8]))
+	if keptAN <= 0 || keptAN >= rrCount {
+		t.Fatalf("ANCOUNT 应按完整 RR 边界更新，got %d", keptAN)
+	}
+	if len(resp) != len(query)+keptAN*16 {
+		t.Fatalf("未对齐到 RR 边界：len=%d want=%d", len(resp), len(query)+keptAN*16)
 	}
 }

@@ -5,7 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // fallbackTransport 在代理传输失败时回退到直连。
@@ -27,6 +31,40 @@ type fallbackTransport struct {
 	enabled bool
 }
 
+func envBoolTruthy(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+func isStrictEgressActive() bool {
+	if envBoolTruthy("ARTEX_STRICT_EGRESS") || envBoolTruthy("ARTEX_EGRESS_GUARD") {
+		return true
+	}
+	if _, err := os.Stat("/run/egress-guard/dnsmasq.pid"); err == nil {
+		return true
+	}
+	return false
+}
+
+// shouldAllowDirectFallback enforces offensive-first feed resilience: direct
+// fallback stays enabled by default unless strict egress / egress-guard or an
+// explicit AllowDirectFallback=false config disables it.
+func shouldAllowDirectFallback(override *bool) bool {
+	if isStrictEgressActive() {
+		return false
+	}
+	if override != nil {
+		return *override
+	}
+	if cfgVal := config.Snapshot().Config.VulnIntel.AllowDirectFallback; cfgVal != nil {
+		return *cfgVal
+	}
+	return true
+}
+
 // parseProxyURL 解析并校验代理地址。三个 client（NVD/KEV、GitHub、PoC）共用。
 func parseProxyURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -37,12 +75,18 @@ func parseProxyURL(raw string) (*url.URL, error) {
 }
 
 func newFallbackTransport(proxyURL string) (http.RoundTripper, error) {
+	return newFallbackTransportWithFallback(proxyURL, nil)
+}
+
+func newFallbackTransportWithFallback(proxyURL string, allowFallback *bool) (http.RoundTripper, error) {
 	direct := http.DefaultTransport.(*http.Transport).Clone()
 	// 直连必须真的直连。http.DefaultTransport 会读环境变量
 	// HTTP_PROXY / HTTPS_PROXY —— 服务进程带着这些变量启动（systemd 的
 	// Environment=），克隆出来的 transport 依然带着代理，于是「回退直连」
 	// 又回到同一个坏代理上，等于没回退。显式清掉 Proxy 才是真的直连。
 	direct.Proxy = nil
+	direct.MaxIdleConns = 32
+	direct.IdleConnTimeout = 30 * time.Second
 	t := strings.TrimSpace(proxyURL)
 	if t == "" {
 		return direct, nil
@@ -53,7 +97,13 @@ func newFallbackTransport(proxyURL string) (http.RoundTripper, error) {
 	}
 	proxied := http.DefaultTransport.(*http.Transport).Clone()
 	proxied.Proxy = http.ProxyURL(u)
-	return &fallbackTransport{proxy: proxied, direct: direct, enabled: true}, nil
+	proxied.MaxIdleConns = 32
+	proxied.IdleConnTimeout = 30 * time.Second
+	return &fallbackTransport{
+		proxy:   proxied,
+		direct:  direct,
+		enabled: shouldAllowDirectFallback(allowFallback),
+	}, nil
 }
 
 func (t *fallbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -61,7 +111,7 @@ func (t *fallbackTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if err == nil {
 		return resp, nil
 	}
-	if !t.enabled || !isTransportFailure(err) {
+	if !t.enabled || req.Context().Err() != nil || !isTransportFailure(err) {
 		return resp, err
 	}
 	// 代理失败 → 直连重试一次。请求体已经被代理消费过（若是流式），重放

@@ -26,10 +26,11 @@ import (
 )
 
 const (
-	fwLeaseTTLMax   = 30 * time.Minute
-	fwLeaseTTLMin   = time.Minute
-	fwLeaseStateDir = "/var/lib/pojun-hostd"
-	fwLeaseFileName = "firewall-leases.json"
+	fwLeaseTTLMax         = 30 * time.Minute
+	fwLeaseTTLMin         = time.Minute
+	fwLeaseStateDir       = "/var/lib/artex-hostd"
+	legacyFWLeaseStateDir = "/var/lib/pojun-hostd"
+	fwLeaseFileName       = "firewall-leases.json"
 )
 
 type fwLease struct {
@@ -57,9 +58,18 @@ func newFirewallManager() *firewallManager {
 	f := &firewallManager{leases: map[string]*fwLease{}}
 	dir := fwLeaseStateDir
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		dir = "/run/pojun"
+		dir = "/run/artex"
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+			dir = "/run/pojun"
+		}
 	}
 	f.path = filepath.Join(dir, fwLeaseFileName)
+	if _, err := os.Stat(f.path); os.IsNotExist(err) {
+		legacyPath := filepath.Join(legacyFWLeaseStateDir, fwLeaseFileName)
+		if data, rerr := os.ReadFile(legacyPath); rerr == nil {
+			_ = os.WriteFile(f.path, data, 0o600)
+		}
+	}
 	f.detect()
 	f.recover()
 	return f
@@ -279,6 +289,8 @@ func (f *firewallManager) recover() {
 	}
 	ctx := context.Background()
 	now := time.Now()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, l := range saved {
 		if l == nil || l.Port == 0 || l.ID == "" {
 			continue
@@ -292,10 +304,10 @@ func (f *firewallManager) recover() {
 		// 未过期且规则已确认写入：接管租约继续生效，到期再撤销。
 		// 这样 hostd 自身重启（例如单元修补）不会把正在进行的 ACME 挑战打断。
 		if l.State == "open" && l.ExpiresAt.After(now) {
-			f.mu.Lock()
 			f.leases[l.ID] = l
-			f.mu.Unlock()
-			time.AfterFunc(time.Until(l.ExpiresAt), func() { f.expire(context.Background(), l.ID) })
+			leaseID := l.ID
+			wait := time.Until(l.ExpiresAt)
+			time.AfterFunc(wait, func() { f.expire(context.Background(), leaseID) })
 			f.logf("恢复：接管未过期的 %d/tcp 临时放行（%s 到期）", l.Port, l.ExpiresAt.Format(time.RFC3339))
 			continue
 		}
@@ -306,19 +318,17 @@ func (f *firewallManager) recover() {
 			}
 			if err := f.removeBackendLocked(ctx, backend, l.Port); err != nil {
 				// 撤销失败：留在内存里等 TTL 再试，避免规则永久残留。
-				f.mu.Lock()
 				l.State = "open"
 				l.ExpiresAt = time.Now().UTC().Add(5 * time.Minute)
 				f.leases[l.ID] = l
-				f.mu.Unlock()
+				leaseID := l.ID
 				f.logf("恢复时撤销 %d/tcp 失败：%v", l.Port, err)
-				time.AfterFunc(5*time.Minute, func() { f.expire(context.Background(), l.ID) })
+				time.AfterFunc(5*time.Minute, func() { f.expire(context.Background(), leaseID) })
 				continue
 			}
 			f.logf("恢复：已撤销上次遗留的 %d/tcp 临时放行", l.Port)
 		}
 	}
-	f.mu.Lock()
 	// 只有确认后端可用且没有待撤销项时才删记录；后端探测失败时保留文件，
 	// 等下次启动再试，避免把“可能仍开着的端口”永久遗忘。
 	// 后端未启用时不能删文件：规则可能仍是持久规则（ufw），等下次
@@ -326,7 +336,6 @@ func (f *firewallManager) recover() {
 	if len(f.leases) == 0 && f.backend != "" && f.active {
 		_ = os.Remove(f.path)
 	}
-	f.mu.Unlock()
 }
 
 func (f *firewallManager) allowedLocked(ctx context.Context, port int) (bool, error) {

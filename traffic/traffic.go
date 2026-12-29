@@ -14,6 +14,7 @@ import (
 	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -152,12 +153,13 @@ const TrafficSearchDescription = "查询记录代理已抓取的目标流量（�
 
 // Traffic runs the recording proxy and owns the file tree + index.
 type Traffic struct {
-	dir   string
-	addr  string
-	db    *sql.DB
-	wmu   sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
-	seq   atomic.Int64
-	proxy *mproxy.Proxy
+	dir       string
+	addr      string
+	db        *sql.DB
+	wmu       sync.Mutex // serializes record() vs DeleteHost (SQLite writes)
+	seq       atomic.Int64
+	bootNonce uint32
+	proxy     *mproxy.Proxy
 	// fts reports whether the full-text index is available. False on a driver
 	// build without FTS5: recording and metadata search still work, body search
 	// degrades to unsupported rather than erroring.
@@ -195,10 +197,11 @@ type Traffic struct {
 
 	pool                 atomic.Pointer[selector]
 	poolSetMu            sync.Mutex
+	poolBridges          sync.Map // upstreamURL(string) -> *poolTLSBridge
 	strictEgress         atomic.Bool
 	directRecordFallback atomic.Bool
-	lastPick             sync.Map
-	lastPickCount        atomic.Int64
+	lastPickOnce         sync.Once
+	lastPick             *shardedCache
 
 	// Per-boot proxy credentials + control-plane port exclusions for SSRF defense.
 	authMu       sync.RWMutex
@@ -212,12 +215,30 @@ type Traffic struct {
 	onProxyBlockTask     func(taskID int64, host string, status int, wafVendor string)
 	flowTaskByRemoteAddr sync.Map // client remoteAddr -> int64 taskID
 	flowTaskCount        atomic.Int64
+	flowStartTimes       sync.Map // *mproxy.Flow -> time.Time
+
+	// Active in-flight blob pins (spill/export/import/evidence) so gcBlobs can walk outside wmu safely.
+	blobPinMu sync.Mutex
+	blobPins  map[string]int
 
 	// Optional upstream CA bundle (e.g., host Burp Suite Pro CA PEM) and non-blocking record observer.
 	upstreamCAPool atomic.Pointer[x509.CertPool]
 	upstreamCAFile atomic.Value // string
 	onRecordMu     sync.RWMutex
 	onRecord       func(RecordSummary)
+
+	// Async streaming Passive Offensive Analyzer state (zero lock overhead on wmu/proxy fast path).
+	passiveHooks     atomic.Pointer[[]PassiveHook]
+	hasPassive       atomic.Bool
+	passiveOnce      sync.Once
+	passiveStopOnce  sync.Once
+	passiveCh        chan PassiveInput
+	passiveStop      chan struct{}
+	passiveWG        sync.WaitGroup
+	passiveEnqueued  atomic.Int64
+	passiveProcessed atomic.Int64
+	passiveDropped   atomic.Int64
+	passiveFindings  atomic.Int64
 }
 
 // RecordSummary describes a committed HTTP exchange without holding SQLite write locks.
@@ -254,9 +275,22 @@ func Open(dir, addr string) (*Traffic, error) {
 	// one would silently name a different file; that path falls back to a bare
 	// DSN, where initIndex still applies the pragmas to its own connection.
 	index := filepath.Join(dir, "_index", "index.sqlite")
+	absIndex, absErr := filepath.Abs(index)
+	if absErr != nil {
+		absIndex = index
+	}
 	dsn := index
-	if !strings.ContainsRune(index, '?') {
-		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	if !strings.ContainsRune(absIndex, '?') {
+		p := filepath.ToSlash(absIndex)
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		u := url.URL{
+			Scheme:   "file",
+			Path:     p,
+			RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)",
+		}
+		dsn = u.String()
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -264,10 +298,18 @@ func Open(dir, addr string) (*Traffic, error) {
 	}
 	pass := generateProxySecret()
 	config.RegisterSecret(pass)
+	var nonceBuf [4]byte
+	var bootNonce uint32
+	if _, rerr := rand.Read(nonceBuf[:]); rerr == nil {
+		bootNonce = binary.BigEndian.Uint32(nonceBuf[:])
+	} else {
+		bootNonce = uint32(time.Now().UnixNano())
+	}
 	t := &Traffic{
 		dir:          dir,
 		addr:         addr,
 		db:           db,
+		bootNonce:    bootNonce,
 		closed:       make(chan struct{}),
 		proxyUser:    "artex",
 		proxyPass:    pass,
@@ -311,6 +353,11 @@ func Open(dir, addr string) (*Traffic, error) {
 		if pool := t.pool.Load(); pool != nil {
 			if u := pool.Pick(req.Host); u != nil {
 				t.storeLastPick(hostOnly(req.Host), u.String())
+				if strings.EqualFold(u.Scheme, "https") {
+					if bu := t.poolTLSBridgeURL(u); bu != nil {
+						return bu, nil
+					}
+				}
 				return u, nil
 			}
 			if t.strictEgress.Load() && pool.Configured() {
@@ -497,20 +544,34 @@ func (t *Traffic) authenticateAndFilterProxyRequest(res http.ResponseWriter, req
 		res.Header().Set("Proxy-Authenticate", `Basic realm="ARTEX"`)
 		return false, errors.New("invalid proxy credentials")
 	}
-	if hasTask && req.RemoteAddr != "" {
-		if tid, perr := strconv.ParseInt(strings.TrimSpace(taskTag), 10, 64); perr == nil && tid > 0 {
-			if _, existed := t.flowTaskByRemoteAddr.Load(req.RemoteAddr); !existed {
-				if t.flowTaskCount.Add(1) > 4096 {
-					t.flowTaskByRemoteAddr.Range(func(k, _ any) bool {
-						if _, loaded := t.flowTaskByRemoteAddr.LoadAndDelete(k); loaded {
-							t.flowTaskCount.Add(-1)
-							return false
-						}
-						return true
-					})
+	if req.RemoteAddr != "" {
+		if hasTask {
+			if tid, perr := strconv.ParseInt(strings.TrimSpace(taskTag), 10, 64); perr == nil && tid > 0 {
+				if _, existed := t.flowTaskByRemoteAddr.Swap(req.RemoteAddr, tid); !existed {
+					if t.flowTaskCount.Add(1) > 4096 {
+						t.flowTaskByRemoteAddr.Range(func(k, _ any) bool {
+							if k == req.RemoteAddr {
+								return true
+							}
+							if _, loaded := t.flowTaskByRemoteAddr.LoadAndDelete(k); loaded {
+								t.flowTaskCount.Add(-1)
+								return false
+							}
+							return true
+						})
+					}
+				}
+			} else {
+				if _, loaded := t.flowTaskByRemoteAddr.LoadAndDelete(req.RemoteAddr); loaded {
+					t.flowTaskCount.Add(-1)
 				}
 			}
-			t.flowTaskByRemoteAddr.Store(req.RemoteAddr, tid)
+		} else {
+			// Clear any previous keep-alive task binding when a reused connection sends
+			// a request without a +t<taskID> tag so task IDs never bleed across flows.
+			if _, loaded := t.flowTaskByRemoteAddr.LoadAndDelete(req.RemoteAddr); loaded {
+				t.flowTaskCount.Add(-1)
+			}
 		}
 	}
 
@@ -699,10 +760,24 @@ func (t *Traffic) SetUpstreamCACert(pemPath string) error {
 	}
 	t.upstreamCAPool.Store(pool)
 	t.upstreamCAFile.Store(clean)
+	t.refreshCombinedCACert()
+	return nil
+}
 
-	// Materialize a combined certs-only bundle (base MITM CA + Upstream CA) for NODE_EXTRA_CA_CERTS / SSL_CERT_FILE.
-	// Always read base mitmproxy-ca-cert.pem (never t.CACertPath()) so repeated calls never recursively duplicate.
+func (t *Traffic) refreshCombinedCACert() {
+	if t == nil {
+		return
+	}
+	caPath, ok := t.upstreamCAFile.Load().(string)
+	if !ok || strings.TrimSpace(caPath) == "" {
+		return
+	}
+	rawPEM, err := os.ReadFile(caPath)
+	if err != nil || len(rawPEM) == 0 {
+		return
+	}
 	baseCAPath := filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem")
+	combinedPath := filepath.Join(t.dir, "_ca", "combined-ca-cert.pem")
 	var combined bytes.Buffer
 	if mitmPEM, mErr := os.ReadFile(baseCAPath); mErr == nil {
 		combined.Write(mitmPEM)
@@ -711,8 +786,7 @@ func (t *Traffic) SetUpstreamCACert(pemPath string) error {
 		}
 	}
 	combined.Write(rawPEM)
-	_ = os.WriteFile(combinedPath, combined.Bytes(), 0o644)
-	return nil
+	_ = writeFileAtomic(combinedPath, combined.Bytes(), 0o644)
 }
 
 // UpstreamCACertPool returns the configured upstream CA pool, or nil if unset.
@@ -783,11 +857,14 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 		u.Path = ""
 	}
 	switch u.Scheme {
-	case "http", "https", "socks5":
+	case "http", "https", "socks5", "socks5h":
 	case "":
-		return nil, fmt.Errorf("代理 %q 缺少协议(用 http://、https:// 或 socks5://)", raw)
+		return nil, fmt.Errorf("代理 %q 缺少协议(用 http://、https://、socks5:// 或 socks5h://)", raw)
 	default:
-		return nil, fmt.Errorf("不支持的代理协议 %q(用 http、https 或 socks5)", u.Scheme)
+		return nil, fmt.Errorf("不支持的代理协议 %q(用 http、https、socks5 或 socks5h)", u.Scheme)
+	}
+	if u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" {
+		return nil, fmt.Errorf("代理 %q 不允许包含路径或查询参数", raw)
 	}
 	if u.Host == "" {
 		return nil, fmt.Errorf("代理 %q 缺少主机地址", raw)
@@ -802,12 +879,13 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 	if !isProxyHost(host) {
 		return nil, fmt.Errorf("代理 %q 的主机名 %q 不是合法的 IP 或域名", raw, host)
 	}
-	if p := u.Port(); p != "" {
-		for _, c := range p {
-			if c < '0' || c > '9' {
-				return nil, fmt.Errorf("代理 %q 的端口 %q 不是数字", raw, p)
-			}
-		}
+	p := u.Port()
+	if p == "" {
+		return nil, fmt.Errorf("代理 %q 缺少端口", raw)
+	}
+	portNum, perr := strconv.Atoi(p)
+	if perr != nil || portNum < 1 || portNum > 65535 {
+		return nil, fmt.Errorf("代理 %q 的端口 %q 无效(必须在 1..65535 之间)", raw, p)
 	}
 	return u, nil
 }
@@ -838,6 +916,13 @@ func (t *Traffic) CACertPath() string {
 	combined := filepath.Join(t.dir, "_ca", "combined-ca-cert.pem")
 	if v, ok := t.upstreamCAFile.Load().(string); ok && v != "" {
 		if st, err := os.Stat(combined); err == nil && !st.IsDir() {
+			if bst, berr := os.Stat(base); berr == nil && bst.ModTime().After(st.ModTime()) {
+				t.refreshCombinedCACert()
+			}
+			return combined
+		}
+		t.refreshCombinedCACert()
+		if st, err := os.Stat(combined); err == nil && !st.IsDir() {
 			return combined
 		}
 	}
@@ -846,6 +931,7 @@ func (t *Traffic) CACertPath() string {
 
 // Start runs the proxy (blocking); run in a goroutine.
 func (t *Traffic) Start() error {
+	t.refreshCombinedCACert()
 	t.running.Store(true)
 	err := t.proxy.Start()
 	t.running.Store(false)
@@ -865,14 +951,20 @@ func (t *Traffic) Close() error {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
 	t.closeUpstreamBridge()
+	t.closeUnusedPoolBridges(nil)
 	if t.proxy != nil {
 		_ = t.proxy.Close()
 	}
+	t.stopPassiveWorker()
 	t.flowTaskByRemoteAddr.Range(func(k, _ any) bool {
 		t.flowTaskByRemoteAddr.Delete(k)
 		return true
 	})
 	t.flowTaskCount.Store(0)
+	t.flowStartTimes.Range(func(k, _ any) bool {
+		t.flowStartTimes.Delete(k)
+		return true
+	})
 	t.reaping.Wait()
 	return t.db.Close()
 }
@@ -927,16 +1019,39 @@ func classifyProxyResponseHealth(resp *mproxy.Response) (bad bool, triggerRotate
 		return false, false, ""
 	}
 	if st == http.StatusOK || st == http.StatusFound {
-		lowBody := strings.ToLower(string(resp.Body[:min(len(resp.Body), 2048)]))
-		for _, sig := range []struct{ pat, vendor string }{
-			{"datadome", "datadome"},
-			{"perimeterx", "perimeterx"},
-			{"kasada", "kasada"},
-			{"__cf_chl", "cloudflare"},
-			{"please enable javascript", "js_interstitial"},
-		} {
-			if strings.Contains(lowBody, sig.pat) {
-				return true, true, sig.vendor
+		hdr := resp.Header
+		if hdr != nil {
+			if strings.EqualFold(hdr.Get("CF-Mitigated"), "challenge") {
+				return true, true, "cloudflare"
+			}
+			if hdr.Get("X-DataDome") != "" {
+				return true, true, "datadome"
+			}
+			if hdr.Get("X-PX-Cookie") != "" || hdr.Get("X-PX-Blocked") != "" {
+				return true, true, "perimeterx"
+			}
+		}
+		ct := ""
+		if hdr != nil {
+			ct = strings.ToLower(hdr.Get("Content-Type"))
+		}
+		if ct == "" || strings.Contains(ct, "text/html") {
+			lowBody := strings.ToLower(string(resp.Body[:min(len(resp.Body), 4096)]))
+			for _, sig := range []struct{ pat, vendor string }{
+				{"geo.captcha-delivery.com", "datadome"},
+				{"datadome.co/captcha", "datadome"},
+				{"/_px/", "perimeterx"},
+				{"px-captcha", "perimeterx"},
+				{"window._cf_chl_opt", "cloudflare"},
+				{"cf-browser-verification", "cloudflare"},
+				{"<title>just a moment...</title>", "cloudflare"},
+			} {
+				if strings.Contains(lowBody, sig.pat) {
+					return true, true, sig.vendor
+				}
+			}
+			if strings.Contains(lowBody, "kasada") && strings.Contains(lowBody, "ips.js") {
+				return true, true, "kasada"
 			}
 		}
 	}
@@ -977,9 +1092,18 @@ func classifyProxyResponseHealth(resp *mproxy.Response) (bad bool, triggerRotate
 	if st == http.StatusNotAcceptable {
 		return true, true, "http_406"
 	}
-	// Drive egress rotation on generic 403 WAF/IP blocks unless body clearly signals an app credential/token rejection.
-	for _, authSig := range []string{"invalid_token", "token expired", "invalid credentials", "invalid_grant", "unauthorized"} {
+	// Drive egress rotation on generic 403 WAF/IP blocks unless body clearly signals an app credential/token/CSRF/RBAC rejection.
+	for _, authSig := range []string{
+		"invalid_token", "token expired", "invalid credentials", "invalid_grant",
+		"unauthorized", "insufficient_scope", "insufficient permissions",
+		"invalid csrf", "csrf token", "xsrf", "session expired",
+	} {
 		if strings.Contains(lowBody, authSig) {
+			return false, false, ""
+		}
+	}
+	if hdr != nil && strings.Contains(strings.ToLower(hdr.Get("Content-Type")), "application/json") {
+		if strings.Contains(lowBody, `"permission denied"`) || strings.Contains(lowBody, `"access_denied"`) || strings.Contains(lowBody, `"forbidden"`) {
 			return false, false, ""
 		}
 	}
@@ -1003,14 +1127,26 @@ func (s *sink) ClientDisconnected(cc *mproxy.ClientConn) {
 }
 
 func (s *sink) Requestheaders(f *mproxy.Flow) {
-	if f != nil && f.Request != nil && f.Request.Header != nil {
+	if f == nil {
+		return
+	}
+	if s != nil && s.t != nil {
+		s.t.flowStartTimes.Store(f, time.Now())
+	}
+	if f.Request != nil && f.Request.Header != nil {
 		f.Request.Header.Del("Proxy-Authorization")
 	}
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
-	if f.Request == nil || f.Response == nil {
+	if f == nil || f.Request == nil || f.Response == nil {
 		return
+	}
+	var elapsed time.Duration
+	if startVal, ok := s.t.flowStartTimes.LoadAndDelete(f); ok {
+		if st, ok := startVal.(time.Time); ok {
+			elapsed = time.Since(st)
+		}
 	}
 	bad, rotate, wafVendor := classifyProxyResponseHealth(f.Response)
 	host := ""
@@ -1018,12 +1154,14 @@ func (s *sink) Response(f *mproxy.Flow) {
 		host = hostOnly(f.Request.URL.Host)
 	}
 	if pool := s.t.pool.Load(); pool != nil && host != "" {
-		if raw, ok := s.t.lastPick.Load(host); ok {
-			raws, _ := raw.(string)
+		if raws, ok := s.t.lastPickCache().Get(host); ok {
 			if bad {
-				pool.ReportResult(raws, false)
+				pool.ReportLatency(raws, elapsed, false)
+				if rotate && (f.Response.StatusCode == http.StatusForbidden || f.Response.StatusCode == http.StatusTooManyRequests) {
+					pool.SoftRotate(raws, host, 30*time.Second)
+				}
 			} else if f.Response.StatusCode > 0 && f.Response.StatusCode < 400 {
-				pool.ReportResult(raws, true)
+				pool.ReportLatency(raws, elapsed, true)
 			}
 		}
 	}
@@ -1053,10 +1191,12 @@ func (s *sink) Response(f *mproxy.Flow) {
 // errors) — not a plain target-unreachable error — we flag the host for
 // transparent passthrough so future requests to it succeed instead of dying.
 func (s *sink) RequestError(f *mproxy.Flow, err error) {
-	if pool := s.t.pool.Load(); pool != nil && f.Request != nil && f.Request.URL != nil {
+	if s != nil && s.t != nil && f != nil {
+		s.t.flowStartTimes.Delete(f)
+	}
+	if pool := s.t.pool.Load(); pool != nil && f != nil && f.Request != nil && f.Request.URL != nil {
 		host := hostOnly(f.Request.URL.Host)
-		if raw, ok := s.t.lastPick.Load(host); ok {
-			raws, _ := raw.(string)
+		if raws, ok := s.t.lastPickCache().Get(host); ok {
 			pool.ReportResult(raws, false)
 		}
 	}
@@ -1099,12 +1239,23 @@ func proxyCausedErr(err error) bool {
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
 func (t *Traffic) record(f *mproxy.Flow) {
+	if t == nil || f == nil || f.Request == nil || f.Response == nil || f.Request.URL == nil {
+		return
+	}
+	var flowTaskID int64
+	if f.ConnContext != nil && f.ConnContext.ClientConn != nil && f.ConnContext.ClientConn.Conn != nil {
+		raddr := f.ConnContext.ClientConn.Conn.RemoteAddr().String()
+		if rawTID, ok := t.flowTaskByRemoteAddr.Load(raddr); ok {
+			flowTaskID, _ = rawTID.(int64)
+		}
+	}
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
 	ct := f.Response.Header.Get("Content-Type")
-	_, _ = t.persistExchange(
+	_, _ = t.persistExchangeWithTask(
+		flowTaskID,
 		host, method, db.TemplatePath(f.Request.URL.EscapedPath()), f.Request.URL.String(),
 		reqHead, f.Request.Body, f.Request.Header.Get("Content-Type"),
 		f.Response.StatusCode, respHead, f.Response.Body, ct,
@@ -1140,27 +1291,45 @@ func (t *Traffic) RecordSyntheticExchange(method, rawURL, reqHead string, reqBod
 	)
 }
 
-// persistExchange writes one HTTP exchange into SQLite (exchanges, exchange_bodies,
-// blob_refs, and ex_fts) under the traffic write lock.
 func (t *Traffic) persistExchange(host, method, tmpl, rawURL, reqHead string, reqBody []byte, reqCT string, status int, respHead string, respBody []byte, respCT string) (string, error) {
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	return t.persistExchangeWithTask(0, host, method, tmpl, rawURL, reqHead, reqBody, reqCT, status, respHead, respBody, respCT)
+}
 
+// persistExchangeWithTask writes one HTTP exchange into SQLite (exchanges, exchange_bodies,
+// blob_refs, and ex_fts) under the traffic write lock, then releases wmu before
+// firing async observers and the passive offensive analyzer.
+func (t *Traffic) persistExchangeWithTask(taskID int64, host, method, tmpl, rawURL, reqHead string, reqBody []byte, reqCT string, status int, respHead string, respBody []byte, respCT string) (string, error) {
 	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	id := fmt.Sprintf("%010d-%09d-%08x", now.Unix(), n, t.bootNonce)
 
-	// Bodies are spilled before the transaction opens: blob writes are filesystem
-	// work and must not sit inside the SQLite write lock.
+	// Bodies are spilled before acquiring wmu: blob writes are filesystem work
+	// and pin their hashes until the SQLite transaction commits.
 	reqB := t.spill(reqBody, reqCT)
 	respB := t.spill(respBody, respCT)
+	defer func() {
+		if reqB.hash != "" {
+			t.unpinBlobHash(reqB.hash)
+		}
+		if respB.hash != "" {
+			t.unpinBlobHash(respB.hash)
+		}
+	}()
 
+	t.wmu.Lock()
 	tx, err := t.db.Begin()
 	if err != nil {
+		t.wmu.Unlock()
 		log.Printf("[traffic] 记录 %s 失败（开启事务）：%v", rawURL, err)
 		return "", err
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+			t.wmu.Unlock()
+		}
+	}()
 
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
@@ -1209,12 +1378,30 @@ VALUES(?,?,?,?,?,?,?)`,
 		log.Printf("[traffic] 记录 %s 失败（提交）：%v", rawURL, err)
 		return "", err
 	}
+	committed = true
+	t.wmu.Unlock()
+
 	t.onRecordMu.RLock()
 	onRec := t.onRecord
 	t.onRecordMu.RUnlock()
 	if onRec != nil {
 		sum := RecordSummary{ID: id, Host: host, Method: method, URL: rawURL, Status: status, ContentType: respCT}
 		go onRec(sum)
+	}
+	if t.hasPassive.Load() {
+		t.enqueuePassive(PassiveInput{
+			ExchangeID:  id,
+			TaskID:      taskID,
+			Host:        host,
+			URL:         rawURL,
+			Method:      method,
+			Status:      status,
+			ContentType: respCT,
+			ReqHead:     reqHead,
+			ReqBody:     reqBody,
+			RespHead:    respHead,
+			RespBody:    respBody,
+		})
 	}
 	return id, nil
 }
@@ -1254,16 +1441,19 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 
 	sum := sha256.Sum256(body)
 	h := hex.EncodeToString(sum[:])
+	t.pinBlobHash(h)
 	// One bucket level (256 buckets) is enough to keep any single directory small;
 	// the store only ever holds bodies above maxInlineBody, deduplicated by hash.
 	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
 	if err := os.MkdirAll(blobDir, 0o700); err != nil {
+		t.unpinBlobHash(h)
 		log.Printf("[traffic] 创建 blob 目录失败：%v", err)
 		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
 	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
-		if err := os.WriteFile(blobPath, body, 0o600); err != nil {
+		if err := writeFileAtomic(blobPath, body, 0o600); err != nil {
+			t.unpinBlobHash(h)
 			log.Printf("[traffic] 写 blob %s 失败：%v", h, err)
 			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 		}
@@ -1589,13 +1779,13 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 		args = append(args, vs...)
 	}
 	if h := strings.TrimSpace(f.Host); h != "" {
-		add("host LIKE ?", "%"+h+"%")
+		add(`host LIKE ? ESCAPE '\'`, "%"+escapeLike(h)+"%")
 	}
 	if m := strings.TrimSpace(f.Method); m != "" {
 		add("method=?", strings.ToUpper(m))
 	}
 	if p := strings.TrimSpace(f.Path); p != "" {
-		add("url_template LIKE ?", "%"+p+"%")
+		add(`url_template LIKE ? ESCAPE '\'`, "%"+escapeLike(p)+"%")
 	}
 	if cond, sargs, ok := statusFilter(f.Status); ok {
 		add(cond, sargs...)
@@ -1607,8 +1797,8 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 		add("resp_len<=?", f.RespMax)
 	}
 	if s := strings.TrimSpace(f.Query); s != "" {
-		like := "%" + s + "%"
-		const meta = "host LIKE ? OR url LIKE ? OR url_template LIKE ? OR method LIKE ? OR content_type LIKE ? OR CAST(status AS TEXT) LIKE ?"
+		like := "%" + escapeLike(s) + "%"
+		const meta = `host LIKE ? ESCAPE '\' OR url LIKE ? ESCAPE '\' OR url_template LIKE ? ESCAPE '\' OR method LIKE ? ESCAPE '\' OR content_type LIKE ? ESCAPE '\' OR CAST(status AS TEXT) LIKE ? ESCAPE '\'`
 		// Metadata match OR full-text match: one search box, widest recall. Terms
 		// too short for trigram silently fall back to metadata only.
 		if cond, arg, ok := t.ftsFilter(s); ok {
@@ -1680,11 +1870,16 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 	if err = t.db.QueryRow(`SELECT COALESCE(path,'') FROM exchanges WHERE id=?`, id).Scan(&rel); err != nil {
 		return "", "", err
 	}
-	if strings.TrimSpace(rel) == "" {
+	relClean := filepath.Clean(filepath.FromSlash(strings.TrimSpace(rel)))
+	if relClean == "" || relClean == "." || !filepath.IsLocal(relClean) {
 		return "", "", fmt.Errorf("exchange %s 无正文记录", id)
 	}
-	rb, _ := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
-	pb, _ := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
+	absDir := filepath.Join(t.dir, relClean)
+	if !pathWithin(t.dir, absDir) {
+		return "", "", errors.New("旧流量路径越界")
+	}
+	rb, _ := os.ReadFile(filepath.Join(absDir, "request.http"))
+	pb, _ := os.ReadFile(filepath.Join(absDir, "response.http"))
 	return string(rb), string(pb), nil
 }
 
@@ -1742,21 +1937,28 @@ func (t *Traffic) Count() (int, error) {
 // blobs are shared across hosts and so are garbage-collected afterwards rather
 // than deleted by host. Returns rows deleted.
 func (t *Traffic) DeleteHost(host string) (int64, error) {
-	like := "%" + host + "%"
+	like := "%" + escapeLike(host) + "%"
 	t.wmu.Lock()
-	defer t.wmu.Unlock()
 	// Resolved before the rows go away: with a substring match, the index is the
 	// only record of which host directories the filter actually hit.
-	legacy, err := t.hostTrees(`host LIKE ?`, like)
+	legacy, err := t.hostTrees(`host LIKE ? ESCAPE '\'`, like)
 	if err != nil {
+		t.wmu.Unlock()
 		return 0, err
 	}
 	tx, err := t.db.Begin()
 	if err != nil {
+		t.wmu.Unlock()
 		return 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	n, err := t.deleteWhere(tx, `host LIKE ?`, like)
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+			t.wmu.Unlock()
+		}
+	}()
+	n, err := t.deleteWhere(tx, `host LIKE ? ESCAPE '\'`, like)
 	if err != nil {
 		return 0, err
 	}
@@ -1770,6 +1972,8 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 	if err := tx.Commit(); err != nil {
 		return 0, errors.Join(fmt.Errorf("提交流量索引删除: %w", err), restoreTrees(stageDir, moves))
 	}
+	committed = true
+	t.wmu.Unlock()
 	t.reapStage(stageDir)
 	if n > 0 {
 		t.reclaim()
@@ -1796,17 +2000,24 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 // compaction handed back.
 func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	t.wmu.Lock()
-	defer t.wmu.Unlock()
 	before := t.indexBytes()
 	trees, err := t.allHostTrees()
 	if err != nil {
+		t.wmu.Unlock()
 		return 0, 0, err
 	}
 	tx, err := t.db.Begin()
 	if err != nil {
+		t.wmu.Unlock()
 		return 0, 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+			t.wmu.Unlock()
+		}
+	}()
 	if deleted, err = t.deleteWhere(tx, `1=1`); err != nil {
 		return 0, 0, err
 	}
@@ -1819,14 +2030,17 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	if err := tx.Commit(); err != nil {
 		return 0, 0, errors.Join(fmt.Errorf("提交流量索引删除: %w", err), restoreTrees(stageDir, moves))
 	}
+	committed = true
 	t.reapStage(stageDir)
+	compactErr := t.compactIndex()
+	t.wmu.Unlock()
 	if err := t.gcBlobs(); err != nil {
 		return deleted, 0, err
 	}
-	if err := t.compactIndex(); err != nil {
+	if compactErr != nil {
 		// The deletion is already durable; compaction is disk space, not
 		// correctness, so it must not turn a completed purge into a failed one.
-		log.Printf("[traffic] 压实索引失败：%v", err)
+		log.Printf("[traffic] 压实索引失败：%v", compactErr)
 		return deleted, 0, nil
 	}
 	return deleted, before - t.indexBytes(), nil
@@ -2199,13 +2413,14 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		return nil
 	}
 	t.wmu.Lock()
-	defer t.wmu.Unlock()
 	parent := filepath.Join(t.dir, "_delete_staging")
 	entries, err := os.ReadDir(parent)
 	if os.IsNotExist(err) {
+		t.wmu.Unlock()
 		return nil
 	}
 	if err != nil {
+		t.wmu.Unlock()
 		return err
 	}
 	var errs []error
@@ -2286,6 +2501,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		}
 		needsGC = true
 	}
+	t.wmu.Unlock()
 	if needsGC {
 		t.reclaim()
 		if err := t.gcBlobs(); err != nil {
@@ -2380,13 +2596,12 @@ func (s *HostDeleteStage) Commit() error {
 	// out of the live tree — which the staging rename already guaranteed.
 	s.traffic.reapStage(s.stageDir)
 	s.traffic.reclaim()
-	var errs []error
-	if err := s.traffic.gcBlobs(); err != nil {
-		errs = append(errs, fmt.Errorf("回收流量 blob: %w", err))
-	}
 	s.done = true
 	s.traffic.wmu.Unlock()
-	return errors.Join(errs...)
+	if err := s.traffic.gcBlobs(); err != nil {
+		return fmt.Errorf("回收流量 blob: %w", err)
+	}
+	return nil
 }
 
 // indexBytes is the index's real footprint on disk: the database plus its
@@ -2525,29 +2740,52 @@ func (t *Traffic) reclaimChunk(ctx context.Context, conn *sql.Conn, merges *int)
 // left the buckets behind permanently. Best-effort: walk errors only skip the
 // affected entries. Callers must hold wmu so this never races a concurrent
 // record() writing a fresh blob + reference.
+// gcBlobs removes blobs that no remaining exchange references. It snapshots live
+// references under wmu, walks _blobs outside wmu so directory scans never stall
+// concurrent recordings, and confirms unreferenced candidates under wmu before
+// unlinking. Callers MUST NOT hold t.wmu when calling gcBlobs.
 func (t *Traffic) gcBlobs() error {
 	refs := make(map[string]struct{})
+	var legacyCount int
+
+	t.wmu.Lock()
 	rows, err := t.db.Query(`SELECT DISTINCT hash FROM blob_refs`)
 	if err != nil {
+		t.wmu.Unlock()
 		return err
 	}
 	for rows.Next() {
 		var h string
 		if err := rows.Scan(&h); err != nil {
 			rows.Close()
+			t.wmu.Unlock()
 			return err
 		}
 		refs[h] = struct{}{}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
+		t.wmu.Unlock()
 		return err
 	}
-	if err := t.legacyBlobRefs(refs); err != nil {
+	if err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE path<>''`).Scan(&legacyCount); err != nil {
+		t.wmu.Unlock()
 		return err
+	}
+	t.wmu.Unlock()
+
+	if legacyCount > 0 {
+		if err := t.legacyBlobRefs(refs); err != nil {
+			return err
+		}
 	}
 
 	root := filepath.Join(t.dir, "_blobs", "sha256")
+	type blobCandidate struct {
+		hash string
+		path string
+	}
+	var candidates []blobCandidate
 	var buckets []string
 	if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d == nil {
@@ -2559,37 +2797,44 @@ func (t *Traffic) gcBlobs() error {
 			}
 			return nil
 		}
+		if strings.HasPrefix(d.Name(), ".tmp-") {
+			return nil
+		}
 		h := strings.TrimSuffix(d.Name(), ".bin")
-		if _, ok := refs[h]; !ok {
-			os.Remove(p)
+		if _, ok := refs[h]; !ok && !t.isBlobPinned(h) {
+			candidates = append(candidates, blobCandidate{hash: h, path: p})
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
+
+	if len(candidates) > 0 {
+		t.wmu.Lock()
+		for _, c := range candidates {
+			if t.isBlobPinned(c.hash) {
+				continue
+			}
+			var live int
+			if err := t.db.QueryRow(`SELECT 1 FROM blob_refs WHERE hash=? LIMIT 1`, c.hash).Scan(&live); err == nil && live == 1 {
+				continue
+			}
+			_ = os.Remove(c.path)
+		}
+		t.wmu.Unlock()
+	}
+
 	// Deepest first, so a two-level bucket left by the old layout collapses fully.
-	// Remove fails harmlessly on a non-empty directory — exactly the guard needed
-	// to avoid deleting a bucket that still holds live blobs.
 	sort.Slice(buckets, func(i, j int) bool { return len(buckets[i]) > len(buckets[j]) })
 	for _, b := range buckets {
-		os.Remove(b)
+		_ = os.Remove(b)
 	}
 	return nil
 }
 
 // legacyBlobRefs adds hashes referenced by pre-SQLite exchanges, whose bodies are
-// still .http files on disk holding "@blob sha256:<hex>" pointers. Without this
-// the first collection after the upgrade would delete blobs that history still
-// points at. Skipped entirely once no legacy rows remain — the steady state — so
-// the tree walk is transitional rather than a permanent cost.
+// still .http files on disk holding "@blob sha256:<hex>" pointers. Runs outside wmu.
 func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
-	var n int
-	if err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE path<>''`).Scan(&n); err != nil {
-		return err
-	}
-	if n == 0 {
-		return nil
-	}
 	blobRe := regexp.MustCompile(`@blob sha256:([0-9a-f]{64})`)
 	return filepath.WalkDir(t.dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d == nil {
@@ -2643,17 +2888,19 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 			// so constrain the original URL authority as a compatibility fallback.
 			// New and old captures therefore share the same search contract.
 			authority := net.JoinHostPort(hostName, port)
-			q += ` AND (url LIKE ? OR url LIKE ? OR url LIKE ?)`
+			escAuth := escapeLike(authority)
+			q += ` AND (url LIKE ? ESCAPE '\' OR url LIKE ? ESCAPE '\' OR url LIKE ? ESCAPE '\')`
 			args = append(args,
-				"%://"+authority+"/%",
-				"%://"+authority+"?%",
-				"%://"+authority,
+				"%://"+escAuth+"/%",
+				"%://"+escAuth+"?%",
+				"%://"+escAuth,
 			)
 		}
 	}
 	if contains != "" {
-		q += ` AND (url LIKE ? OR url_template LIKE ?)`
-		args = append(args, "%"+contains+"%", "%"+contains+"%")
+		esc := escapeLike(contains)
+		q += ` AND (url LIKE ? ESCAPE '\' OR url_template LIKE ? ESCAPE '\')`
+		args = append(args, "%"+esc+"%", "%"+esc+"%")
 	}
 	if b := strings.TrimSpace(bodyContains); b != "" {
 		cond, arg, ok := t.ftsFilter(b)
@@ -2851,7 +3098,182 @@ func clip(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + fmt.Sprintf("\n... [截断，共 %d 字节；完整在流量文件树] ...", len(s))
+	return truncateUTF8([]byte(s), max) + fmt.Sprintf("\n... [截断，共 %d 字节；完整在流量文件树] ...", len(s))
+}
+
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+func writeFileAtomic(dst string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func (t *Traffic) pinBlobHash(h string) {
+	if t == nil || h == "" {
+		return
+	}
+	t.blobPinMu.Lock()
+	if t.blobPins == nil {
+		t.blobPins = make(map[string]int)
+	}
+	t.blobPins[h]++
+	t.blobPinMu.Unlock()
+}
+
+func (t *Traffic) unpinBlobHash(h string) {
+	if t == nil || h == "" {
+		return
+	}
+	t.blobPinMu.Lock()
+	if t.blobPins != nil {
+		if n := t.blobPins[h]; n <= 1 {
+			delete(t.blobPins, h)
+		} else {
+			t.blobPins[h] = n - 1
+		}
+	}
+	t.blobPinMu.Unlock()
+}
+
+func (t *Traffic) isBlobPinned(h string) bool {
+	if t == nil || h == "" {
+		return false
+	}
+	t.blobPinMu.Lock()
+	n := t.blobPins[h]
+	t.blobPinMu.Unlock()
+	return n > 0
+}
+
+type poolTLSBridge struct {
+	ln net.Listener
+	u  *url.URL
+}
+
+func (t *Traffic) poolTLSBridgeURL(u *url.URL) *url.URL {
+	if t == nil || u == nil || !strings.EqualFold(u.Scheme, "https") {
+		return u
+	}
+	key := u.String()
+	if existing, ok := t.poolBridges.Load(key); ok {
+		if b, ok := existing.(*poolTLSBridge); ok && b != nil {
+			return b.u
+		}
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	targetAddr := net.JoinHostPort(u.Hostname(), port)
+	serverName := u.Hostname()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil
+	}
+	bridgeURL := &url.URL{
+		Scheme: "http",
+		User:   u.User,
+		Host:   ln.Addr().String(),
+	}
+	b := &poolTLSBridge{ln: ln, u: bridgeURL}
+	if actual, loaded := t.poolBridges.LoadOrStore(key, b); loaded {
+		_ = ln.Close()
+		if ab, ok := actual.(*poolTLSBridge); ok && ab != nil {
+			return ab.u
+		}
+		return bridgeURL
+	}
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(clientConn net.Conn) {
+				defer clientConn.Close()
+				tlsCfg := &tls.Config{
+					MinVersion:         tls.VersionTLS12,
+					ServerName:         serverName,
+					RootCAs:            t.UpstreamCACertPool(),
+					InsecureSkipVerify: os.Getenv("ARTEX_TRAFFIC_SSL_INSECURE") == "1",
+				}
+				d := &net.Dialer{Timeout: 10 * time.Second}
+				upConn, derr := tls.DialWithDialer(d, "tcp", targetAddr, tlsCfg)
+				if derr != nil {
+					return
+				}
+				defer upConn.Close()
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(upConn, clientConn)
+					if tc, ok := upConn.NetConn().(*net.TCPConn); ok {
+						_ = tc.CloseWrite()
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(clientConn, upConn)
+					if tc, ok := clientConn.(*net.TCPConn); ok {
+						_ = tc.CloseWrite()
+					}
+				}()
+				wg.Wait()
+			}(c)
+		}
+	}()
+	return bridgeURL
+}
+
+func (t *Traffic) closeUnusedPoolBridges(keep map[string]struct{}) {
+	if t == nil {
+		return
+	}
+	t.poolBridges.Range(func(k, v any) bool {
+		ks, _ := k.(string)
+		if keep != nil {
+			if _, ok := keep[ks]; ok {
+				return true
+			}
+		}
+		if loaded, ok := t.poolBridges.LoadAndDelete(k); ok {
+			if b, ok := loaded.(*poolTLSBridge); ok && b != nil && b.ln != nil {
+				_ = b.ln.Close()
+			}
+		}
+		return true
+	})
 }
 
 // SetupProxyLog redirects go-mitmproxy logrus output into traffic.log (64MB startup rotation).
@@ -2869,16 +3291,13 @@ func SetupProxyLog(dataDir string) {
 	logrus.SetLevel(logrus.WarnLevel)
 }
 
+func (t *Traffic) lastPickCache() *shardedCache {
+	t.lastPickOnce.Do(func() {
+		t.lastPick = newShardedCache(effectiveStickyCacheSize())
+	})
+	return t.lastPick
+}
+
 func (t *Traffic) storeLastPick(host, raw string) {
-	t.lastPick.Store(host, raw)
-	if t.lastPickCount.Add(1)%8192 != 0 {
-		return
-	}
-	n := 0
-	t.lastPick.Range(func(_, _ any) bool { n++; return true })
-	if n <= 100000 {
-		return
-	}
-	t.lastPick.Range(func(k, _ any) bool { t.lastPick.Delete(k); return true })
-	t.lastPickCount.Store(0)
+	t.lastPickCache().Set(host, raw)
 }

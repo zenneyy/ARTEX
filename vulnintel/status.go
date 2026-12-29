@@ -10,19 +10,27 @@ import (
 
 func (s *Store) StatusSnapshot(ctx context.Context) map[string]any {
 	sources := []SyncState{}
+	var errs []string
 	rows, err := s.db.QueryContext(ctx, `SELECT source,
 		COALESCE(to_char(last_sync_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),''),
-		cursor, total_synced, last_error, enabled FROM vuln_sync_state ORDER BY source`)
-	if err == nil {
+		cursor, total_synced, last_error, enabled, COALESCE(page_cursor,'') FROM vuln_sync_state ORDER BY source`)
+	if err != nil {
+		errs = append(errs, "sync_state: "+err.Error())
+	} else {
 		for rows.Next() {
 			var st SyncState
 			var last string
-			if err := rows.Scan(&st.Source, &last, &st.Cursor, &st.TotalSynced, &st.LastError, &st.Enabled); err == nil {
-				if t, e := time.Parse(time.RFC3339, last); e == nil {
-					st.LastSyncAt = &t
-				}
-				sources = append(sources, st)
+			if err := rows.Scan(&st.Source, &last, &st.Cursor, &st.TotalSynced, &st.LastError, &st.Enabled, &st.PageCursor); err != nil {
+				errs = append(errs, "sync_state scan: "+err.Error())
+				continue
 			}
+			if t, e := time.Parse(time.RFC3339, last); e == nil {
+				st.LastSyncAt = &t
+			}
+			sources = append(sources, st)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			errs = append(errs, "sync_state rows: "+rerr.Error())
 		}
 		rows.Close()
 	}
@@ -35,18 +43,22 @@ func (s *Store) StatusSnapshot(ctx context.Context) map[string]any {
 		"epss": `SELECT count(*) FROM vuln_cves WHERE epss IS NOT NULL`,
 	} {
 		var n int64
-		_ = s.db.QueryRowContext(ctx, q).Scan(&n)
+		if qerr := s.db.QueryRowContext(ctx, q).Scan(&n); qerr != nil {
+			errs = append(errs, table+": "+qerr.Error())
+		}
 		counts[table] = n
 	}
 	// EPSS 覆盖率：状态页要回答「评分到底补了多少」，光看条数看不出比例。
 	// 只更新已有 CVE 的设计下，scored/total 是唯一可信的进度指标。
 	var total, scored int64
-	_ = s.db.QueryRowContext(ctx, `SELECT count(*), count(epss) FROM vuln_cves`).Scan(&total, &scored)
+	if qerr := s.db.QueryRowContext(ctx, `SELECT count(*), count(epss) FROM vuln_cves`).Scan(&total, &scored); qerr != nil {
+		errs = append(errs, "epss_coverage: "+qerr.Error())
+	}
 	pct := 0.0
 	if total > 0 {
 		pct = float64(scored) * 100 / float64(total)
 	}
-	return map[string]any{
+	out := map[string]any{
 		"sources": sources,
 		"counts":  counts,
 		"coverage": map[string]any{
@@ -57,6 +69,10 @@ func (s *Store) StatusSnapshot(ctx context.Context) map[string]any {
 			},
 		},
 	}
+	if len(errs) > 0 {
+		out["errors"] = errs
+	}
+	return out
 }
 
 // EgressHint 读取用户配置的回连可达地址说明(settings.egress_hint)。

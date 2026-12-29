@@ -108,6 +108,7 @@ type socks5Server struct {
 	ln          net.Listener
 	allowRemote bool // 监听非回环地址时放行任意来源（netns veth 场景；有开放代理风险）
 	sem         chan struct{}
+	preAuthSem  chan struct{}
 	stop        chan struct{}
 	once        sync.Once
 	wg          sync.WaitGroup
@@ -123,12 +124,17 @@ func startSOCKS5(cfg SOCKS5Config) (*socks5Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("SOCKS5 监听 %s 失败: %w", cfg.Addr, err)
 	}
+	preAuthCap := cfg.MaxConcurrent * 4
+	if preAuthCap < 256 {
+		preAuthCap = 256
+	}
 	s := &socks5Server{
-		cfg:    cfg,
-		ln:     ln,
-		sem:    make(chan struct{}, cfg.MaxConcurrent),
-		stop:   make(chan struct{}),
-		active: map[net.Conn]struct{}{},
+		cfg:        cfg,
+		ln:         ln,
+		sem:        make(chan struct{}, cfg.MaxConcurrent),
+		preAuthSem: make(chan struct{}, preAuthCap),
+		stop:       make(chan struct{}),
+		active:     map[net.Conn]struct{}{},
 	}
 	host, _, err := net.SplitHostPort(cfg.Addr)
 	if err == nil {
@@ -209,13 +215,24 @@ func (s *socks5Server) serve() {
 			log.Printf("[egress] SOCKS5 accept 失败: %v", err)
 			return
 		}
+		select {
+		case s.preAuthSem <- struct{}{}:
+		case <-s.stop:
+			_ = conn.Close()
+			return
+		default:
+			_ = conn.Close()
+			continue
+		}
 		if !s.track(conn) {
+			<-s.preAuthSem
 			_ = conn.Close()
 			return
 		}
 		s.wg.Add(1)
 		go func(c net.Conn) {
 			defer s.wg.Done()
+			defer func() { <-s.preAuthSem }()
 			defer s.untrack(c)
 			defer c.Close()
 			s.handleConn(c)
@@ -484,21 +501,50 @@ func isLoopbackRemote(addr net.Addr) bool {
 	}
 }
 
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 // relayBidirectional 双向转发，支持半关闭；idle>0 时任一方向空闲超时即断开。
 func relayBidirectional(a, b net.Conn, idle time.Duration) {
 	var wg sync.WaitGroup
 	wg.Add(2)
+	refreshEvery := idle / 4
+	if refreshEvery > 5*time.Second {
+		refreshEvery = 5 * time.Second
+	}
 	copyHalf := func(dst, src net.Conn) {
 		defer wg.Done()
-		buf := make([]byte, 32*1024)
+		bp := relayBufPool.Get().(*[]byte)
+		defer relayBufPool.Put(bp)
+		buf := *bp
+		var lastReadDL, lastWriteDL time.Time
+		if idle > 0 {
+			now := time.Now()
+			_ = src.SetReadDeadline(now.Add(idle))
+			_ = dst.SetWriteDeadline(now.Add(idle))
+			lastReadDL = now
+			lastWriteDL = now
+		}
 		for {
 			if idle > 0 {
-				_ = src.SetReadDeadline(time.Now().Add(idle))
+				now := time.Now()
+				if now.Sub(lastReadDL) >= refreshEvery {
+					_ = src.SetReadDeadline(now.Add(idle))
+					lastReadDL = now
+				}
 			}
 			n, rerr := src.Read(buf)
 			if n > 0 {
 				if idle > 0 {
-					_ = dst.SetWriteDeadline(time.Now().Add(idle))
+					now := time.Now()
+					if now.Sub(lastWriteDL) >= refreshEvery {
+						_ = dst.SetWriteDeadline(now.Add(idle))
+						lastWriteDL = now
+					}
 				}
 				if _, werr := dst.Write(buf[:n]); werr != nil {
 					return

@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,10 +60,17 @@ func Validate(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("代理地址无法解析: %v", err)
 	}
-	switch u.Scheme {
+	switch strings.ToLower(u.Scheme) {
 	case "http", "https", "socks5", "socks5h":
+		u.Scheme = strings.ToLower(u.Scheme)
 	default:
 		return "", fmt.Errorf("代理协议不支持: %q（支持 http/https/socks5/socks5h）", u.Scheme)
+	}
+	if u.Path == "/" {
+		u.Path = ""
+	}
+	if u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("代理地址不允许包含路径或查询参数")
 	}
 	if u.Host == "" {
 		return "", fmt.Errorf("代理地址缺少 host:port")
@@ -73,6 +81,10 @@ func Validate(raw string) (string, error) {
 	}
 	if host == "" || port == "" {
 		return "", fmt.Errorf("代理地址缺少 host:port")
+	}
+	portNum, perr := strconv.Atoi(port)
+	if perr != nil || portNum < 1 || portNum > 65535 {
+		return "", fmt.Errorf("代理端口无效 %q（必须在 1..65535 之间）", port)
 	}
 	return u.String(), nil
 }
@@ -95,6 +107,37 @@ func Normalize(raw string) string {
 	return s
 }
 
+// ClientOptions configures proxyprobe HTTP client SSRF and timeout behavior.
+type ClientOptions struct {
+	Timeout      time.Duration
+	BlockPrivate bool
+	BlockedPorts []int
+	Context      context.Context
+}
+
+var defaultControlPorts = []int{8787, 5432}
+
+func mergeBlockedPorts(extra []int) []int {
+	seen := make(map[int]bool, len(defaultControlPorts)+len(extra))
+	out := make([]int, 0, len(defaultControlPorts)+len(extra))
+	add := func(p int) {
+		if p > 0 && p <= 65535 && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, p := range defaultControlPorts {
+		add(p)
+	}
+	for _, p := range config.Snapshot().Config.MCP.BlockedPorts {
+		add(p)
+	}
+	for _, p := range extra {
+		add(p)
+	}
+	return out
+}
+
 // ClientFor 按协议构造带代理的 HTTP 客户端。导出给 hostd 的下载器复用，
 // 保证「装机期下载」和「运行期自测」用的是同一套代理语义。
 //
@@ -102,9 +145,18 @@ func Normalize(raw string) string {
 // HTTP CONNECT 代理，喂它 socks5:// 会得到 "unsupported protocol scheme"——
 // 表现就是「填了 socks 代理但下载照样失败」，而用户完全看不出是协议不匹配。
 func ClientFor(proxyURL string, timeout time.Duration) (*http.Client, error) {
+	return ClientForWithOptions(proxyURL, ClientOptions{Timeout: timeout})
+}
+
+// ClientForWithOptions constructs an HTTP client with explicit SSRF/lab-probing
+// policy while always blocking control-plane ports (8787, 5432) and honoring
+// config.AllowInternalTargets() for private lab probing.
+func ClientForWithOptions(proxyURL string, opts ClientOptions) (*http.Client, error) {
+	blocked := mergeBlockedPorts(opts.BlockedPorts)
+	blockPrivate := opts.BlockPrivate && !config.AllowInternalTargets()
 	tr := &http.Transport{
 		Proxy:       http.ProxyFromEnvironment,
-		DialContext: sandbox.SSRFProtectedDialContext(false),
+		DialContext: sandbox.SSRFProtectedDialContext(blockPrivate, blocked...),
 	}
 	if proxyURL != "" {
 		u, err := url.Parse(proxyURL)
@@ -116,9 +168,9 @@ func ClientFor(proxyURL string, timeout time.Duration) (*http.Client, error) {
 				config.RegisterSecret(pw)
 			}
 		}
-		switch u.Scheme {
+		switch strings.ToLower(u.Scheme) {
 		case "socks5", "socks5h":
-			d, err := newSocksDialer(u)
+			d, err := newSocksDialerWithPolicy(opts.Context, u, blockPrivate, blocked...)
 			if err != nil {
 				return nil, err
 			}
@@ -128,7 +180,7 @@ func ClientFor(proxyURL string, timeout time.Duration) (*http.Client, error) {
 			tr.Proxy = http.ProxyURL(u)
 		}
 	}
-	return &http.Client{Timeout: timeout, Transport: tr}, nil
+	return &http.Client{Timeout: opts.Timeout, Transport: tr}, nil
 }
 
 // clientFor 是 ClientFor 的包内别名。
@@ -177,18 +229,33 @@ func (s *socksDialer) DialContext(ctx context.Context, network, addr string) (ne
 // newSocksDialer 把 socks5 URL 转成 dialer（带认证）。
 // socks5h 与 socks5 在此等价：DNS 解析交给代理侧（h = hostname 交给代理解析）。
 type ssrfForwardDialer struct {
+	ctx         context.Context
 	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 func (f *ssrfForwardDialer) Dial(network, addr string) (net.Conn, error) {
-	return f.dialContext(context.Background(), network, addr)
+	ctx := f.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return f.dialContext(ctx, network, addr)
 }
 
 func (f *ssrfForwardDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if ctx == nil {
+		ctx = f.ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return f.dialContext(ctx, network, addr)
 }
 
 func newSocksDialer(u *url.URL) (*socksDialer, error) {
+	return newSocksDialerWithPolicy(context.Background(), u, false, defaultControlPorts...)
+}
+
+func newSocksDialerWithPolicy(ctx context.Context, u *url.URL, blockPrivate bool, blockedPorts ...int) (*socksDialer, error) {
 	var auth *proxy.Auth
 	if u.User != nil {
 		pw, _ := u.User.Password()
@@ -197,8 +264,13 @@ func newSocksDialer(u *url.URL) (*socksDialer, error) {
 		}
 		auth = &proxy.Auth{User: u.User.Username(), Password: pw}
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	blocked := mergeBlockedPorts(blockedPorts)
 	d, err := proxy.SOCKS5("tcp", u.Host, auth, &ssrfForwardDialer{
-		dialContext: sandbox.SSRFProtectedDialContext(false),
+		ctx:         ctx,
+		dialContext: sandbox.SSRFProtectedDialContext(blockPrivate, blocked...),
 	})
 	if err != nil {
 		return nil, err
@@ -229,6 +301,15 @@ func redactProxyErr(msg string) string {
 }
 
 func Probe(ctx context.Context, proxyURL, probeURL, exitIPURL string) Result {
+	return ProbeWithOptions(ctx, proxyURL, probeURL, exitIPURL, ClientOptions{Timeout: 20 * time.Second})
+}
+
+// ProbeWithOptions probes proxyURL with explicit ClientOptions (e.g., BlockPrivate,
+// BlockedPorts) while honoring config.AllowInternalTargets().
+func ProbeWithOptions(ctx context.Context, proxyURL, probeURL, exitIPURL string, opts ClientOptions) Result {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	res := Result{Proxy: redactProxyURL(proxyURL)}
 	if proxyURL == "" {
 		res.OK = true
@@ -236,13 +317,19 @@ func Probe(ctx context.Context, proxyURL, probeURL, exitIPURL string) Result {
 		return res
 	}
 	if u, err := url.Parse(proxyURL); err == nil {
-		res.Scheme = u.Scheme
+		res.Scheme = strings.ToLower(u.Scheme)
 	}
 	if probeURL == "" {
 		probeURL = DefaultProbeURL
 	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = 20 * time.Second
+	}
+	if opts.Context == nil {
+		opts.Context = ctx
+	}
 
-	c, err := clientFor(proxyURL, 20*time.Second)
+	c, err := ClientForWithOptions(proxyURL, opts)
 	if err != nil {
 		res.Error = redactProxyErr(err.Error())
 		res.Hint = hintFor(res.Scheme, res.Error)
@@ -264,16 +351,23 @@ func Probe(ctx context.Context, proxyURL, probeURL, exitIPURL string) Result {
 		return res
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	var snippet []byte
+	if resp.StatusCode == http.StatusForbidden {
+		snippet, _ = io.ReadAll(io.LimitReader(resp.Body, 8192))
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	res.Status = resp.StatusCode
 
 	switch {
 	case resp.StatusCode == 200 || resp.StatusCode == 301 || resp.StatusCode == 302:
 		res.OK = true
-	case resp.StatusCode == 403:
-		// GitHub 限流：链路是通的，只是被限流。不算失败，但要说明。
+	case resp.StatusCode == 403 && isGitHubRateLimit(probeURL, resp.Header, snippet):
+		// 仅当目标确实是 GitHub 且带有真实限流特征时，才将 403 视作链路通畅。
 		res.OK = true
 		res.Hint = "GitHub 返回 403（限流），链路通但当前被限流"
+	case resp.StatusCode == 403:
+		res.Error = "HTTP 403"
+		res.Hint = "代理或目标返回 403 Forbidden（访问被拦截/代理 ACL 拒绝）"
 	default:
 		res.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		res.Hint = "代理能连上但目标返回异常状态码，可能是代理改写了响应或被拦截"
@@ -285,6 +379,25 @@ func Probe(ctx context.Context, proxyURL, probeURL, exitIPURL string) Result {
 		}
 	}
 	return res
+}
+
+func isGitHubRateLimit(probeURL string, hdr http.Header, body []byte) bool {
+	u, err := url.Parse(probeURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "api.github.com" && host != "github.com" && !strings.HasSuffix(host, ".github.com") {
+		return false
+	}
+	if strings.TrimSpace(hdr.Get("X-RateLimit-Remaining")) == "0" {
+		return true
+	}
+	isGH := hdr.Get("X-GitHub-Request-Id") != "" || strings.Contains(strings.ToLower(hdr.Get("Server")), "github")
+	if isGH && strings.Contains(strings.ToLower(string(body)), "rate limit") {
+		return true
+	}
+	return false
 }
 
 // fetchExitIP 读一次出口 IP。失败不影响整体判定（很多出口不提供这个服务）。

@@ -10,27 +10,61 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
+)
+
+const (
+	defaultNVDURL       = "https://services.nvd.nist.gov"
+	maxNVDResponseBytes = 64 << 20
 )
 
 // NvdClient talks to the NVD CVE API 2.0. Anonymous access is rate limited to
 // ~5 requests / 30s (the client honors 429 Retry-After); an apiKey lifts it to
 // 50 / 30s and is optional — configured in the UI, never logged.
 type NvdClient struct {
-	Base   string // override for tests; default services.nvd.nist.gov
-	APIKey string
-	HTTP   *http.Client
+	Base      string        // override for tests; default services.nvd.nist.gov
+	KEVURL    string        // optional KEV feed override
+	APIKey    string
+	PageDelay time.Duration // optional inter-request delay override
+	HTTP      *http.Client
 }
 
 func NewNvdClient(apiKey string, proxyURL string) (*NvdClient, error) {
+	return NewNvdClientWithConfig(apiKey, proxyURL, Config{})
+}
+
+// NewNvdClientWithConfig constructs an NvdClient wired from Config and config.Snapshot().Config.VulnIntel.
+func NewNvdClientWithConfig(apiKey string, proxyURL string, cfg Config) (*NvdClient, error) {
 	// 代理传输层失败时自动回退直连——代理对某些源不通时不该整轮失败。
-	transport, err := newFallbackTransport(proxyURL)
+	transport, err := newFallbackTransportWithFallback(proxyURL, cfg.AllowDirectFallback)
 	if err != nil {
 		return nil, err
 	}
+	snap := config.Snapshot().Config.VulnIntel
+	base := strings.TrimSpace(cfg.NVDURL)
+	if base == "" {
+		base = strings.TrimSpace(snap.NVDURL)
+	}
+	if base == "" {
+		base = defaultNVDURL
+	}
+	base = strings.TrimRight(base, "/")
+
+	kevURL := strings.TrimSpace(cfg.KEVURL)
+	if kevURL == "" {
+		kevURL = strings.TrimSpace(snap.KEVURL)
+	}
+	delay := cfg.PageDelay
+	if delay <= 0 && snap.PageDelayMs > 0 {
+		delay = time.Duration(snap.PageDelayMs) * time.Millisecond
+	}
 	return &NvdClient{
-		Base:   "https://services.nvd.nist.gov",
-		APIKey: strings.TrimSpace(apiKey),
-		HTTP:   &http.Client{Timeout: 60 * time.Second, Transport: transport},
+		Base:      base,
+		KEVURL:    kevURL,
+		APIKey:    strings.TrimSpace(apiKey),
+		PageDelay: delay,
+		HTTP:      &http.Client{Timeout: 60 * time.Second, Transport: transport},
 	}, nil
 }
 // nvdResponse is the subset of the CVE API 2.0 envelope we consume.
@@ -159,9 +193,12 @@ func (c *NvdClient) FetchPublished(ctx context.Context, startIndex, resultsPerPa
 
 // fetch 执行一次 NVD 查询并解码。
 func (c *NvdClient) fetch(ctx context.Context, q url.Values) (*nvdResponse, error) {
-	base := c.Base
+	base := strings.TrimRight(strings.TrimSpace(c.Base), "/")
 	if base == "" {
-		base = "https://services.nvd.nist.gov"
+		base = strings.TrimRight(strings.TrimSpace(config.Snapshot().Config.VulnIntel.NVDURL), "/")
+	}
+	if base == "" {
+		base = defaultNVDURL
 	}
 	// 共享限速闸门：主同步与快通道打的是同一个 NVD，额度是共享的。
 	// 不在这里排队，两条链路会各自按自己的节奏超限（实测快通道第一页就
@@ -192,7 +229,7 @@ func (c *NvdClient) fetch(ctx context.Context, q url.Values) (*nvdResponse, erro
 		return nil, fmt.Errorf("nvd api status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var out nvdResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxNVDResponseBytes)).Decode(&out); err != nil {
 		return nil, fmt.Errorf("nvd api decode: %w", err)
 	}
 	return &out, nil
@@ -231,11 +268,24 @@ func (e *RateLimited) Error() string {
 }
 
 func parseSeconds(s string) time.Duration {
-	n, err := strconv.Atoi(strings.TrimSpace(s))
-	if err != nil || n <= 0 {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
 		return 0
 	}
-	return time.Duration(n) * time.Second
+	if n, err := strconv.Atoi(trimmed); err == nil {
+		if n <= 0 {
+			return 0
+		}
+		return time.Duration(n) * time.Second
+	}
+	if t, err := http.ParseTime(trimmed); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return 0
+		}
+		return d
+	}
+	return 0
 }
 
 // parseNVDCWEs 提取 weaknesses 里的 CWE 编号（lang=en），去重、归一成
@@ -292,24 +342,31 @@ func ToCVE(w nvdWrapper) (CVE, bool) {
 	score, vector, severity := pickScore(c.Metrics)
 	out.Score, out.Vector, out.Severity = score, vector, severity
 	out.Cwes = parseNVDCWEs(c.Weaknesses)
-	seen := map[string]bool{}
+	seenCriteria := map[string]bool{}
+	seenRanges := map[CPERange]bool{}
 	for _, cfg := range c.Configurations {
 		for _, node := range cfg.Nodes {
 			for _, m := range node.CPEMatch {
-				if !m.Vulnerable || m.Criteria == "" || seen[m.Criteria] {
+				if !m.Vulnerable || m.Criteria == "" {
 					continue
 				}
-				seen[m.Criteria] = true
-				out.Criteria = append(out.Criteria, m.Criteria)
+				if !seenCriteria[m.Criteria] {
+					seenCriteria[m.Criteria] = true
+					out.Criteria = append(out.Criteria, m.Criteria)
+				}
 				if m.VersionStartIncluding != "" || m.VersionStartExcluding != "" ||
 					m.VersionEndIncluding != "" || m.VersionEndExcluding != "" {
-					out.Ranges = append(out.Ranges, CPERange{
+					r := CPERange{
 						Criteria:       m.Criteria,
 						StartIncluding: m.VersionStartIncluding,
 						StartExcluding: m.VersionStartExcluding,
 						EndIncluding:   m.VersionEndIncluding,
 						EndExcluding:   m.VersionEndExcluding,
-					})
+					}
+					if !seenRanges[r] {
+						seenRanges[r] = true
+						out.Ranges = append(out.Ranges, r)
+					}
 				}
 			}
 		}

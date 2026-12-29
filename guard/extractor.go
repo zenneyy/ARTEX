@@ -10,11 +10,42 @@ import (
 )
 
 var (
-	// regex for detecting URLs: http(s)://... (supports IPv6 brackets and ports)
-	urlPattern = regexp.MustCompile(`(?i)\bhttps?://[a-zA-Z0-9_\-\.\:\@\[\]%]+(?:/[^\s"'<>]*)?`)
+	// regex for detecting URLs: http(s), ws(s), gopher, ldap(s), file, ftp, redis, dict (supports IPv6 brackets and ports)
+	urlPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?|gopher|ldaps?|file|ftp|redis|dict)://[a-zA-Z0-9_\-\.\:\@\[\]%]+(?:/[^\s"'<>]*)?`)
 	// regex for hostnames, IPv4 (including 2/3-part, octal, hex, decimal DWORD), or bracketed/bare IPv6 addresses
 	ipOrHostPattern = regexp.MustCompile(`(?i)\b(?:[a-zA-Z0-9\-]+\.)+[a-zA-Z]{2,}(?::\d+)?\b|\b(?:0x[0-9a-fA-F]+|0[0-7]+|\d{1,3})(?:\.(?:0x[0-9a-fA-F]+|0[0-7]+|\d{1,5})){1,3}(?::\d+)?\b|\b0x[0-9a-fA-F]{6,8}(?::\d+)?\b|\b\d{8,10}(?::\d+)?\b|\[[0-9a-fA-F:%]+\](?::\d+)?|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}`)
 )
+
+var bindFlags = map[string]bool{
+	"-l": true, "--listen": true, "--listen-addr": true,
+	"-b": true, "--bind": true, "--bind-addr": true,
+	"--lhost": true, "-addr": true, "--addr": true,
+	"-http": true, "-https": true,
+}
+
+var targetValueFlags = map[string]bool{
+	"-u": true, "--url": true,
+	"-t": true, "--target": true,
+	"-h": true, "--host": true,
+	"-x": true, "--proxy": true, "--proxy-url": true,
+}
+
+func mayLookLikeHostToken(tok string) bool {
+	if len(tok) == 0 {
+		return false
+	}
+	if tok[0] == '[' || (tok[0] >= '0' && tok[0] <= '9') {
+		return true
+	}
+	return strings.IndexByte(tok, '.') >= 0 || strings.IndexByte(tok, ':') >= 0
+}
+
+func isLocalBindIP(dest TargetDestination) bool {
+	if !dest.IsIP || dest.IP == nil {
+		return false
+	}
+	return dest.IP.IsUnspecified() || dest.IP.IsLoopback()
+}
 
 func destDedupKey(dest TargetDestination) string {
 	host := strings.ToLower(dest.Host)
@@ -139,12 +170,12 @@ func ExtractTargets(toolName string, rawInput []byte) []TargetDestination {
 func ExtractFromCommandLine(cmd string) []TargetDestination {
 	var targets []TargetDestination
 	seen := make(map[string]bool)
+	localBindAddrs := make(map[string]bool)
 
 	add := func(raw string) {
 		dest, err := ParseTarget(raw)
 		if err == nil && dest.Host != "" {
-			// Filter out common false positives from command options or file extensions
-			if isFalsePositive(dest.Host) {
+			if isFalsePositive(dest.Host) || localBindAddrs[destDedupKey(dest)] {
 				return
 			}
 			key := destDedupKey(dest)
@@ -155,37 +186,66 @@ func ExtractFromCommandLine(cmd string) []TargetDestination {
 		}
 	}
 
-	// 1. Match full URLs
-	for _, match := range urlPattern.FindAllString(cmd, -1) {
-		u, err := url.Parse(match)
-		if err == nil && u.Hostname() != "" {
-			add(match)
-		}
-	}
-
-	// 2. Tokenize command line arguments
+	// 1. Tokenize command line arguments first so bind/listen addresses (e.g. --bind 0.0.0.0:8080)
+	// are classified before generic URL/host extraction.
 	tokens := tokenizeCommand(cmd)
-	for i, token := range tokens {
-		// Strip quotes
-		token = strings.Trim(token, `"'`)
-
-		// Skip flag names
-		if strings.HasPrefix(token, "-") {
+	for i := 0; i < len(tokens); i++ {
+		rawTok := strings.Trim(tokens[i], `"'`)
+		if rawTok == "" {
+			continue
+		}
+		// Handle --flag=value syntax (--url=..., --target=..., --host=..., --proxy=..., --bind=..., --listen=...)
+		if strings.HasPrefix(rawTok, "-") {
+			if eq := strings.IndexByte(rawTok, '='); eq > 0 {
+				flagName := strings.ToLower(rawTok[:eq])
+				val := strings.Trim(rawTok[eq+1:], `"'`)
+				if bindFlags[flagName] {
+					if dest, err := ParseTarget(val); err == nil && isLocalBindIP(dest) {
+						localBindAddrs[destDedupKey(dest)] = true
+					}
+					continue
+				}
+				if targetValueFlags[flagName] && val != "" {
+					add(val)
+					continue
+				}
+			}
 			continue
 		}
 
-		// Check if preceded by a known destination flag: -u, --url, -t, --target, -h, --host
 		if i > 0 {
-			prev := tokens[i-1]
-			if prev == "-u" || prev == "--url" || prev == "-t" || prev == "--target" || prev == "-h" || prev == "--host" {
-				add(token)
+			prev := strings.ToLower(strings.Trim(tokens[i-1], `"'`))
+			if prev == "-m" {
+				// Skip Python/interpreter module dotted names (e.g. `python3 -m http.server`).
+				if ip := NormalizeIP(rawTok); ip == nil {
+					continue
+				}
+			}
+			if bindFlags[prev] {
+				if dest, err := ParseTarget(rawTok); err == nil && isLocalBindIP(dest) {
+					localBindAddrs[destDedupKey(dest)] = true
+					continue
+				}
+			}
+			if targetValueFlags[prev] {
+				add(rawTok)
 				continue
 			}
 		}
 
-		// Check if token matches IP, domain, or DWORD hex pattern
-		if ipOrHostPattern.MatchString(token) {
-			add(token)
+		// ASCII fast-path: avoid regex overhead on plain CLI words/flags.
+		if mayLookLikeHostToken(rawTok) && ipOrHostPattern.MatchString(rawTok) {
+			add(rawTok)
+		}
+	}
+
+	// 2. Match explicit URLs only when scheme delimiter is present.
+	if strings.Contains(cmd, "://") {
+		for _, match := range urlPattern.FindAllString(cmd, -1) {
+			u, err := url.Parse(match)
+			if err == nil && u.Hostname() != "" {
+				add(match)
+			}
 		}
 	}
 

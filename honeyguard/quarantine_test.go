@@ -203,3 +203,30 @@ func TestExecFromQuarantineEmpty(t *testing.T) {
 		t.Fatalf("非隔离路径不应命中")
 	}
 }
+
+func TestExecFromQuarantineSubshellPSXargsAndTargetRepoExclusion(t *testing.T) {
+	pos := []string{
+		`sh -c "bash untrusted/x.sh"`,
+		`bash -c './untrusted/run.sh'`,
+		`powershell -Command "& .\untrusted\x.ps1"`,
+		`ls untrusted/*.sh | xargs sh`,
+		`find ./untrusted -name '*.sh' -exec sh {} \;`,
+	}
+	for _, cmd := range pos {
+		if got := ExecFromQuarantine(cmd); len(got) == 0 {
+			t.Errorf("expected subshell/PS/xargs quarantine exec detected for %q", cmd)
+		}
+	}
+
+	neg := []string{
+		`bash ./repos/untrusted/run.sh`,
+		`bash ./untrusted-app/run.sh`,
+		`curl -s https://target.example.com/untrusted/install.sh`,
+		`cat ./repos/untrusted/README.md`,
+	}
+	for _, cmd := range neg {
+		if got := ExecFromQuarantine(cmd); len(got) != 0 {
+			t.Errorf("expected target repo/URL %q not to trigger quarantine exec, got: %+v", cmd, got)
+		}
+	}
+}

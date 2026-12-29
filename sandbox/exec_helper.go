@@ -5,15 +5,20 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // RunnerPythonBin returns the Python binary to invoke on the active execution plane.
-// Remote Linux runner containers always use ARTEX_RUNNER_PYTHON or "python3", avoiding
-// host-specific paths resolved on the control plane (e.g. Windows paths).
+// Remote Linux runner containers prefer ARTEX_RUNNER_PYTHON, non-Windows config PythonBin,
+// or "python3", avoiding host-specific control-plane paths.
 func RunnerPythonBin() string {
 	if ActiveRunner().IsRemote() {
 		if v := strings.TrimSpace(os.Getenv("ARTEX_RUNNER_PYTHON")); v != "" {
 			return v
+		}
+		if cfgPy := strings.TrimSpace(config.Snapshot().Config.Sandbox.PythonBin); cfgPy != "" && !strings.Contains(cfgPy, `\`) && !strings.Contains(cfgPy, ":") {
+			return cfgPy
 		}
 		return "python3"
 	}

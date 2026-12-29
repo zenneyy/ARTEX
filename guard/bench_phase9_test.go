@@ -39,3 +39,30 @@ func BenchmarkScopeEngine_CheckURL(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkDefaultBlockedCIDRs(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if len(DefaultBlockedCIDRs()) == 0 {
+			b.Fatal("empty blocked CIDRs")
+		}
+	}
+}
+
+func BenchmarkBountyScopeValidateTarget(b *testing.B) {
+	gov, err := NewBountyScopeGovernor(BountyScopePolicy{
+		ProgramName:    "Bench",
+		InScopeDomains: []string{"*.example.com"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if ok, reason := gov.ValidateTarget("https://api.example.com/v1/items"); !ok {
+				b.Fatalf("unexpected reject: %s", reason)
+			}
+		}
+	})
+}

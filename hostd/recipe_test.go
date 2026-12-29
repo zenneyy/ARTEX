@@ -178,7 +178,7 @@ func TestPipLibraryUsesPipNotPipx(t *testing.T) {
 	if !w.PipLibrary {
 		t.Fatal("gmqtt 是纯库，应标记 PipLibrary")
 	}
-	argv := pipArgv(w, "")
+	argv := pipArgvWithOptions(w, "", "python3", true)
 	joined := strings.Join(argv, " ")
 	if strings.Contains(joined, "pipx") {
 		t.Errorf("纯库不应走 pipx（pipx 装不了纯库）: %v", argv)
@@ -186,9 +186,25 @@ func TestPipLibraryUsesPipNotPipx(t *testing.T) {
 	if !strings.Contains(joined, "pip") {
 		t.Errorf("纯库应走 pip: %v", argv)
 	}
-	// PEP668 的 externally-managed 限制必须绕开，否则 Debian 系装不上。
+	// PEP668 的 externally-managed 限制在 pip >= 23.0.1 时绕开，旧版 pip 不能传该参数。
 	if !strings.Contains(joined, "--break-system-packages") {
-		t.Errorf("pip 安装需带 --break-system-packages（PEP668）: %v", argv)
+		t.Errorf("pip >= 23.0.1 需带 --break-system-packages（PEP668）: %v", argv)
+	}
+	argvLegacy := pipArgvWithOptions(w, "", "python3", false)
+	if strings.Contains(strings.Join(argvLegacy, " "), "--break-system-packages") {
+		t.Errorf("pip < 23.0.1 不应传 --break-system-packages: %v", argvLegacy)
+	}
+	if !pipVersionSupportsBreakSystem("pip 23.0.1 from /usr/lib/python3/dist-packages/pip (python 3.11)") {
+		t.Error("pip 23.0.1 应支持 --break-system-packages")
+	}
+	if !pipVersionSupportsBreakSystem("pip 25.1.1 from /usr/lib/python3/dist-packages/pip (python 3.14)") {
+		t.Error("pip 25.1.1 应支持 --break-system-packages")
+	}
+	if pipVersionSupportsBreakSystem("pip 22.3.1 from /usr/lib/python3/dist-packages/pip (python 3.10)") {
+		t.Error("pip 22.3.1 不应启用 --break-system-packages")
+	}
+	if pipVersionSupportsBreakSystem("pip 23.0 from /usr/lib/python3/dist-packages/pip (python 3.11)") {
+		t.Error("pip 23.0 不应启用 --break-system-packages")
 	}
 }
 

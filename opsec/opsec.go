@@ -17,8 +17,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // DefaultUserAgent 是平台统一浏览器身份 UA（与 agent.DefaultTargetUserAgent 同值，
@@ -28,10 +31,11 @@ const DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 // DefaultAcceptLanguage 与 UA 的地理画像一致（简化版不做出口 IP 地理对齐）。
 const DefaultAcceptLanguage = "en-US,en;q=0.9"
 
-// IdentityProfile couples coherent User-Agent, Client Hints, Accept headers, and TLS parameters
-// so WAF/bot-defense checks observe consistent browser fingerprints when rotating identities.
+// IdentityProfile couples coherent User-Agent, Client Hints, Accept headers, and TLS/HTTP2
+// parameters so WAF/bot-defense checks observe consistent fingerprints when rotating identities.
 type IdentityProfile struct {
 	ID              string
+	Category        string // desktop | mobile | cli | sdk | custom
 	UserAgent       string
 	Accept          string
 	AcceptLanguage  string
@@ -40,13 +44,19 @@ type IdentityProfile struct {
 	SecChUaPlatform string
 	ALPN            []string
 	CipherSuites    []uint16
+	Curves          []tls.CurveID
 	MinVersion      uint16
 	MaxVersion      uint16
+	JA3             string
+	JA4             string
+	HTTP2Settings   map[uint16]uint32
+	HeaderOrder     []string
 }
 
 var identityPresets = []IdentityProfile{
 	{
 		ID:              "chrome-131-win",
+		Category:        "desktop",
 		UserAgent:       DefaultUserAgent,
 		Accept:          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
 		AcceptLanguage:  DefaultAcceptLanguage,
@@ -55,21 +65,33 @@ var identityPresets = []IdentityProfile{
 		SecChUaPlatform: `"Windows"`,
 		ALPN:            []string{"h2", "http/1.1"},
 		CipherSuites:    []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_CHACHA20_POLY1305_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384},
+		Curves:          []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
 		MinVersion:      tls.VersionTLS12,
 		MaxVersion:      tls.VersionTLS13,
+		JA3:             "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17513,29-23-24,0",
+		JA4:             "t13d1516h2_8daaf6152771_e5627efa2ab1",
+		HTTP2Settings:   map[uint16]uint32{1: 65536, 2: 0, 4: 6291456, 6: 262144},
+		HeaderOrder:     []string{"host", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "upgrade-insecure-requests", "user-agent", "accept", "accept-language"},
 	},
 	{
 		ID:             "firefox-133-win",
+		Category:       "desktop",
 		UserAgent:      "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
 		Accept:         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 		AcceptLanguage: "en-US,en;q=0.5",
 		ALPN:           []string{"h2", "http/1.1"},
 		CipherSuites:   []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_CHACHA20_POLY1305_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256},
+		Curves:         []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521},
 		MinVersion:     tls.VersionTLS12,
 		MaxVersion:     tls.VersionTLS13,
+		JA3:            "771,4865-4867-4866-49195-49199-52393-52392-49196-49200-49162-49161-49171-49172-156-157-47-53,0-23-65281-10-11-35-16-5-34-51-43-13-45-28-65037,29-23-24-25-256-257,0",
+		JA4:            "t13d1715h2_5b57614c22b0_5c2c66f702b0",
+		HTTP2Settings:  map[uint16]uint32{1: 65536, 4: 131072, 5: 16384},
+		HeaderOrder:    []string{"host", "user-agent", "accept", "accept-language", "upgrade-insecure-requests"},
 	},
 	{
 		ID:              "chrome-131-macos",
+		Category:        "desktop",
 		UserAgent:       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 		Accept:          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
 		AcceptLanguage:  "en-US,en;q=0.9",
@@ -78,21 +100,33 @@ var identityPresets = []IdentityProfile{
 		SecChUaPlatform: `"macOS"`,
 		ALPN:            []string{"h2", "http/1.1"},
 		CipherSuites:    []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_CHACHA20_POLY1305_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		Curves:          []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
 		MinVersion:      tls.VersionTLS12,
 		MaxVersion:      tls.VersionTLS13,
+		JA3:             "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172,0-23-65281-10-11-35-16-5-13-18-51-45-43-27,29-23-24,0",
+		JA4:             "t13d1516h2_8daaf6152771_b0da82dd1658",
+		HTTP2Settings:   map[uint16]uint32{1: 65536, 2: 0, 4: 6291456, 6: 262144},
+		HeaderOrder:     []string{"host", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "upgrade-insecure-requests", "user-agent", "accept", "accept-language"},
 	},
 	{
 		ID:             "safari-18-macos",
+		Category:       "desktop",
 		UserAgent:      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
 		Accept:         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 		AcceptLanguage: "en-US,en;q=0.9",
 		ALPN:           []string{"h2", "http/1.1"},
 		CipherSuites:   []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_CHACHA20_POLY1305_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384},
+		Curves:         []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521},
 		MinVersion:     tls.VersionTLS12,
 		MaxVersion:     tls.VersionTLS13,
+		JA3:            "771,4865-4866-4867-49196-49195-52393-49200-49199-52392,0-23-65281-10-11-16-5-13-18-51-45-43-27,29-23-24-25,0",
+		JA4:            "t13d2014h2_a09f3c656075_14788d8d241b",
+		HTTP2Settings:  map[uint16]uint32{2: 0, 3: 100, 4: 2097152, 8: 1},
+		HeaderOrder:    []string{"host", "accept", "user-agent", "accept-language", "upgrade-insecure-requests"},
 	},
 	{
 		ID:              "edge-131-win",
+		Category:        "desktop",
 		UserAgent:       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
 		Accept:          "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
 		AcceptLanguage:  "en-US,en;q=0.9",
@@ -101,10 +135,100 @@ var identityPresets = []IdentityProfile{
 		SecChUaPlatform: `"Windows"`,
 		ALPN:            []string{"h2", "http/1.1"},
 		CipherSuites:    []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_CHACHA20_POLY1305_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		Curves:          []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
 		MinVersion:      tls.VersionTLS12,
 		MaxVersion:      tls.VersionTLS13,
+		JA3:             "771,4865-4866-4867-49195-49199-49196-49200-52393-52392,0-23-65281-10-11-35-16-5-13-51-45-43,29-23-24,0",
+		JA4:             "t13d1516h2_8daaf6152771_e5627efa2ab1",
+		HTTP2Settings:   map[uint16]uint32{1: 65536, 2: 0, 4: 6291456, 6: 262144},
+		HeaderOrder:     []string{"host", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "upgrade-insecure-requests", "user-agent", "accept", "accept-language"},
+	},
+	{
+		ID:              "chrome-131-android",
+		Category:        "mobile",
+		UserAgent:       "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36",
+		Accept:          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+		AcceptLanguage:  "en-US,en;q=0.9",
+		SecChUa:         `"Android WebView";v="131", "Chromium";v="131", "Not_A Brand";v="24"`,
+		SecChUaMobile:   "?1",
+		SecChUaPlatform: `"Android"`,
+		ALPN:            []string{"h2", "http/1.1"},
+		CipherSuites:    []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_CHACHA20_POLY1305_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		Curves:          []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
+		MinVersion:      tls.VersionTLS12,
+		MaxVersion:      tls.VersionTLS13,
+		JA3:             "771,4865-4866-4867-49195-49199-52393-52392,0-23-65281-10-11-35-16-5-13-51-45-43,29-23-24,0",
+		JA4:             "t13d1516h2_8daaf6152771_b186095e22b6",
+		HTTP2Settings:   map[uint16]uint32{1: 65536, 2: 0, 4: 6291456, 6: 262144},
+		HeaderOrder:     []string{"host", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "upgrade-insecure-requests", "user-agent", "accept", "accept-language"},
+	},
+	{
+		ID:             "safari-18-ios",
+		Category:       "mobile",
+		UserAgent:      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+		Accept:         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+		AcceptLanguage: "en-US,en;q=0.9",
+		ALPN:           []string{"h2", "http/1.1"},
+		CipherSuites:   []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_CHACHA20_POLY1305_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384},
+		Curves:         []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521},
+		MinVersion:     tls.VersionTLS12,
+		MaxVersion:     tls.VersionTLS13,
+		JA3:            "771,4865-4866-4867-49196-49195-52393-49200-49199,0-23-65281-10-11-16-5-13-18-51-45-43-27,29-23-24-25,0",
+		JA4:            "t13d2014h2_a09f3c656075_14788d8d241b",
+		HTTP2Settings:  map[uint16]uint32{2: 0, 3: 100, 4: 2097152, 8: 1},
+		HeaderOrder:    []string{"host", "accept", "user-agent", "accept-language", "upgrade-insecure-requests"},
+	},
+	{
+		ID:             "okhttp-4-android",
+		Category:       "sdk",
+		UserAgent:      "okhttp/4.12.0",
+		Accept:         "application/json, text/plain, */*",
+		AcceptLanguage: "en-US,en;q=0.9",
+		ALPN:           []string{"h2", "http/1.1"},
+		CipherSuites:   []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_CHACHA20_POLY1305_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		Curves:         []tls.CurveID{tls.X25519, tls.CurveP256},
+		MinVersion:     tls.VersionTLS12,
+		MaxVersion:     tls.VersionTLS13,
+		JA3:            "771,4865-4866-4867-49195-49199-52393-52392,0-23-65281-10-11-35-16-5-13-51-45-43,29-23,0",
+		JA4:            "t13d1312h2_f57a46bbacb6_e5627efa2ab1",
+		HTTP2Settings:  map[uint16]uint32{4: 16777216},
+		HeaderOrder:    []string{"host", "accept", "accept-language", "user-agent"},
+	},
+	{
+		ID:             "curl-8-linux",
+		Category:       "cli",
+		UserAgent:      "curl/8.7.1",
+		Accept:         "*/*",
+		AcceptLanguage: "en-US,en;q=0.9",
+		ALPN:           []string{"h2", "http/1.1"},
+		CipherSuites:   []uint16{tls.TLS_AES_256_GCM_SHA384, tls.TLS_CHACHA20_POLY1305_SHA256, tls.TLS_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384},
+		Curves:         []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
+		MinVersion:     tls.VersionTLS12,
+		MaxVersion:     tls.VersionTLS13,
+		JA3:            "771,4866-4867-4865-49200-49196-52392-52393,0-11-10-35-16-13-51-45-43,29-23-24,0",
+		JA4:            "t13d1511h2_2d401e6a2a0b_0d9d53e0c8aa",
+		HTTP2Settings:  map[uint16]uint32{3: 100, 4: 33554432},
+		HeaderOrder:    []string{"host", "user-agent", "accept"},
+	},
+	{
+		ID:             "go-http-client",
+		Category:       "sdk",
+		UserAgent:      "Go-http-client/2.0",
+		Accept:         "*/*",
+		AcceptLanguage: "en-US,en;q=0.9",
+		ALPN:           []string{"h2", "http/1.1"},
+		CipherSuites:   []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_CHACHA20_POLY1305_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		Curves:         []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
+		MinVersion:     tls.VersionTLS12,
+		MaxVersion:     tls.VersionTLS13,
+		JA3:            "771,4865-4867-4866-49195-49199,0-23-65281-10-11-35-16-5-13-51-45-43,29-23-24,0",
+		JA4:            "t13d1411h2_002f3a6d4368_a47c3912b9a5",
+		HTTP2Settings:  map[uint16]uint32{4: 4194304, 6: 1048576},
+		HeaderOrder:    []string{"host", "user-agent", "accept"},
 	},
 }
+
+const maxTrackedTargetProfiles = 8192
 
 var (
 	targetProfileMu  sync.RWMutex
@@ -112,37 +236,130 @@ var (
 	taskLastIdx      = map[int64]int{}
 )
 
+func configuredPresets() ([]IdentityProfile, int) {
+	snap := config.Snapshot()
+	presets := identityPresets
+	defaultIdx := 0
+	if snap == nil {
+		return presets, defaultIdx
+	}
+	op := snap.Config.Opsec
+	if len(op.UserAgents) > 0 {
+		custom := make([]IdentityProfile, len(identityPresets), len(identityPresets)+len(op.UserAgents))
+		copy(custom, identityPresets)
+		seenUA := make(map[string]bool, len(custom))
+		for _, p := range custom {
+			seenUA[p.UserAgent] = true
+		}
+		for i, ua := range op.UserAgents {
+			ua = strings.TrimSpace(ua)
+			if ua == "" || seenUA[ua] {
+				continue
+			}
+			seenUA[ua] = true
+			custom = append(custom, IdentityProfile{
+				ID:             fmt.Sprintf("custom-%d", i+1),
+				Category:       "custom",
+				UserAgent:      ua,
+				Accept:         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+				AcceptLanguage: DefaultAcceptLanguage,
+				ALPN:           []string{"h2", "http/1.1"},
+				CipherSuites:   append([]uint16(nil), identityPresets[0].CipherSuites...),
+				Curves:         append([]tls.CurveID(nil), identityPresets[0].Curves...),
+				MinVersion:     tls.VersionTLS12,
+				MaxVersion:     tls.VersionTLS13,
+			})
+		}
+		presets = custom
+	}
+	if targetID := strings.TrimSpace(op.Profile); targetID != "" {
+		for i, p := range presets {
+			if strings.EqualFold(p.ID, targetID) {
+				defaultIdx = i
+				break
+			}
+		}
+	}
+	return presets, defaultIdx
+}
+
+// AllPresets returns the active identity presets (built-ins plus any config.Opsec.UserAgents).
+func AllPresets() []IdentityProfile {
+	presets, _ := configuredPresets()
+	out := make([]IdentityProfile, len(presets))
+	copy(out, presets)
+	return out
+}
+
+// PresetByID looks up an IdentityProfile by ID from active presets.
+func PresetByID(id string) (IdentityProfile, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return IdentityProfile{}, false
+	}
+	presets, _ := configuredPresets()
+	for _, p := range presets {
+		if strings.EqualFold(p.ID, id) {
+			return p, true
+		}
+	}
+	return IdentityProfile{}, false
+}
+
+// EvictTask removes cached per-target/task rotation state when a task closes.
+func EvictTask(taskID int64) {
+	prefix := strconv.FormatInt(taskID, 10) + "|"
+	targetProfileMu.Lock()
+	delete(taskLastIdx, taskID)
+	for k := range targetProfileIdx {
+		if strings.HasPrefix(k, prefix) {
+			delete(targetProfileIdx, k)
+		}
+	}
+	targetProfileMu.Unlock()
+}
+
 func targetProfileKey(taskID int64, host string) string {
-	return fmt.Sprintf("%d|%s", taskID, strings.ToLower(strings.TrimSpace(host)))
+	return strconv.FormatInt(taskID, 10) + "|" + strings.ToLower(strings.TrimSpace(host))
 }
 
 // ActiveProfileForTarget returns the currently selected IdentityProfile for (taskID, host),
 // preserving strict per-host and per-task isolation while letting empty-host child calls
-// inherit the task's latest rotated preset.
+// inherit the task's latest rotated preset and honoring config.Opsec.Profile when unset.
 func ActiveProfileForTarget(taskID int64, host string) IdentityProfile {
+	presets, defIdx := configuredPresets()
 	normHost := strings.ToLower(strings.TrimSpace(host))
 	targetProfileMu.RLock()
 	idx, ok := targetProfileIdx[targetProfileKey(taskID, normHost)]
 	if !ok && normHost == "" {
-		idx = taskLastIdx[taskID]
+		idx, ok = taskLastIdx[taskID]
 	}
 	targetProfileMu.RUnlock()
-	if idx < 0 || idx >= len(identityPresets) {
-		idx = 0
+	if !ok || idx < 0 || idx >= len(presets) {
+		idx = defIdx
 	}
-	return identityPresets[idx]
+	return presets[idx]
 }
 
 // RotateTargetProfile advances (taskID, host) to the next coherent header/TLS preset and returns it,
 // without mutating other explicit host keys or leaking across tasks.
 func RotateTargetProfile(taskID int64, host string) IdentityProfile {
+	presets, defIdx := configuredPresets()
 	k := targetProfileKey(taskID, host)
 	targetProfileMu.Lock()
-	next := (targetProfileIdx[k] + 1) % len(identityPresets)
+	if len(targetProfileIdx) > maxTrackedTargetProfiles {
+		clear(targetProfileIdx)
+		clear(taskLastIdx)
+	}
+	cur, ok := targetProfileIdx[k]
+	if !ok {
+		cur = defIdx
+	}
+	next := (cur + 1) % len(presets)
 	targetProfileIdx[k] = next
 	taskLastIdx[taskID] = next
 	targetProfileMu.Unlock()
-	return identityPresets[next]
+	return presets[next]
 }
 
 // BrowserHeadersForProfile builds coherent HTTP request headers matching the given IdentityProfile.
@@ -196,6 +413,7 @@ func TLSConfigForProfile(p IdentityProfile, insecureSkipVerify bool) *tls.Config
 		InsecureSkipVerify: insecureSkipVerify,
 		NextProtos:         alpn,
 		CipherSuites:       append([]uint16(nil), p.CipherSuites...),
+		CurvePreferences:   append([]tls.CurveID(nil), p.Curves...),
 		MinVersion:         minV,
 		MaxVersion:         maxV,
 	}
@@ -234,11 +452,12 @@ func NormalizeIdentityForProfile(cmd string, p IdentityProfile) (string, string)
 // ── 扫描器 UA 命令注入 ──
 
 type identityCommandRule struct {
-	name    string
-	re      *regexp.Regexp
-	uaCheck *regexp.Regexp
-	flags   func(ua string) []string
-	applies func(string) bool
+	name      string
+	re        *regexp.Regexp
+	uaCheck   *regexp.Regexp
+	flags     func(ua string) []string
+	applies   func(string) bool
+	insertEnd func(cmd string, binEnd int) int // optional subcommand-aware flag insertion offset
 }
 
 var identityCommandRules = []identityCommandRule{
@@ -301,6 +520,14 @@ var identityCommandRules = []identityCommandRule{
 		name:    "gobuster",
 		re:      regexp.MustCompile(`(?i)(^|[;&|]\s*|\s)(sudo\s+)?gobuster(\s|$)`),
 		uaCheck: regexp.MustCompile(`(?i)--useragent|(^|\s)-a(\s|=|$)`),
+		applies: func(cmd string) bool {
+			return regexp.MustCompile(`(?i)(^|\s)(dir|vhost|fuzz|s3|gcs)(\s|$)`).MatchString(cmd)
+		},
+		insertEnd: func(cmd string, binEnd int) int {
+			return findSubcommandEnd(cmd, binEnd, map[string]bool{
+				"dir": true, "vhost": true, "fuzz": true, "s3": true, "gcs": true,
+			})
+		},
 		flags: func(ua string) []string {
 			return []string{"--useragent", shellQuote(ua)}
 		},
@@ -319,12 +546,36 @@ var identityCommandRules = []identityCommandRule{
 		uaCheck: regexp.MustCompile(`(?i)--user-agent|(^|\s)-a(\s|=|$)`),
 		applies: func(cmd string) bool {
 			// `dalfox scan|file|pipe|url` 才是产生请求的子命令。
-			return regexp.MustCompile(`(?i)(^|\s)(scan|file|pipe|url)(\s|$)`).MatchString(cmd)
+			return regexp.MustCompile(`(?i)(^|\s)(scan|file|pipe|url|sxss|server)(\s|$)`).MatchString(cmd)
+		},
+		insertEnd: func(cmd string, binEnd int) int {
+			return findSubcommandEnd(cmd, binEnd, map[string]bool{
+				"scan": true, "file": true, "pipe": true, "url": true, "sxss": true, "server": true,
+			})
 		},
 		flags: func(ua string) []string {
 			return []string{"--user-agent", shellQuote(ua)}
 		},
 	},
+}
+
+func findSubcommandEnd(cmd string, binEnd int, subcmds map[string]bool) int {
+	if binEnd < 0 || binEnd > len(cmd) {
+		return binEnd
+	}
+	pos := binEnd
+	for pos < len(cmd) {
+		w, adv := shellWord(cmd[pos:])
+		if w == "" {
+			break
+		}
+		wordEnd := pos + adv
+		if !strings.HasPrefix(w, "-") && subcmds[strings.ToLower(w)] {
+			return wordEnd
+		}
+		pos = wordEnd
+	}
+	return binEnd
 }
 
 // IdentityInjectEnabled reports whether identity header injection is on.
@@ -345,11 +596,20 @@ func NormalizeIdentity(cmd string) (string, string) {
 	if !IdentityInjectEnabled() || strings.TrimSpace(cmd) == "" {
 		return cmd, ""
 	}
+	presets, defIdx := configuredPresets()
+	ua := DefaultUserAgent
+	if defIdx >= 0 && defIdx < len(presets) && presets[defIdx].UserAgent != "" {
+		ua = presets[defIdx].UserAgent
+	}
+	return normalizeIdentityScript(ua, cmd)
+}
+
+func normalizeIdentityScript(ua, cmd string) (string, string) {
 	parts := splitCommandSegments(cmd)
 	changed := false
 	reason := ""
 	for i, part := range parts {
-		next, why := normalizeIdentityOne(DefaultUserAgent, part)
+		next, why := normalizeIdentityOne(ua, part)
 		if why != "" && reason == "" {
 			reason = why
 		}
@@ -372,6 +632,15 @@ func normalizeIdentityOne(ua, cmd string) (string, string) {
 	if !ok {
 		return cmd, ""
 	}
+	if name == "sh" || name == "bash" || name == "zsh" || name == "dash" {
+		if argStart, argEnd, inner, okC := extractSubshellCommandArg(cmd[end:]); okC {
+			nextInner, why := normalizeIdentityScript(ua, inner)
+			if nextInner != inner {
+				return cmd[:end+argStart] + shellQuote(nextInner) + cmd[end+argEnd:], ""
+			}
+			return cmd, why
+		}
+	}
 	for _, rule := range identityCommandRules {
 		if rule.name != name {
 			continue
@@ -386,13 +655,41 @@ func normalizeIdentityOne(ua, cmd string) (string, string) {
 		if len(flags) == 0 {
 			continue
 		}
-		return cmd[:end] + " " + strings.Join(flags, " ") + " " + cmd[end:], ""
+		insertAt := end
+		if rule.insertEnd != nil {
+			insertAt = rule.insertEnd(cmd, end)
+		}
+		return cmd[:insertAt] + " " + strings.Join(flags, " ") + " " + cmd[insertAt:], ""
 	}
 	return cmd, ""
 }
 
+func extractSubshellCommandArg(rest string) (argStart, argEnd int, inner string, ok bool) {
+	pos := 0
+	for pos < len(rest) {
+		w, adv := shellWord(rest[pos:])
+		if w == "" {
+			return 0, 0, "", false
+		}
+		pos += adv
+		if w == "-c" || w == "-lc" || w == "-ec" {
+			lead := len(rest[pos:]) - len(strings.TrimLeft(rest[pos:], " \t"))
+			start := pos + lead
+			scriptWord, adv2 := shellWord(rest[pos:])
+			if scriptWord == "" {
+				return 0, 0, "", false
+			}
+			return start, pos + adv2, scriptWord, true
+		}
+		if !strings.HasPrefix(w, "-") {
+			return 0, 0, "", false
+		}
+	}
+	return 0, 0, "", false
+}
+
 // commandAt finds the executed command at the start of a shell segment, skipping
-// assignments and common wrappers (sudo/env/timeout/nice/nohup/command/exec).
+// assignments and common wrappers (sudo/env/timeout/nice/nohup/command/exec/proxychains/stdbuf/setsid).
 // It deliberately returns false for `which/grep/pkill/rm nuclei`: injecting a
 // flag there corrupts a query or file operation instead of scanning.
 func commandAt(segment string) (name string, end int, ok bool) {
@@ -447,6 +744,27 @@ func commandAt(segment string) (name string, end int, ok bool) {
 			off += next
 			var consumed int
 			s, consumed = skipOptions(s, map[string]bool{"-n": true})
+			off += consumed
+			continue
+		case "proxychains", "proxychains4":
+			s = s[next:]
+			off += next
+			var consumed int
+			s, consumed = skipOptions(s, map[string]bool{"-f": true})
+			off += consumed
+			continue
+		case "stdbuf":
+			s = s[next:]
+			off += next
+			var consumed int
+			s, consumed = skipOptions(s, map[string]bool{"-i": true, "-o": true, "-e": true})
+			off += consumed
+			continue
+		case "setsid", "unbuffer":
+			s = s[next:]
+			off += next
+			var consumed int
+			s, consumed = skipOptions(s, nil)
 			off += consumed
 			continue
 		case "nohup", "exec":
@@ -576,16 +894,22 @@ func shellQuote(s string) string {
 // ── curl / sqlmap 身份环境 ──
 
 var (
-	identityHomeMu sync.RWMutex
-	identityHome   string
+	identityHomeMu       sync.RWMutex
+	identityHome         string
+	profileCurlCacheMu   sync.RWMutex
+	profileCurlHomeCache = map[string]string{}
 )
 
 // SetIdentityHome records the directory holding curl's identity config.
 // EnsureIdentityHome normally calls it; tests may set a temp dir directly.
 func SetIdentityHome(dir string) {
+	trimmed := strings.TrimSpace(dir)
 	identityHomeMu.Lock()
-	identityHome = strings.TrimSpace(dir)
+	identityHome = trimmed
 	identityHomeMu.Unlock()
+	profileCurlCacheMu.Lock()
+	clear(profileCurlHomeCache)
+	profileCurlCacheMu.Unlock()
 }
 
 // IdentityHome returns the configured identity config directory.
@@ -690,32 +1014,46 @@ func IdentityChildEnvForProfile(p IdentityProfile) []string {
 	if home := IdentityHome(); home != "" {
 		profHome := home
 		if pid := strings.TrimSpace(p.ID); pid != "" {
-			san := strings.Map(func(r rune) rune {
-				if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
-					return r
-				}
-				return '_'
-			}, pid)
-			cand := filepath.Join(home, "profiles", san)
-			if os.MkdirAll(cand, 0o700) == nil {
-				content := "user-agent = \"" + strings.ReplaceAll(ua, "\"", "") + "\"\n" +
-					"header = \"Accept-Language: " + strings.ReplaceAll(lang, "\"", "") + "\"\n"
-				if p.SecChUa != "" {
-					content += "header = \"Sec-Ch-Ua: " + strings.ReplaceAll(p.SecChUa, "\"", "\\\"") + "\"\n"
-				}
-				wrote := true
-				for _, name := range []string{".curlrc", "_curlrc"} {
-					fp := filepath.Join(cand, name)
-					if b, err := os.ReadFile(fp); err == nil && string(b) == content {
-						continue
+			cacheKey := home + "|" + pid + "|" + ua + "|" + lang + "|" + p.SecChUa
+			profileCurlCacheMu.RLock()
+			cachedHome, ok := profileCurlHomeCache[cacheKey]
+			profileCurlCacheMu.RUnlock()
+			if ok {
+				profHome = cachedHome
+			} else {
+				san := strings.Map(func(r rune) rune {
+					if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+						return r
 					}
-					if err := os.WriteFile(fp, []byte(content), 0o600); err != nil {
-						wrote = false
-						break
+					return '_'
+				}, pid)
+				cand := filepath.Join(home, "profiles", san)
+				if os.MkdirAll(cand, 0o700) == nil {
+					content := "user-agent = \"" + strings.ReplaceAll(ua, "\"", "") + "\"\n" +
+						"header = \"Accept-Language: " + strings.ReplaceAll(lang, "\"", "") + "\"\n"
+					if p.SecChUa != "" {
+						content += "header = \"Sec-Ch-Ua: " + strings.ReplaceAll(p.SecChUa, "\"", "\\\"") + "\"\n"
 					}
-				}
-				if wrote {
-					profHome = cand
+					wrote := true
+					for _, name := range []string{".curlrc", "_curlrc"} {
+						fp := filepath.Join(cand, name)
+						if b, err := os.ReadFile(fp); err == nil && string(b) == content {
+							continue
+						}
+						if err := os.WriteFile(fp, []byte(content), 0o600); err != nil {
+							wrote = false
+							break
+						}
+					}
+					if wrote {
+						profHome = cand
+						profileCurlCacheMu.Lock()
+						if len(profileCurlHomeCache) > 256 {
+							clear(profileCurlHomeCache)
+						}
+						profileCurlHomeCache[cacheKey] = profHome
+						profileCurlCacheMu.Unlock()
+					}
 				}
 			}
 		}

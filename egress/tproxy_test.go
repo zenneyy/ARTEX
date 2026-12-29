@@ -3,6 +3,7 @@
 import (
 	"context"
 	"encoding/binary"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -159,7 +160,7 @@ func TestTCPRedirectRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	echo := make([]byte, len(payload))
-	if _, err := readFull(client, echo); err != nil {
+	if _, err := io.ReadFull(client, echo); err != nil {
 		t.Fatal(err)
 	}
 	if string(echo) != string(payload) {

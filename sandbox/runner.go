@@ -15,18 +15,27 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
+)
+
+const (
+	defaultMaxBGJobs  = 256
+	bgJobEvictMaxAge  = 1 * time.Hour
 )
 
 // ExecRequest describes a command or shell execution routed through the unified Runner.
 // Either ShellCommand OR Program (+ Args) must be specified.
 type ExecRequest struct {
-	ShellCommand string        `json:"shell_command,omitempty"`
-	Program      string        `json:"program,omitempty"`
-	Args         []string      `json:"args,omitempty"`
-	WorkingDir   string        `json:"working_dir,omitempty"`
-	Env          []string      `json:"env,omitempty"`
-	Stdin        []byte        `json:"stdin,omitempty"`
-	Timeout      time.Duration `json:"timeout,omitempty"`
+	ShellCommand   string        `json:"shell_command,omitempty"`
+	Program        string        `json:"program,omitempty"`
+	Args           []string      `json:"args,omitempty"`
+	WorkingDir     string        `json:"working_dir,omitempty"`
+	Env            []string      `json:"env,omitempty"`
+	Stdin          []byte        `json:"stdin,omitempty"`
+	Timeout        time.Duration `json:"timeout,omitempty"`
+	MaxOutputBytes int           `json:"max_output_bytes,omitempty"`
+	DenyNetwork    bool          `json:"deny_network,omitempty"`
 }
 
 // ExecResult contains combined process output and exit telemetry.
@@ -100,19 +109,83 @@ var (
 	activeRunner   Runner
 )
 
-// InitRunnerFromEnv reads ARTEX_RUNNER_ADDR / ARTEX_RUNNER_TOKEN into Go memory
-// before startup secret scrubbing removes ARTEX_RUNNER_TOKEN from os.Environ(),
-// returning a RemoteRunner when configured or LocalRunner otherwise.
+// RunnerTempDir returns the configured temporary workspace directory for runner jobs.
+func RunnerTempDir() string {
+	if d := strings.TrimSpace(config.Snapshot().Config.Runner.TempDir); d != "" {
+		return filepath.Clean(d)
+	}
+	return os.TempDir()
+}
+
+// RunnerBuildDir returns the configured build directory for PoC compilation.
+func RunnerBuildDir() string {
+	if d := strings.TrimSpace(config.Snapshot().Config.Runner.BuildDir); d != "" {
+		return filepath.Clean(d)
+	}
+	return filepath.Join(RunnerTempDir(), "artex_build")
+}
+
+// RunnerFuzzWorkspaceDir returns the configured fuzzing workspace directory.
+func RunnerFuzzWorkspaceDir() string {
+	if d := strings.TrimSpace(config.Snapshot().Config.Runner.FuzzWorkspaceDir); d != "" {
+		return filepath.Clean(d)
+	}
+	return filepath.Join(RunnerTempDir(), "artex_fuzz")
+}
+
+func defaultLocalRunnerRoots() []string {
+	cwd, _ := os.Getwd()
+	seen := make(map[string]bool, 4)
+	var roots []string
+	for _, r := range []string{cwd, RunnerTempDir(), os.TempDir(), RunnerBuildDir(), RunnerFuzzWorkspaceDir()} {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		clean := filepath.Clean(r)
+		if !seen[clean] {
+			seen[clean] = true
+			roots = append(roots, clean)
+		}
+	}
+	return roots
+}
+
+// InitRunnerFromEnv reads ARTEX_RUNNER_ADDR / ARTEX_RUNNER_TOKEN (falling back to
+// config.Snapshot().Config.Runner.SocketPath) before startup secret scrubbing removes
+// ARTEX_RUNNER_TOKEN from os.Environ(), returning a RemoteRunner or LocalRunner.
 func InitRunnerFromEnv() Runner {
 	addr := strings.TrimSpace(os.Getenv("ARTEX_RUNNER_ADDR"))
+	if addr == "" {
+		if sock := strings.TrimSpace(config.Snapshot().Config.Runner.SocketPath); sock != "" {
+			if strings.Contains(sock, "://") {
+				addr = sock
+			} else {
+				addr = "unix://" + sock
+			}
+		}
+	}
 	token := strings.TrimSpace(os.Getenv("ARTEX_RUNNER_TOKEN"))
 	var r Runner
 	if addr != "" {
 		r = NewRemoteRunner(addr, token)
 	} else {
-		cwd, _ := os.Getwd()
-		r = NewLocalRunner(cwd, os.TempDir())
+		r = NewLocalRunner(defaultLocalRunnerRoots()...)
 	}
+	SetActiveRunner(r)
+	return r
+}
+
+// ReloadRunnerFromConfig rebuilds the active LocalRunner roots from config.Snapshot().Config.Runner
+// when not using a remote runner.
+func ReloadRunnerFromConfig() Runner {
+	activeRunnerMu.RLock()
+	cur := activeRunner
+	activeRunnerMu.RUnlock()
+	if cur != nil && cur.IsRemote() {
+		return cur
+	}
+	r := NewLocalRunner(defaultLocalRunnerRoots()...)
 	SetActiveRunner(r)
 	return r
 }
@@ -132,8 +205,7 @@ func ActiveRunner() Runner {
 	if r != nil {
 		return r
 	}
-	cwd, _ := os.Getwd()
-	r = NewLocalRunner(cwd, os.TempDir())
+	r = NewLocalRunner(defaultLocalRunnerRoots()...)
 	SetActiveRunner(r)
 	return r
 }
@@ -146,6 +218,7 @@ type localBGJob struct {
 	cmd       *exec.Cmd
 	cleanup   func()
 	startedAt int64
+	endedAt   int64
 	done      bool
 	exitCode  int
 }
@@ -156,7 +229,6 @@ type localStreamJob struct {
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
 	stdout  io.ReadCloser
-	stderr  io.ReadCloser
 	cleanup func()
 	cancel  context.CancelFunc
 	once    sync.Once
@@ -183,9 +255,6 @@ func (s *localStreamJob) Close() error {
 		}
 		if s.cmd != nil && s.cmd.Process != nil {
 			_ = s.cmd.Process.Kill()
-		}
-		if s.stderr != nil {
-			_ = s.stderr.Close()
 		}
 		if s.stdout != nil {
 			err = s.stdout.Close()
@@ -263,7 +332,7 @@ func (l *LocalRunner) validateWorkingDir(dir string) (string, error) {
 		if len(l.allowedRoots) > 0 {
 			return l.allowedRoots[0], nil
 		}
-		return os.TempDir(), nil
+		return RunnerTempDir(), nil
 	}
 	if len(l.allowedRoots) == 0 {
 		return filepath.Clean(dir), nil
@@ -292,30 +361,27 @@ func (l *LocalRunner) StartStream(ctx context.Context, req ExecRequest) (StreamH
 		cancel()
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	// Share a single OS pipe for stdout and stderr so stderr is preserved in-order
+	// on StdoutReader() without extra copy goroutines or WaitDelay pipe hangs.
+	pr, pw, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
 		cancel()
 		return nil, err
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		cancel()
-		return nil, err
-	}
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+
 	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
+		_ = pr.Close()
 		_ = stdin.Close()
-		_ = stdout.Close()
-		_ = stderr.Close()
 		cancel()
 		return nil, err
 	}
+	_ = pw.Close()
 	cleanupJob := attachProcessGroup(cmd)
-	go func() {
-		_, _ = io.Copy(io.Discard, stderr)
-	}()
+
 	var rb [6]byte
 	_, _ = rand.Read(rb[:])
 	sid := fmt.Sprintf("strm_%d_%s", time.Now().Unix(), hex.EncodeToString(rb[:]))
@@ -328,8 +394,7 @@ func (l *LocalRunner) StartStream(ctx context.Context, req ExecRequest) (StreamH
 		pid:     pid,
 		cmd:     cmd,
 		stdin:   stdin,
-		stdout:  stdout,
-		stderr:  stderr,
+		stdout:  pr,
 		cleanup: cleanupJob,
 		cancel:  cancel,
 	}
@@ -365,7 +430,7 @@ func buildExecCmd(ctx context.Context, req ExecRequest, dir string) (*exec.Cmd, 
 		label = req.ShellCommand
 		if runtime.GOOS == "windows" {
 			prog = "cmd"
-			progArgs = []string{"/c", req.ShellCommand}
+			progArgs = []string{"/d", "/c", req.ShellCommand}
 		} else {
 			prog = "sh"
 			progArgs = []string{"-c", req.ShellCommand}
@@ -382,15 +447,23 @@ func buildExecCmd(ctx context.Context, req ExecRequest, dir string) (*exec.Cmd, 
 	}
 
 	if dir != "" {
-		prog, progArgs, _ = WrapCommandWithBwrap(dir, prog, progArgs)
+		var werr error
+		prog, progArgs, _, werr = WrapCommandWithBwrapWithNet(dir, prog, progArgs, !req.DenyNetwork)
+		if werr != nil {
+			return nil, "", werr
+		}
 	}
 	cmd := exec.CommandContext(ctx, prog, progArgs...)
 	configureProcessGroup(cmd)
-	cmd.WaitDelay = 500 * time.Millisecond
+	cmd.WaitDelay = 2 * time.Second
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = ScrubEnvironment(req.Env)
+	env := ScrubEnvironment(req.Env)
+	if req.DenyNetwork {
+		env = filterOutProxyEnv(env)
+	}
+	cmd.Env = env
 	if len(req.Stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(req.Stdin)
 	}
@@ -404,7 +477,11 @@ func (l *LocalRunner) Exec(ctx context.Context, req ExecRequest) (*ExecResult, e
 	}
 	timeout := req.Timeout
 	if timeout <= 0 {
-		timeout = 120 * time.Second
+		if sec := config.Snapshot().Config.Sandbox.RunTimeoutSec; sec > 0 {
+			timeout = time.Duration(sec) * time.Second
+		} else {
+			timeout = 120 * time.Second
+		}
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -414,9 +491,9 @@ func (l *LocalRunner) Exec(ctx context.Context, req ExecRequest) (*ExecResult, e
 		return nil, err
 	}
 
-	var outBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
+	outBuf := newCappedBuffer(req.MaxOutputBytes)
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
 
 	start := time.Now()
 	var runErr error
@@ -453,20 +530,65 @@ func (l *LocalRunner) Exec(ctx context.Context, req ExecRequest) (*ExecResult, e
 	}, nil
 }
 
+func (l *LocalRunner) evictCompletedBGJobsLocked(now time.Time) {
+	cutoff := now.Add(-bgJobEvictMaxAge).Unix()
+	for id, j := range l.bgJobs {
+		j.mu.Lock()
+		done := j.done
+		ended := j.endedAt
+		j.mu.Unlock()
+		if done && ended > 0 && ended < cutoff {
+			delete(l.bgJobs, id)
+		}
+	}
+	if len(l.bgJobs) < defaultMaxBGJobs {
+		return
+	}
+	for id, j := range l.bgJobs {
+		if len(l.bgJobs) < defaultMaxBGJobs {
+			break
+		}
+		j.mu.Lock()
+		done := j.done
+		j.mu.Unlock()
+		if done {
+			delete(l.bgJobs, id)
+		}
+	}
+}
+
 func (l *LocalRunner) StartBackground(_ context.Context, jobID string, req ExecRequest) (*BackgroundJobStatus, error) {
 	dir, err := l.validateWorkingDir(req.WorkingDir)
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(jobID) == "" {
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
 		var b [6]byte
 		_, _ = rand.Read(b[:])
-		jobID = fmt.Sprintf("job_%d_%s", time.Now().Unix(), hex.EncodeToString(b[:]))
+		jobID = fmt.Sprintf("job_%d_%s", time.Now().UnixNano(), hex.EncodeToString(b[:]))
 	}
+
+	l.bgMu.Lock()
+	if l.bgJobs == nil {
+		l.bgJobs = make(map[string]*localBGJob)
+	}
+	l.evictCompletedBGJobsLocked(time.Now())
+	if existing, exists := l.bgJobs[jobID]; exists {
+		existing.mu.Lock()
+		stillRunning := !existing.done
+		existing.mu.Unlock()
+		if stillRunning {
+			l.bgMu.Unlock()
+			return nil, fmt.Errorf("background job %q already exists and is still running", jobID)
+		}
+		delete(l.bgJobs, jobID)
+	}
+	l.bgMu.Unlock()
 
 	logDir := dir
 	if logDir == "" {
-		logDir = os.TempDir()
+		logDir = RunnerTempDir()
 	}
 	_ = os.MkdirAll(logDir, 0o755)
 	logFile := filepath.Join(logDir, filepath.Base(jobID)+".log")
@@ -475,8 +597,16 @@ func (l *LocalRunner) StartBackground(_ context.Context, jobID string, req ExecR
 		return nil, fmt.Errorf("create background log: %w", err)
 	}
 
-	cmd, label, err := buildExecCmd(context.Background(), req, dir)
+	bgCtx := context.Background()
+	var bgCancel context.CancelFunc
+	if req.Timeout > 0 {
+		bgCtx, bgCancel = context.WithTimeout(bgCtx, req.Timeout)
+	}
+	cmd, label, err := buildExecCmd(bgCtx, req, dir)
 	if err != nil {
+		if bgCancel != nil {
+			bgCancel()
+		}
 		_ = f.Close()
 		return nil, err
 	}
@@ -484,6 +614,9 @@ func (l *LocalRunner) StartBackground(_ context.Context, jobID string, req ExecR
 	cmd.Stderr = f
 
 	if err := cmd.Start(); err != nil {
+		if bgCancel != nil {
+			bgCancel()
+		}
 		_ = f.Close()
 		return nil, fmt.Errorf("start background process: %w", err)
 	}
@@ -498,15 +631,34 @@ func (l *LocalRunner) StartBackground(_ context.Context, jobID string, req ExecR
 		startedAt: time.Now().Unix(),
 	}
 	l.bgMu.Lock()
+	if existing, exists := l.bgJobs[jobID]; exists {
+		existing.mu.Lock()
+		stillRunning := !existing.done
+		existing.mu.Unlock()
+		if stillRunning {
+			l.bgMu.Unlock()
+			cleanupJob()
+			_ = cmd.Process.Kill()
+			if bgCancel != nil {
+				bgCancel()
+			}
+			_ = f.Close()
+			return nil, fmt.Errorf("background job %q already exists and is still running", jobID)
+		}
+	}
 	l.bgJobs[jobID] = job
 	l.bgMu.Unlock()
 
 	go func() {
 		werr := cmd.Wait()
 		cleanupJob()
+		if bgCancel != nil {
+			bgCancel()
+		}
 		_ = f.Close()
 		job.mu.Lock()
 		job.done = true
+		job.endedAt = time.Now().Unix()
 		if werr != nil {
 			var ee *exec.ExitError
 			if errors.As(werr, &ee) {

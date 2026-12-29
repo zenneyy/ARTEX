@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // NVD 限速闸门：主同步与快通道**共享**同一个额度。
@@ -37,13 +39,18 @@ type rateLimiter struct {
 
 // allow 阻塞直到可以放行一次请求。
 func (l *rateLimiter) allow(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	l.mu.Lock()
 	now := time.Now()
+	prevNext := l.next
 	if l.next.IsZero() || l.next.Before(now) {
 		l.next = now
 	}
 	wait := l.next.Sub(now)
-	l.next = l.next.Add(l.interval)
+	newNext := l.next.Add(l.interval)
+	l.next = newNext
 	l.mu.Unlock()
 	if wait <= 0 {
 		return nil
@@ -52,6 +59,13 @@ func (l *rateLimiter) allow(ctx context.Context) error {
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
+		// Roll back our reserved slot if nobody else queued behind us so
+		// cancelled requests do not burn NVD rate-limit quota.
+		l.mu.Lock()
+		if l.next.Equal(newNext) {
+			l.next = prevNext
+		}
+		l.mu.Unlock()
 		return ctx.Err()
 	case <-t.C:
 		return nil
@@ -72,14 +86,31 @@ var (
 	nvdLimiterInst *rateLimiter
 )
 
+// PageDelayForConfig returns override if positive, otherwise config.VulnIntel.PageDelayMs
+// if positive, otherwise the default delay derived from apiKey.
+func PageDelayForConfig(apiKey string, override time.Duration) time.Duration {
+	if override > 0 {
+		return override
+	}
+	if ms := config.Snapshot().Config.VulnIntel.PageDelayMs; ms > 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return PageDelayFor(apiKey)
+}
+
 // nvdLimiter returns the process-wide NVD rate limiter, rebuilding it when
-// the configured API key changes.
+// the configured API key or effective PageDelay changes.
 func nvdLimiter(apiKey string) *rateLimiter {
+	return nvdLimiterWithDelay(apiKey, 0)
+}
+
+func nvdLimiterWithDelay(apiKey string, pageDelay time.Duration) *rateLimiter {
+	interval := PageDelayForConfig(apiKey, pageDelay)
 	nvdLimiterMu.Lock()
 	defer nvdLimiterMu.Unlock()
-	if nvdLimiterInst == nil || nvdLimiterKey != apiKey {
+	if nvdLimiterInst == nil || nvdLimiterKey != apiKey || nvdLimiterInst.interval != interval {
 		nvdLimiterKey = apiKey
-		nvdLimiterInst = &rateLimiter{interval: PageDelayFor(apiKey)}
+		nvdLimiterInst = &rateLimiter{interval: interval}
 	}
 	return nvdLimiterInst
 }
@@ -89,5 +120,5 @@ func nvdLimiter(apiKey string) *rateLimiter {
 //
 // 这个等待发生在**每次请求之前**，所以主同步与快通道会自然地互相让路。
 func (c *NvdClient) waitNvdSlot(ctx context.Context) error {
-	return nvdLimiter(c.APIKey).allow(ctx)
+	return nvdLimiterWithDelay(c.APIKey, c.PageDelay).allow(ctx)
 }

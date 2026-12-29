@@ -80,6 +80,7 @@ func TestNormalizeNucleiProxy(t *testing.T) {
 		{"裸 host:port 补 http", "127.0.0.1:8788", "http://127.0.0.1:8788", ""},
 		{"已带 http 原样", "http://127.0.0.1:8788", "http://127.0.0.1:8788", ""},
 		{"socks5 带凭据原样", "socks5://u:p@h:1080", "socks5://u:p@h:1080", ""},
+		{"socks5h 原样", "socks5h://u:p@h:1080", "socks5h://u:p@h:1080", ""},
 		{"严格出口哨兵逐字节不变", "http://127.0.0.1:1", "http://127.0.0.1:1", ""},
 		{"首尾空白被裁剪", "  http://h:1  ", "http://h:1", ""},
 		{"不支持协议", "ftp://h:21", "", "协议"},
@@ -157,15 +158,22 @@ func TestBuildNucleiCmdProxy(t *testing.T) {
 	cancel()
 
 	// CVE/severity 分支与 -proxy 组合：-proxy 仍恰好一次、值紧随其后，
-	// -t 为全树目录 + 命中 CVE 的模板两条。
+	// 当指定 CVEID 时只传命中的 CVE 模板文件（不再同时传全树目录 -t dir）。
 	cmd, cancel, err = BuildNucleiCmd(context.Background(), dir, ScanArgs{
-		Target:   target,
-		Proxy:    "http://127.0.0.1:8788",
-		CVEID:    "CVE-2021-41773",
-		Severity: "critical,high",
+		Target:       target,
+		Proxy:        "http://127.0.0.1:8788",
+		CVEID:        "CVE-2021-41773",
+		Severity:     "critical,high",
+		TimeoutTotal: 5 * time.Minute,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cmd.Ctx == nil {
+		t.Fatal("BuildNucleiCmd must propagate derived timeout context on NucleiCommand.Ctx")
+	}
+	if dl, ok := cmd.Ctx.Deadline(); !ok || time.Until(dl) <= 0 || time.Until(dl) > 6*time.Minute {
+		t.Fatalf("unexpected timeout deadline on cmd.Ctx: ok=%v dl=%v", ok, dl)
 	}
 	proxyCount, sevCount, tmplCount := 0, 0, 0
 	for i, a := range cmd.Args {
@@ -182,15 +190,21 @@ func TestBuildNucleiCmdProxy(t *testing.T) {
 			}
 		case "-t":
 			tmplCount++
+			if i+1 >= len(cmd.Args) || cmd.Args[i+1] == dir || !strings.HasSuffix(cmd.Args[i+1], "CVE-2021-41773.yaml") {
+				t.Fatalf("-t 应只传命中的 CVE 单文件而非全树目录, got %q", cmd.Args[i+1])
+			}
 		}
 	}
 	if proxyCount != 1 || sevCount != 1 {
 		t.Fatalf("-proxy/-severity 应各出现一次, got proxy=%d sev=%d: %v", proxyCount, sevCount, cmd.Args)
 	}
-	if tmplCount != 2 {
-		t.Fatalf("-t 应为全树 + CVE 模板两条, got %d: %v", tmplCount, cmd.Args)
+	if tmplCount != 1 {
+		t.Fatalf("指定 CVEID 时 -t 应只有 CVE 单文件（不传全树），got %d: %v", tmplCount, cmd.Args)
 	}
 	cancel()
+	if cmd.Ctx.Err() == nil {
+		t.Fatal("cancel() must cancel propagated NucleiCommand.Ctx")
+	}
 
 	// 含逗号：拒绝构造被拆坏的 argv（cmd 为 nil，不返回半成品）。
 	badCmd, badCancel, badErr := BuildNucleiCmd(context.Background(), dir, ScanArgs{Target: target, Proxy: "http://a,b:1"})

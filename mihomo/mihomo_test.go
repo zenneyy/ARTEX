@@ -2,16 +2,19 @@ package mihomo
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"gopkg.in/yaml.v3"
 )
 
@@ -496,5 +499,138 @@ func TestWaitPortFree(t *testing.T) {
 	_ = ln.Close()
 	if err := waitPortFree(port, 2*time.Second); err != nil {
 		t.Fatalf("port did not become free after close: %v", err)
+	}
+}
+
+func TestSwitchNodeDoesNotMutateConfigYAML(t *testing.T) {
+	dir := t.TempDir()
+	m := New(dir)
+	src := `mixed-port: 7890
+proxies:
+  - name: n1
+    type: http
+    server: 1.2.3.4
+    port: 8080
+  - name: n2
+    type: http
+    server: 5.6.7.8
+    port: 8080
+proxy-groups:
+  - name: auto
+    type: url-test
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    proxies: [n1, n2]
+rules:
+  - MATCH,auto
+`
+	cfgPath, err := m.writeConfig(src, 17895, StartOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var switched string
+	var reloadedPath string
+	putCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/proxies/auto":
+			putCount++
+			if putCount == 1 {
+				http.Error(w, "not selector", http.StatusBadRequest)
+				return
+			}
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			switched = body["name"]
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPut && r.URL.Path == "/configs":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			reloadedPath = body["path"]
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	m.mu.Lock()
+	m.cmd = &exec.Cmd{Process: &os.Process{Pid: 99999}}
+	m.ctrlAddr = strings.TrimPrefix(srv.URL, "http://")
+	m.ctrlSecret = "sec"
+	m.mu.Unlock()
+
+	if err := m.SwitchNode(context.Background(), "auto", "n2"); err != nil {
+		t.Fatalf("SwitchNode failed: %v", err)
+	}
+	if switched != "n2" {
+		t.Fatalf("expected switched=n2, got %q", switched)
+	}
+	if reloadedPath == cfgPath || reloadedPath == "" {
+		t.Fatalf("expected ephemeral runtime config reload, got %q (cfgPath=%q)", reloadedPath, cfgPath)
+	}
+	afterBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBytes) != string(origBytes) {
+		t.Fatalf("config.yaml was mutated by SwitchNode!\nbefore:\n%s\nafter:\n%s", origBytes, afterBytes)
+	}
+}
+
+func TestMihomoConfigWiringAndPreserveTUN(t *testing.T) {
+	prevSnap := config.Snapshot()
+	defer config.UpdateSnapshot(func(s *config.RuntimeSnapshot) { *s = *prevSnap })
+
+	config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+		s.Config.Mihomo.DelayCheckURL = "https://cp.cloudflare.com/generate_204"
+		s.Config.Mihomo.BanTTLSec = 42
+		s.Config.Mihomo.DelayConcurrency = 3
+		s.Config.Mihomo.MaxDelayNodes = 12
+		s.Config.Mihomo.DownloadLimitBytes = 123456
+	})
+
+	if got := delayCheckURL(); got != "https://cp.cloudflare.com/generate_204" {
+		t.Fatalf("delayCheckURL=%q", got)
+	}
+	if got := effectiveBanTTL(); got != 42*time.Second {
+		t.Fatalf("effectiveBanTTL=%v", got)
+	}
+	if got := effectiveDelayConcurrency(); got != 3 {
+		t.Fatalf("effectiveDelayConcurrency=%d", got)
+	}
+	if got := effectiveMaxDelayNodes(); got != 12 {
+		t.Fatalf("effectiveMaxDelayNodes=%d", got)
+	}
+	if got := effectiveDownloadLimit(); got != 123456 {
+		t.Fatalf("effectiveDownloadLimit=%d", got)
+	}
+
+	m := New(t.TempDir())
+	src := `mixed-port: 7890
+tun:
+  enable: true
+proxies:
+  - name: n1
+    type: http
+    server: 1.2.3.4
+    port: 8080
+rules:
+  - MATCH,n1
+`
+	path, err := m.writeConfig(src, 17896, StartOptions{PreserveTUN: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	var cfg map[string]any
+	_ = yaml.Unmarshal(raw, &cfg)
+	if _, ok := cfg["tun"]; !ok {
+		t.Fatal("expected tun preserved when PreserveTUN=true")
 	}
 }

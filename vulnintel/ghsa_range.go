@@ -72,11 +72,11 @@ func parseSemver(s string) semver {
 	}
 	parts := strings.Split(s, ".")
 	nums := make([]int, 0, 3)
-	for _, p := range parts {
+	for i, p := range parts {
 		if len(nums) >= 3 {
 			break
 		}
-		// 段里可能有非数字后缀（8.3.1RC1）——取数字前缀。
+		// 段里可能有非数字后缀（8.3.1RC1）——取数字前缀，并保留后缀为 pre-release。
 		digits := leadingDigits(p)
 		if digits == "" {
 			break
@@ -86,6 +86,14 @@ func parseSemver(s string) semver {
 			break
 		}
 		nums = append(nums, n)
+		if len(digits) < len(p) && pre == "" {
+			rest := p[len(digits):]
+			if i+1 < len(parts) {
+				rest += "." + strings.Join(parts[i+1:], ".")
+			}
+			pre = rest
+			break
+		}
 	}
 	if len(nums) == 0 {
 		return v
@@ -113,14 +121,18 @@ func isComparablePre(pre string) bool {
 	if pre == "" {
 		return true
 	}
-	p := strings.ToLower(pre)
+	p := strings.ToLower(strings.TrimSpace(pre))
 	for _, marker := range []string{"dev", "snapshot", "build", "nightly", "git", "dirty", "local", "patch"} {
 		if strings.Contains(p, marker) {
 			return false
 		}
 	}
-	// 规范预发布：alpha / beta / rc（可带数字后缀）。
-	normalized := strings.TrimRight(p, "0123456789")
+	// 规范预发布：alpha / beta / rc（支持 alpha.1、rc1、beta.2 等点分或紧贴数字后缀）。
+	head := p
+	if dot := strings.IndexByte(head, '.'); dot >= 0 {
+		head = head[:dot]
+	}
+	normalized := strings.TrimRight(head, "0123456789")
 	switch normalized {
 	case "alpha", "beta", "rc", "pre", "preview":
 		return true
@@ -168,9 +180,40 @@ func compareSemver(a, b semver) int {
 		return 1 // 正式版 > 预发布
 	case b.Pre == "":
 		return -1
-	case a.Pre < b.Pre:
+	default:
+		return comparePreRelease(a.Pre, b.Pre)
+	}
+}
+
+func comparePreRelease(a, b string) int {
+	ap := strings.Split(strings.ToLower(a), ".")
+	bp := strings.Split(strings.ToLower(b), ".")
+	for i := 0; i < len(ap) && i < len(bp); i++ {
+		if ap[i] == bp[i] {
+			continue
+		}
+		an, aErr := strconv.Atoi(ap[i])
+		bn, bErr := strconv.Atoi(bp[i])
+		switch {
+		case aErr == nil && bErr == nil:
+			if an < bn {
+				return -1
+			}
+			return 1
+		case aErr == nil:
+			return -1 // SemVer 2.0.0: numeric identifiers always have lower precedence than non-numeric
+		case bErr == nil:
+			return 1
+		default:
+			if c := strings.Compare(ap[i], bp[i]); c != 0 {
+				return c
+			}
+		}
+	}
+	if len(ap) < len(bp) {
 		return -1
-	case a.Pre > b.Pre:
+	}
+	if len(ap) > len(bp) {
 		return 1
 	}
 	return 0
@@ -205,28 +248,23 @@ func ParseGhsaRange(expr string) (conds []semverRange, unknown []string) {
 		if part == "" {
 			continue
 		}
-		fields := strings.Fields(part)
-		if len(fields) == 0 {
-			continue
-		}
-		if len(fields) == 1 {
-			// 裸版本号：当作「= 该版本」。
-			if v := parseSemver(fields[0]); v.Valid {
-				conds = append(conds, semverRange{Op: "=", Ver: v, Raw: part})
-				continue
+		op, verStr, hasOp := splitGhsaOp(part)
+		if !hasOp {
+			fields := strings.Fields(part)
+			if len(fields) == 1 {
+				// 裸版本号：当作「= 该版本」。
+				if v := parseSemver(fields[0]); v.Valid {
+					conds = append(conds, semverRange{Op: "=", Ver: v, Raw: part})
+					continue
+				}
 			}
 			unknown = append(unknown, part)
 			continue
 		}
-		op := fields[0]
-		switch op {
-		case "<", "<=", ">", ">=", "=":
-		default:
+		if len(strings.Fields(verStr)) != 1 {
 			unknown = append(unknown, part)
 			continue
 		}
-		verStr := fields[1]
-		// 处理 `<= 2.0` 这种带空格的，也处理 `<=2.0`（已被 Fields 拆开）。
 		v := parseSemver(verStr)
 		if !v.Valid {
 			unknown = append(unknown, part)
@@ -240,6 +278,15 @@ func ParseGhsaRange(expr string) (conds []semverRange, unknown []string) {
 		conds = append(conds, semverRange{Op: op, Ver: v, Raw: part})
 	}
 	return conds, unknown
+}
+
+func splitGhsaOp(part string) (op, ver string, ok bool) {
+	for _, cand := range []string{"<=", ">=", "<", ">", "="} {
+		if strings.HasPrefix(part, cand) {
+			return cand, strings.TrimSpace(part[len(cand):]), true
+		}
+	}
+	return "", "", false
 }
 
 // GhsaVersionAffected 判断目标版本是否落在 GHSA 给的受影响区间里。

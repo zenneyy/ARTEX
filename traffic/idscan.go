@@ -30,8 +30,6 @@ import (
 const (
 	IdentitySchemaVersion        = 1
 	IdentityNormalizationVersion = "ascii-fold-v1"
-	identityFindingsCap          = 200
-	identitySamplesCap           = 500
 	identitySamplesPerHostList   = 3
 	identityDefaultBatch         = 200
 	// IdentityDefaultMaxBodyBytes covers every body the recorder can store:
@@ -60,6 +58,8 @@ type IdentityScanOptions struct {
 	Limit        int
 	Batch        int
 	MaxBodyBytes int64
+	MaxFindings  int // 0 = unlimited
+	MaxSamples   int // 0 = unlimited
 	TaskMap      map[string][]int64
 	Now          func() time.Time
 }
@@ -432,6 +432,8 @@ func ScanIdentity(ctx context.Context, opt IdentityScanOptions) (*IdentityReport
 		now = opt.Now
 	}
 	agg := newIdentityAgg(opt.Allowlist, opt.TaskMap)
+	agg.maxFindings = opt.MaxFindings
+	agg.maxSamples = opt.MaxSamples
 	cov := &IdentityCoverage{}
 	var stats IdentityScanStats
 	var completeWithBody int64

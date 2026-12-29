@@ -255,3 +255,46 @@ func TestDeleteAllConvertsLegacyIndex(t *testing.T) {
 		t.Fatalf("转换后普通删除仍未回收：%d 字节（删除前 %d）", after, grown)
 	}
 }
+
+func TestPruneUnpinnedToSizeIncrementalStopWithoutOverPruning(t *testing.T) {
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+
+	// Create 6 spilled blobs (>256KB each) so BlobBytes dominates total size (~1.8MB).
+	bigBody := []byte(strings.Repeat("Z", maxInlineBody+16*1024))
+	for i := 0; i < 6; i++ {
+		// Distinct byte suffix so each blob has a unique SHA-256 hash.
+		b := append([]byte(nil), bigBody...)
+		b[len(b)-1] = byte('0' + i)
+		tr.record(newFlow("prune-inc.example", "GET", fmt.Sprintf("/b/%d", i), nil, b, withRespType("application/octet-stream")))
+	}
+	stBefore, err := tr.Stats()
+	if err != nil || stBefore.BlobBytes < 1<<20 {
+		t.Fatalf("expected >1MB blobs before prune, got %+v err=%v", stBefore, err)
+	}
+
+	// Set target cap at half the initial footprint: incremental gcBlobs() inside
+	// pruneUnpinned must stop before wiping everything.
+	target := (stBefore.IndexBytes + stBefore.BlobBytes) / 2
+	if target <= stBefore.IndexBytes {
+		target = stBefore.IndexBytes + 400*1024
+	}
+	deleted, err := tr.PruneUnpinnedToSize(target)
+	if err != nil {
+		t.Fatalf("PruneUnpinnedToSize: %v", err)
+	}
+	if deleted == 0 {
+		t.Fatal("expected at least 1 batch/row pruned")
+	}
+	// Verify GC ran incrementally inside PruneUnpinnedToSize: BlobBytes decreased immediately.
+	stAfter, err := tr.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stAfter.BlobBytes >= stBefore.BlobBytes {
+		t.Fatalf("expected incremental blob GC to reduce BlobBytes (%d -> %d)", stBefore.BlobBytes, stAfter.BlobBytes)
+	}
+}

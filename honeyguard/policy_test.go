@@ -69,3 +69,22 @@ func TestFindingEnforceable(t *testing.T) {
 		t.Fatal("medium 只审计不拦截")
 	}
 }
+
+func TestPolicyForProfileHydration(t *testing.T) {
+	for _, k := range []string{"ARTEX_HONEYPOT_GUARD", "POJUN_HONEYPOT_GUARD", "ARTEX_HONEYPOT_MODE", "POJUN_HONEYPOT_MODE", "ARTEX_HONEYPOT_QUARANTINE_MODE", "POJUN_HONEYPOT_QUARANTINE_MODE"} {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+	}
+	auto := PolicyForProfile("autonomous", nil)
+	if !auto.Enabled || auto.Mode != ActionAudit || auto.QuarantineMode != ActionBlock {
+		t.Fatalf("unexpected autonomous policy: %+v", auto)
+	}
+	strict := PolicyForProfile("strict", nil)
+	if !strict.Enabled || strict.Mode != ActionBlock || strict.QuarantineMode != ActionBlock {
+		t.Fatalf("unexpected strict policy: %+v", strict)
+	}
+	custom := PolicyForProfile("offensive-lab", &Policy{Enabled: true, Mode: ActionAudit, QuarantineMode: ActionAsk, QuarantineRoots: []string{"/data/q"}})
+	if custom.QuarantineMode != ActionAsk || len(custom.QuarantineRoots) != 1 {
+		t.Fatalf("unexpected override policy: %+v", custom)
+	}
+}

@@ -5,9 +5,29 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 const reviewTextLimit = 4000
+
+var configuredReviewTextLimit atomic.Int64
+
+// SetReviewTextLimit overrides the background excerpt limit for review inputs (0 = default/config).
+func SetReviewTextLimit(n int) {
+	configuredReviewTextLimit.Store(int64(n))
+}
+
+func effectiveReviewTextLimit() int {
+	if v := configuredReviewTextLimit.Load(); v > 0 {
+		return int(v)
+	}
+	if snap := config.Snapshot(); snap != nil && snap.Config.Agent.TruncateLimit > 0 {
+		return snap.Config.Agent.TruncateLimit
+	}
+	return reviewTextLimit
+}
 
 const BackgroundUserMessage = "user_message"
 
@@ -61,7 +81,7 @@ func BuildReviewInput(ctx context.Context, tool string, arguments json.RawMessag
 		background := env.background
 		if background.Source == BackgroundUserMessage && strings.TrimSpace(background.Text) != "" {
 			var cut bool
-			background.Text, cut = bounded(background.Text, reviewTextLimit)
+			background.Text, cut = bounded(background.Text, effectiveReviewTextLimit())
 			background.Truncated = background.Truncated || cut
 			in.Background = &background
 		}

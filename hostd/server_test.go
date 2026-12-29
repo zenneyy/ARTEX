@@ -65,8 +65,53 @@ func TestHealthz(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("healthz 应 200，得到 %d", w.Code)
 	}
-	if !strings.Contains(w.Body.String(), "pojun-hostd") {
+	if !strings.Contains(w.Body.String(), "artex-hostd") {
 		t.Errorf("healthz 响应异常: %s", w.Body.String())
+	}
+}
+
+func TestJobsListEndpoint(t *testing.T) {
+	srv := NewServer(context.Background(), log.New(io.Discard, "", 0))
+	t1 := time.Now().Add(-2 * time.Minute)
+	t2 := time.Now().Add(-1 * time.Minute)
+	srv.mu.Lock()
+	srv.jobs["older"] = &Job{ID: "older", ToolID: "nmap", State: StateDone, StartedAt: t1}
+	srv.jobs["newer"] = &Job{ID: "newer", ToolID: "ffuf", State: StateRunning, StartedAt: t2}
+	srv.mu.Unlock()
+
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/jobs", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /jobs 应返回 200，得到 %d", w.Code)
+	}
+	var body struct {
+		Jobs []Job `json:"jobs"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("解析 /jobs 失败: %v", err)
+	}
+	if len(body.Jobs) != 2 || body.Jobs[0].ID != "newer" || body.Jobs[1].ID != "older" {
+		t.Fatalf("GET /jobs 排序或内容异常: %+v", body.Jobs)
+	}
+}
+
+func TestLatestTagViaRedirectAndRequestErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://github.com/example/repo/releases/tag/v1.9.3")
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write([]byte("redirecting..."))
+	}))
+	defer srv.Close()
+
+	tag, err := latestTagViaRedirect(context.Background(), srv.Client(), srv.URL+"/releases/latest")
+	if err != nil || tag != "v1.9.3" {
+		t.Fatalf("latestTagViaRedirect = (%q, %v), want (v1.9.3, nil)", tag, err)
+	}
+	if _, err := latestTagViaAPI(context.Background(), srv.Client(), "http://[::1"); err == nil {
+		t.Fatal("expected error for invalid API URL instead of nil-request panic")
+	}
+	if _, err := latestTagViaRedirect(context.Background(), srv.Client(), "http://[::1"); err == nil {
+		t.Fatal("expected error for invalid redirect URL instead of nil-request panic")
 	}
 }
 

@@ -5,6 +5,9 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // safeEnvPrefixes defines the strict allowlist of baseline environment variables
@@ -42,10 +45,27 @@ var safeEnvPrefixes = []string{
 	"ADB_SERVER_SOCKET=",
 	"ANDROID_SERIAL=",
 	"ARTEX_PATT_DIR=",
+	"HTTP_PROXY=",
+	"HTTPS_PROXY=",
+	"ALL_PROXY=",
+	"NO_PROXY=",
+	"SSL_CERT_FILE=",
+	"REQUESTS_CA_CERTS=",
+	"REQUESTS_CA_BUNDLE=",
+	"NODE_EXTRA_CA_CERTS=",
+	"GOPROXY=",
+	"GOPATH=",
+	"GOCACHE=",
+	"CARGO_HOME=",
+	"RUSTUP_HOME=",
+	"ASAN_OPTIONS=",
+	"UBSAN_OPTIONS=",
+	"LSAN_OPTIONS=",
+	"MSAN_OPTIONS=",
+	"TSAN_OPTIONS=",
 }
 
-// sensitiveExactKeys and sensitiveKeyTokens ensure secrets are never leaked even if
-// accidentally supplied via extra env slices.
+// sensitiveKeyTokens ensure secrets are never leaked even if accidentally supplied via extraEnv.
 var sensitiveKeyTokens = []string{
 	"PG_DSN",
 	"_DSN",
@@ -78,26 +98,92 @@ var sensitiveKeyTokens = []string{
 	"HF_TOKEN",
 	"NPM_TOKEN",
 	"GOOGLE_APPLICATION_CREDENTIALS",
-	"COOKIE",
-	"BEARER",
+}
+
+var sensitiveExactOrTokenKeys = map[string]struct{}{
+	"ARTEX_CONFIG":          {},
+	"ARTEX_SECRET_DIR":      {},
+	"ARTEX_PG_DSN":          {},
+	"POJUN_PG_DSN":          {},
+	"ARTEX_VAULT_KEY":       {},
+	"POJUN_VAULT_KEY":       {},
+	"ARTEX_MARKER_HMAC_KEY": {},
+	"ARTEX_JWT_KEY":         {},
+	"POJUN_JWT_KEY":         {},
+	"COOKIE":                {},
+	"COOKIES":               {},
+	"BEARER":                {},
+	"BEARER_TOKEN":          {},
+	"HTTP_COOKIE":           {},
+	"SESSION_COOKIE":        {},
+	"AUTH_COOKIE":           {},
+	"CSRF_COOKIE":           {},
+	"AUTH_BEARER":           {},
+}
+
+func asciiUpperKey(s string, buf []byte) string {
+	s = strings.TrimSpace(s)
+	if len(s) == 0 {
+		return ""
+	}
+	if len(s) <= len(buf) {
+		needUpper := false
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= 'a' && c <= 'z' {
+				needUpper = true
+				buf[i] = c - ('a' - 'A')
+			} else {
+				buf[i] = c
+			}
+		}
+		if !needUpper {
+			return s
+		}
+		return string(buf[:len(s)])
+	}
+	return strings.ToUpper(s)
 }
 
 // IsSensitiveEnvKey reports whether envVarName (without "=val") looks like an
 // operator/infrastructure secret that must stay out of agent/tool child processes.
 func IsSensitiveEnvKey(envVarName string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(envVarName))
-	if upper == "" {
+	var stackBuf [128]byte
+	s := strings.TrimSpace(envVarName)
+	if s == "" {
 		return false
 	}
-	if upper == "ARTEX_CONFIG" || upper == "ARTEX_SECRET_DIR" || upper == "ARTEX_PG_DSN" ||
-		upper == "POJUN_PG_DSN" || upper == "ARTEX_VAULT_KEY" || upper == "POJUN_VAULT_KEY" ||
-		upper == "ARTEX_MARKER_HMAC_KEY" || upper == "ARTEX_JWT_KEY" || upper == "POJUN_JWT_KEY" {
+	var upperBytes []byte
+	if len(s) <= len(stackBuf) {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= 'a' && c <= 'z' {
+				stackBuf[i] = c - ('a' - 'A')
+			} else {
+				stackBuf[i] = c
+			}
+		}
+		upperBytes = stackBuf[:len(s)]
+	} else {
+		upperBytes = []byte(strings.ToUpper(s))
+	}
+
+	if _, exact := sensitiveExactOrTokenKeys[string(upperBytes)]; exact {
 		return true
 	}
+	upper := string(upperBytes)
 	for _, tok := range sensitiveKeyTokens {
 		if strings.Contains(upper, tok) {
 			return true
 		}
+	}
+	// Refine COOKIE / BEARER matching: strip actual cookie/bearer secret headers/tokens
+	// (suffix _COOKIE, _BEARER, _BEARER_TOKEN, or prefix COOKIE_VALUE / BEARER_) without
+	// breaking benign path/tool settings like COOKIE_JAR, COOKIE_FILE, COOKIECUTTER_*.
+	if strings.HasSuffix(upper, "_COOKIE") || strings.HasSuffix(upper, "_COOKIES") ||
+		strings.HasSuffix(upper, "_BEARER") || strings.HasSuffix(upper, "_BEARER_TOKEN") ||
+		strings.HasPrefix(upper, "BEARER_") {
+		return true
 	}
 	return false
 }
@@ -127,13 +213,24 @@ func SafeGitEnv() []string {
 	}
 }
 
-// ScrubEnvironment builds an isolated environment block filtered through safeEnvPrefixes,
-// stripping infrastructure secrets even if passed inside extraEnv, and applying Git hardening.
-// Later entries in extraEnv override earlier baseline entries with the same key.
-func ScrubEnvironment(extraEnv []string) []string {
-	kv := make(map[string]string)
-	origKey := make(map[string]string)
-	order := make([]string, 0, 32)
+type scrubbedBaseEnv struct {
+	snap     *config.RuntimeSnapshot
+	entries  []string
+	keyIndex map[string]int
+}
+
+var baseEnvCache atomic.Pointer[scrubbedBaseEnv]
+
+// InvalidateEnvCache clears the cached pre-scrubbed os.Environ() snapshot so the
+// next ScrubEnvironment call rebuilds from current process environment and config.
+func InvalidateEnvCache() {
+	baseEnvCache.Store(nil)
+}
+
+func buildBaseEnvSnapshot(snap *config.RuntimeSnapshot) *scrubbedBaseEnv {
+	kv := make(map[string]string, 48)
+	origKey := make(map[string]string, 48)
+	order := make([]string, 0, 48)
 	set := func(entry string) {
 		idx := strings.IndexByte(entry, '=')
 		if idx <= 0 {
@@ -146,36 +243,111 @@ func ScrubEnvironment(extraEnv []string) []string {
 		normKey := strings.ToUpper(key)
 		if _, exists := kv[normKey]; !exists {
 			order = append(order, normKey)
-			origKey[normKey] = key
-		} else {
-			origKey[normKey] = key
 		}
+		origKey[normKey] = key
 		kv[normKey] = entry[idx+1:]
 	}
 
 	for _, env := range os.Environ() {
-		upper := strings.ToUpper(env)
+		eq := strings.IndexByte(env, '=')
+		if eq <= 0 {
+			continue
+		}
+		var buf [128]byte
+		upKeyEq := asciiUpperKey(env[:eq], buf[:]) + "="
 		for _, safe := range safeEnvPrefixes {
-			if strings.HasPrefix(upper, safe) {
+			if strings.HasPrefix(upKeyEq, safe) {
 				set(env)
 				break
 			}
 		}
 	}
 
-	// Inject Git repository safety overrides before caller overrides (so only trusted
-	// explicit non-secret test overrides could touch individual vars).
 	for _, g := range SafeGitEnv() {
 		set(g)
 	}
 
-	for _, env := range extraEnv {
-		set(env)
+	entries := make([]string, 0, len(order))
+	keyIndex := make(map[string]int, len(order))
+	for _, nk := range order {
+		keyIndex[nk] = len(entries)
+		entries = append(entries, origKey[nk]+"="+kv[nk])
+	}
+	return &scrubbedBaseEnv{
+		snap:     snap,
+		entries:  entries,
+		keyIndex: keyIndex,
+	}
+}
+
+func loadBaseEnvSnapshot() *scrubbedBaseEnv {
+	snap := config.Snapshot()
+	if cur := baseEnvCache.Load(); cur != nil && cur.snap == snap {
+		return cur
+	}
+	fresh := buildBaseEnvSnapshot(snap)
+	baseEnvCache.Store(fresh)
+	return fresh
+}
+
+// ScrubEnvironment builds an isolated environment block filtered through safeEnvPrefixes,
+// stripping infrastructure secrets even if passed inside extraEnv, and applying Git hardening.
+// Later entries in extraEnv override earlier baseline entries with the same key.
+func ScrubEnvironment(extraEnv []string) []string {
+	base := loadBaseEnvSnapshot()
+	if len(extraEnv) == 0 {
+		out := make([]string, len(base.entries))
+		copy(out, base.entries)
+		return out
 	}
 
-	out := make([]string, 0, len(order))
-	for _, nk := range order {
-		out = append(out, origKey[nk]+"="+kv[nk])
+	baseLen := len(base.entries)
+	out := make([]string, baseLen, baseLen+len(extraEnv))
+	copy(out, base.entries)
+
+	var stackUpper [128]byte
+	for _, entry := range extraEnv {
+		idx := strings.IndexByte(entry, '=')
+		if idx <= 0 {
+			continue
+		}
+		key := entry[:idx]
+		if IsSensitiveEnvKey(key) {
+			continue
+		}
+		// Compute uppercase key on stack for lookup without heap alloc when <= 128 bytes.
+		var normBytes []byte
+		if len(key) <= len(stackUpper) {
+			for i := 0; i < len(key); i++ {
+				c := key[i]
+				if c >= 'a' && c <= 'z' {
+					stackUpper[i] = c - ('a' - 'A')
+				} else {
+					stackUpper[i] = c
+				}
+			}
+			normBytes = stackUpper[:len(key)]
+		} else {
+			normBytes = []byte(strings.ToUpper(key))
+		}
+
+		if baseIdx, ok := base.keyIndex[string(normBytes)]; ok {
+			out[baseIdx] = entry
+			continue
+		}
+		// Check if an earlier extraEnv entry in out[baseLen:] already set this key.
+		replaced := false
+		for j := baseLen; j < len(out); j++ {
+			eq := strings.IndexByte(out[j], '=')
+			if eq == len(key) && strings.EqualFold(out[j][:eq], key) {
+				out[j] = entry
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			out = append(out, entry)
+		}
 	}
 	return out
 }

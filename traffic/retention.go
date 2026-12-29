@@ -67,10 +67,10 @@ func (t *Traffic) DeleteUnreferencedBefore(before time.Time, protected map[strin
 		return res, fmt.Errorf("traffic store unavailable")
 	}
 	t.wmu.Lock()
-	defer t.wmu.Unlock()
 
 	rows, err := t.db.Query(`SELECT id, COALESCE(path,'') FROM exchanges WHERE ts IS NOT NULL AND ts > 0 AND ts < ? ORDER BY ts`, before.Unix())
 	if err != nil {
+		t.wmu.Unlock()
 		return res, err
 	}
 	var ids []string
@@ -79,6 +79,7 @@ func (t *Traffic) DeleteUnreferencedBefore(before time.Time, protected map[strin
 		var id, path string
 		if err := rows.Scan(&id, &path); err != nil {
 			rows.Close()
+			t.wmu.Unlock()
 			return res, err
 		}
 		if _, ok := protected[id]; ok {
@@ -92,18 +93,27 @@ func (t *Traffic) DeleteUnreferencedBefore(before time.Time, protected map[strin
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
+		t.wmu.Unlock()
 		return res, err
 	}
 	rows.Close()
 	if len(ids) == 0 {
+		t.wmu.Unlock()
 		return res, nil
 	}
 
 	tx, err := t.db.Begin()
 	if err != nil {
+		t.wmu.Unlock()
 		return res, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+			t.wmu.Unlock()
+		}
+	}()
 	const batch = 500
 	for start := 0; start < len(ids); start += batch {
 		end := start + batch
@@ -125,11 +135,21 @@ func (t *Traffic) DeleteUnreferencedBefore(before time.Time, protected map[strin
 	if err := tx.Commit(); err != nil {
 		return res, fmt.Errorf("提交流量保留清理: %w", err)
 	}
+	committed = true
 
-	// Remove legacy host directories only when no surviving exchange still points
-	// at the same path; a shared path must not be deleted with one old row.
+	// Check which legacy paths are now unused while holding wmu, then release wmu
+	// BEFORE running os.RemoveAll / reclaim / gcBlobs directory walks.
+	var rmDirs []string
 	for rel := range paths {
-		if !t.removeLegacyPathIfUnused(rel) {
+		if abs := t.unusedLegacyPathLocked(rel); abs != "" {
+			rmDirs = append(rmDirs, abs)
+		}
+	}
+	t.wmu.Unlock()
+
+	for _, abs := range rmDirs {
+		if err := os.RemoveAll(abs); err != nil {
+			log.Printf("[traffic] retention 删除旧目录失败 path=%s: %v", abs, err)
 			continue
 		}
 		res.LegacyDirs++
@@ -142,30 +162,24 @@ func (t *Traffic) DeleteUnreferencedBefore(before time.Time, protected map[strin
 	return res, nil
 }
 
-// removeLegacyPathIfUnused is best-effort: retention must not turn a completed
-// SQLite deletion into a failed pass because an old directory was already gone
-// or is not writable.
-func (t *Traffic) removeLegacyPathIfUnused(rel string) bool {
+// unusedLegacyPathLocked checks under wmu whether rel is confined and unreferenced.
+func (t *Traffic) unusedLegacyPathLocked(rel string) string {
 	rel = strings.TrimSpace(filepath.Clean(filepath.FromSlash(rel)))
-	if rel == "" || rel == "." {
-		return false
+	if rel == "" || rel == "." || !filepath.IsLocal(rel) {
+		return ""
 	}
 	abs := filepath.Join(t.dir, rel)
 	if !pathWithin(t.dir, abs) {
 		log.Printf("[traffic] retention 拒绝删除流量目录外路径: %s", rel)
-		return false
+		return ""
 	}
 	var n int
 	if err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE path=?`, rel).Scan(&n); err != nil {
 		log.Printf("[traffic] retention 检查旧目录引用失败 path=%s: %v", rel, err)
-		return false
+		return ""
 	}
 	if n > 0 {
-		return false
+		return ""
 	}
-	if err := os.RemoveAll(abs); err != nil {
-		log.Printf("[traffic] retention 删除旧目录失败 path=%s: %v", rel, err)
-		return false
-	}
-	return true
+	return abs
 }

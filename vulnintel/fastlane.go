@@ -140,6 +140,10 @@ type FastLaneConfig struct {
 	ProxyURL string
 	// NvdAPIKey 提升 NVD 限速额度（可选）。
 	NvdAPIKey string
+	// NVDURL / KEVURL / AllowDirectFallback optionally override config.Snapshot().Config.VulnIntel.
+	NVDURL              string
+	KEVURL              string
+	AllowDirectFallback *bool
 	// WindowDays 是回看窗口（天）。小于 fastLaneMinWindowDays 会被抬到下限。
 	WindowDays int
 	// MaxRuntime 是单轮墙钟上限。
@@ -174,7 +178,12 @@ type FastLaneResult struct {
 // 查的还是同一个库，只是多了一条「近期高危」的查询。
 func RunFastLane(ctx context.Context, st *Store, cfg FastLaneConfig) (FastLaneResult, error) {
 	var res FastLaneResult
-	client, err := NewNvdClient(cfg.NvdAPIKey, cfg.ProxyURL)
+	client, err := NewNvdClientWithConfig(cfg.NvdAPIKey, cfg.ProxyURL, Config{
+		NVDURL:              cfg.NVDURL,
+		KEVURL:              cfg.KEVURL,
+		PageDelay:           cfg.PageDelay,
+		AllowDirectFallback: cfg.AllowDirectFallback,
+	})
 	if err != nil {
 		return res, err
 	}
@@ -188,6 +197,10 @@ func RunFastLane(ctx context.Context, st *Store, cfg FastLaneConfig) (FastLaneRe
 	if windowDays < fastLaneMinWindowDays {
 		windowDays = fastLaneMinWindowDays
 	}
+	maxRuntime := cfg.MaxRuntime
+	if maxRuntime <= 0 {
+		maxRuntime = 5 * time.Minute
+	}
 	// 游标是「上次拉到哪」。没有游标 → 从 windowDays 前开始；有游标 → 从
 	// 游标往前推 overlap 小时（重叠，防 NVD 索引延迟漏记录）。
 	from := now.AddDate(0, 0, -windowDays)
@@ -196,8 +209,13 @@ func RunFastLane(ctx context.Context, st *Store, cfg FastLaneConfig) (FastLaneRe
 			from = t.Add(-time.Duration(fastLaneOverlapHours) * time.Hour)
 		}
 	}
+	resumeIdx := 0
+	if ws, idx, ok := parsePageCursor(state.PageCursor); ok && ws.Before(now) {
+		from = ws
+		resumeIdx = idx
+	}
 
-	deadline := time.Now().Add(cfg.MaxRuntime)
+	deadline := time.Now().Add(maxRuntime)
 	pages := 0
 	for winStart := from; winStart.Before(now); {
 		winEnd := winStart.AddDate(0, 0, windowDays)
@@ -205,18 +223,21 @@ func RunFastLane(ctx context.Context, st *Store, cfg FastLaneConfig) (FastLaneRe
 			winEnd = now
 		}
 		startIndex := 0
+		if resumeIdx > 0 && winStart.Equal(from) {
+			startIndex = resumeIdx
+			resumeIdx = 0
+		}
+		windowStored := 0
+		var fetchErr error
 		for {
-			if pages >= fastLaneMaxPagesPerRun {
-				res.Truncated = true
-				break
-			}
-			if !deadline.IsZero() && time.Now().After(deadline) {
+			if pages >= fastLaneMaxPagesPerRun || time.Now().After(deadline) || ctx.Err() != nil {
 				res.Truncated = true
 				break
 			}
 			page, err := client.FetchPublished(ctx, startIndex, fastLanePageSize, winStart, winEnd)
 			if err != nil {
-				// 窗口拉不动（NVD 侧偶发超时）不算失败：游标保留，下轮重试。
+				// 窗口拉不动：保留当前窗口游标，不前进也不跳过。
+				fetchErr = err
 				log.Printf("[vulnintel] 快通道窗口 %s 第 %d 页失败: %v",
 					winStart.Format("2006-01-02"), startIndex, err)
 				break
@@ -232,8 +253,8 @@ func RunFastLane(ctx context.Context, st *Store, cfg FastLaneConfig) (FastLaneRe
 					continue
 				}
 				score, _, _ := pickScore(w.CVE.Metrics)
-				// KEV 标记这一轮不查（KEV 有独立的同步源），只看分数。
-				if !isRecentCritical(score, false) {
+				kev := st.isCVEKEV(ctx, c.ID)
+				if !isRecentCritical(score, kev) {
 					continue
 				}
 				if err := st.UpsertCVE(ctx, c); err != nil {
@@ -241,12 +262,10 @@ func RunFastLane(ctx context.Context, st *Store, cfg FastLaneConfig) (FastLaneRe
 					continue
 				}
 				res.Stored++
-				// 「版本待定」按**两源合并**判定：NVD 没填区间不算待定，
-				// 如果 GHSA 已经补了区间（HasVersionRange 查的是落库后的
-				// 实际状态，含 GHSA 补进来的），那这条的版本范围是已知的。
-				//
-				// 只看 NVD 的 VersionRangeUndetermined(c) 会把「GHSA 已经
-				// 补上区间」的漏洞也算成待定——那正是 M10 要治的病。
+				windowStored++
+				if kev {
+					res.KEVStored++
+				}
 				if VersionRangeUndetermined(c) && !st.HasVersionRange(ctx, c.ID) {
 					res.VersionUndetermined++
 				}
@@ -255,17 +274,42 @@ func RunFastLane(ctx context.Context, st *Store, cfg FastLaneConfig) (FastLaneRe
 			if startIndex >= page.TotalResults {
 				break
 			}
-			// 页间隔不在这里等——NvdClient.fetch 里的**共享限速闸门**已经
-			// 统一控制（主同步与快通道共用额度，见 ratelimit.go）。这里再等
-			// 一次等于把速率砍半。
+		}
+		if fetchErr != nil {
+			state.TotalSynced += int64(windowStored)
+			if windowStored > 0 {
+				state.LastSyncAt = nowPtr()
+			}
+			state.PageCursor = formatPageCursor(winStart, startIndex)
+			state.LastError = fetchErr.Error()
+			state.Enabled = true
+			if serr := st.SaveSyncState(ctx, state); serr != nil {
+				return res, serr
+			}
+			res.Cursor = state.Cursor
+			return res, fetchErr
 		}
 		if res.Truncated {
-			break
+			state.TotalSynced += int64(windowStored)
+			if windowStored > 0 {
+				state.LastSyncAt = nowPtr()
+			}
+			state.PageCursor = formatPageCursor(winStart, startIndex)
+			state.LastError = "快通道本轮未拉完（页数或时间上限），游标已保留"
+			state.Enabled = true
+			if serr := st.SaveSyncState(ctx, state); serr != nil {
+				return res, serr
+			}
+			res.Cursor = state.Cursor
+			return res, nil
 		}
 		// 窗口完成 → 游标推进到窗口末尾。
 		state.Cursor = winEnd.UTC().Format(time.RFC3339)
-		state.TotalSynced += int64(res.Stored)
+		state.PageCursor = ""
+		state.TotalSynced += int64(windowStored)
+		state.LastSyncAt = nowPtr()
 		state.LastError = ""
+		state.Enabled = true
 		if err := st.SaveSyncState(ctx, state); err != nil {
 			return res, err
 		}
@@ -275,16 +319,18 @@ func RunFastLane(ctx context.Context, st *Store, cfg FastLaneConfig) (FastLaneRe
 	if res.Cursor == "" {
 		res.Cursor = state.Cursor
 	}
-	if res.Truncated {
-		// 没拉完：游标留在当前窗口起点，下轮从那儿续（加重叠）。
-		state.Cursor = from.UTC().Format(time.RFC3339)
-		state.LastError = "快通道本轮未拉完（页数或时间上限），游标已保留"
-		if err := st.SaveSyncState(ctx, state); err != nil {
-			return res, err
-		}
-		res.Cursor = state.Cursor
-	}
 	return res, nil
+}
+
+func (s *Store) isCVEKEV(ctx context.Context, cveID string) bool {
+	if s == nil || s.db == nil || cveID == "" {
+		return false
+	}
+	var kev bool
+	if err := s.db.QueryRowContext(ctx, `SELECT kev FROM vuln_cves WHERE cve_id=$1`, strings.ToUpper(strings.TrimSpace(cveID))).Scan(&kev); err != nil {
+		return false
+	}
+	return kev
 }
 
 // RecentCriticalHits 是「近期高危漏洞」的查询结果。
@@ -322,7 +368,14 @@ func (s *Store) SearchRecentCritical(ctx context.Context, days, limit int) ([]Re
 	rows, err := s.db.QueryContext(ctx, `
 SELECT c.cve_id, c.severity, COALESCE(c.cvss_score,0), c.kev,
        COALESCE(c.published_at::text,''), COALESCE(c.title,''),
-       COALESCE(c.cpe_criteria::text,'[]')
+       COALESCE(c.cpe_criteria::text,'[]'),
+       EXISTS (
+         SELECT 1 FROM vuln_cpe_products p
+          WHERE p.cve_id = c.cve_id
+            AND (p.version_start_incl IS NOT NULL OR p.version_start_excl IS NOT NULL
+              OR p.version_end_incl IS NOT NULL OR p.version_end_excl IS NOT NULL
+              OR p.ranges_json IS NOT NULL)
+       ) AS has_range
   FROM vuln_cves c
  WHERE c.published_at > now() - ($1 || ' days')::interval
    AND (c.kev = true OR COALESCE(c.cvss_score,0) >= $2)
@@ -336,12 +389,13 @@ SELECT c.cve_id, c.severity, COALESCE(c.cvss_score,0), c.kev,
 	for rows.Next() {
 		var h RecentCriticalHits
 		var criteria string
+		var hasRange bool
 		if err := rows.Scan(&h.CVEID, &h.Severity, &h.Score, &h.KEV,
-			&h.Published, &h.Title, &criteria); err != nil {
+			&h.Published, &h.Title, &criteria, &hasRange); err != nil {
 			return nil, err
 		}
 		h.Products = productsFromCriteria(criteria)
-		h.VersionUndetermined = len(h.Products) > 0 && allCriteriaUnpinned(criteria)
+		h.VersionUndetermined = len(h.Products) > 0 && allCriteriaUnpinned(criteria) && !hasRange
 		out = append(out, h)
 	}
 	return out, rows.Err()

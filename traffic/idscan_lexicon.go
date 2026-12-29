@@ -53,7 +53,8 @@ func BuiltinLexicon() *IdentityLexicon {
 		// A. Brand and namespace. Overlapping substrings (pojun-hostd,
 		// /opt/pojun, ghcr.io/chu0119/pojun) are intentionally not duplicated:
 		// the base token already covers them, and one span must not count twice.
-		{ID: "A-brand-pojun", List: "A", Pattern: "pojun", Boundary: true, Note: "产品名（大小写折叠后统一匹配）"},
+		{ID: "A-brand-artex", List: "A", Pattern: "artex", Boundary: true, Note: "当前产品品牌名（大小写折叠后统一匹配）"},
+		{ID: "A-brand-pojun", List: "A", Pattern: "pojun", Boundary: true, Note: "历史产品名（大小写折叠后统一匹配）"},
 		{ID: "A-brand-cjk", List: "A", Pattern: "破军", CJK: true, Note: "中文产品名"},
 		{ID: "A-namespace-chu0119", List: "A", Pattern: "chu0119", Boundary: true, Note: "上游 GitHub 命名空间"},
 

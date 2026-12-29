@@ -6,10 +6,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // socks5HandshakeServer 起一个最小 SOCKS5 服务器：完成握手后把请求回显成
@@ -169,6 +172,7 @@ func TestValidate(t *testing.T) {
 	}
 	for _, ok := range []string{
 		"http://10.0.0.14:7897",
+		"http://10.0.0.14:7897/",
 		"https://h:443",
 		"socks5://h:1080",
 		"socks5h://h:1080",
@@ -184,6 +188,11 @@ func TestValidate(t *testing.T) {
 		"http://h",          // 缺端口
 		"http://:7897",      // 缺主机
 		"http://h:7897\nx",  // 含换行(会被当成 argv 注入面)
+		"http://h:0",        // 端口 0 无效
+		"http://h:65536",    // 端口越界
+		"http://h:abc",      // 非数字端口
+		"http://h:8080/api", // 不允许带路径
+		"http://h:8080?x=1", // 不允许带查询参数
 	} {
 		if _, err := Validate(bad); err == nil {
 			t.Errorf("Validate(%q) 应报错", bad)
@@ -217,5 +226,100 @@ func TestProbeEmptyProxyIsDirect(t *testing.T) {
 	}
 	if res.Hint == "" {
 		t.Error("应说明这是直连")
+	}
+}
+
+func TestProbeDoesNotTreatArbitrary403AsOK(t *testing.T) {
+	// Proxy returning 403 Forbidden (e.g., ACL block or WAF block) must fail.
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("Access Denied by Proxy"))
+	}))
+	defer proxySrv.Close()
+
+	res := Probe(context.Background(), proxySrv.URL, "http://example.test/", "")
+	if res.OK {
+		t.Fatalf("非 GitHub 限流的 HTTP 403 不应判为可用: %+v", res)
+	}
+	if res.Status != 403 || res.Error != "HTTP 403" {
+		t.Fatalf("unexpected result for 403: %+v", res)
+	}
+}
+
+func TestIsGitHubRateLimit403(t *testing.T) {
+	hdr := http.Header{}
+	hdr.Set("X-RateLimit-Remaining", "0")
+	if !isGitHubRateLimit("https://api.github.com/repos/x/y", hdr, nil) {
+		t.Fatal("expected GitHub X-RateLimit-Remaining=0 to be recognized")
+	}
+	if isGitHubRateLimit("https://example.com/api", hdr, nil) {
+		t.Fatal("non-GitHub domain must not match GitHub rate limit")
+	}
+	hdr2 := http.Header{}
+	hdr2.Set("X-GitHub-Request-Id", "abc")
+	if !isGitHubRateLimit("https://api.github.com/user", hdr2, []byte(`{"message":"API rate limit exceeded"}`)) {
+		t.Fatal("expected GitHub rate limit JSON body to be recognized")
+	}
+	if isGitHubRateLimit("https://api.github.com/user", http.Header{}, []byte("Forbidden")) {
+		t.Fatal("plain 403 without rate limit indicators must not match")
+	}
+}
+
+func TestClientForBlocksControlPortsAndHonorsAllowInternalTargets(t *testing.T) {
+	for _, proxyURL := range []string{"http://127.0.0.1:8787", "socks5://127.0.0.1:5432"} {
+		c, err := ClientFor(proxyURL, 2*time.Second)
+		if err != nil {
+			t.Fatalf("ClientFor(%q): %v", proxyURL, err)
+		}
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.test/", nil)
+		if _, err := c.Do(req); err == nil || !strings.Contains(strings.ToLower(err.Error()), "blocked") {
+			t.Fatalf("expected control port block for %q, got err=%v", proxyURL, err)
+		}
+	}
+
+	// Private lab target check with BlockPrivate=true respects config.AllowInternalTargets().
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	prevSnap := config.Snapshot()
+	defer config.UpdateSnapshot(func(s *config.RuntimeSnapshot) { *s = *prevSnap })
+
+	config.UpdateSnapshot(func(s *config.RuntimeSnapshot) { s.InternalTargets = false })
+	cBlocked, err := ClientForWithOptions("", ClientOptions{Timeout: 2 * time.Second, BlockPrivate: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cBlocked.Get(srv.URL); err == nil {
+		t.Fatal("expected loopback target blocked when BlockPrivate=true and InternalTargets=false")
+	}
+
+	config.UpdateSnapshot(func(s *config.RuntimeSnapshot) { s.InternalTargets = true })
+	cAllowed, err := ClientForWithOptions("", ClientOptions{Timeout: 2 * time.Second, BlockPrivate: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := cAllowed.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("expected lab target allowed when InternalTargets=true: %v", err)
+	}
+	_ = resp.Body.Close()
+}
+
+func TestSSRFForwardDialerPropagatesCtx(t *testing.T) {
+	type key struct{}
+	wantCtx := context.WithValue(context.Background(), key{}, "ok")
+	var gotVal any
+	f := &ssrfForwardDialer{
+		ctx: wantCtx,
+		dialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			gotVal = ctx.Value(key{})
+			return nil, context.Canceled
+		},
+	}
+	_, _ = f.Dial("tcp", "1.2.3.4:80")
+	if gotVal != "ok" {
+		t.Fatalf("expected ctx propagated through Dial, got %v", gotVal)
 	}
 }

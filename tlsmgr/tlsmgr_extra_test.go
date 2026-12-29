@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 func TestHTTP01ProviderServesToken(t *testing.T) {
@@ -199,4 +201,88 @@ func TestGetCertificateCompletesHandshake(t *testing.T) {
 		t.Fatal("服务端未出示证书")
 	}
 	_ = client.Close()
+}
+
+func TestCollectSANsPreservesExtraAndSelfSignedOrg(t *testing.T) {
+	prevSnap := config.Snapshot()
+	defer config.UpdateSnapshot(func(s *config.RuntimeSnapshot) { *s = *prevSnap })
+
+	// Extra SANs must never be dropped by the 100-SAN cap.
+	var extras []string
+	for i := 0; i < 105; i++ {
+		extras = append(extras, "extra-"+string(rune('a'+i/26))+string(rune('a'+i%26))+".example.test")
+	}
+	sans, err := collectSANs(extras)
+	if err != nil {
+		t.Fatalf("collectSANs: %v", err)
+	}
+	if !coversSANs(sans, extras) {
+		t.Fatalf("expected all caller extra SANs preserved, got len=%d", len(sans))
+	}
+
+	m := newTestManager(t)
+	config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+		s.Config.TLS.SelfSignedOrg = "CUSTOM-ORG"
+	})
+	info, err := m.GenerateSelfSigned([]string{"org.example.test"})
+	if err != nil {
+		t.Fatalf("GenerateSelfSigned: %v", err)
+	}
+	if !strings.Contains(info.Subject, "CUSTOM-ORG") {
+		t.Fatalf("expected Subject to include CUSTOM-ORG, got %q", info.Subject)
+	}
+}
+
+func TestRestoreBackupPreservesCertModeAndConfigTLSWiring(t *testing.T) {
+	prevSnap := config.Snapshot()
+	defer config.UpdateSnapshot(func(s *config.RuntimeSnapshot) { *s = *prevSnap })
+
+	m := newTestManager(t)
+	certPath := m.path("cert.pem")
+	keyPath := m.path("key.pem")
+	_ = atomicWrite(certPath, []byte("cert-old"), 0o644)
+	_ = atomicWrite(keyPath, []byte("key-old"), 0o600)
+	backupFile(certPath)
+	backupFile(keyPath)
+	_ = atomicWrite(certPath, []byte("cert-bad"), 0o644)
+	_ = atomicWrite(keyPath, []byte("key-bad"), 0o600)
+
+	_ = m.rollbackPair("selfsigned", errors.New("boom"))
+	if os.PathSeparator != '\\' {
+		if st, err := os.Stat(certPath); err != nil || st.Mode().Perm() != 0o644 {
+			t.Fatalf("expected cert.pem mode 0644 after restore, got %v err=%v", st.Mode().Perm(), err)
+		}
+		if st, err := os.Stat(keyPath); err != nil || st.Mode().Perm() != 0o600 {
+			t.Fatalf("expected key.pem mode 0600 after restore, got %v err=%v", st.Mode().Perm(), err)
+		}
+	}
+
+	config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+		s.Config.TLS.HTTP01Port = 8080
+		s.Config.TLS.LeaseTTLSec = 90
+	})
+	if got := effectiveHTTP01Port(); got != 8080 {
+		t.Fatalf("effectiveHTTP01Port=%d want 8080", got)
+	}
+	if got := effectiveLeaseTTL(); got != 90*time.Second {
+		t.Fatalf("effectiveLeaseTTL=%v want 90s", got)
+	}
+}
+
+func TestLocalRedirectHostCacheAndShutdown(t *testing.T) {
+	localHostsCache.Store(nil)
+	if !isLocalRedirectHost("localhost") || !isLocalRedirectHost("127.0.0.1") {
+		t.Fatal("expected localhost/127.0.0.1 local")
+	}
+	if isLocalRedirectHost("evil.example.invalid") {
+		t.Fatal("unexpected local match for evil.example.invalid")
+	}
+	if localHostsCache.Load() == nil {
+		t.Fatal("expected localHostsCache populated")
+	}
+
+	m := newTestManager(t)
+	if err := m.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
 }

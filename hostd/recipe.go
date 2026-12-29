@@ -1,20 +1,17 @@
-// Package hostd:POJUN 的特权安装助手(pojun-hostd)。
-//
-// 为什么需要它:主服务 systemd 单元带 NoNewPrivileges=true + ProtectSystem=strict
-// + CapabilityBoundingSet=CAP_NET_BIND_SERVICE,进程无法提权、/usr 只读——所以
-// 「一键安装」不可能由 Web 服务自己完成。hostd 以 root 常驻,只经一个 Unix socket
-// 接受请求,且**只认 hosttools 白名单里的工具 id**,永远不接受自由命令。
-//
-// 攻击面收敛:无 TCP 端口(仅 AF_UNIX);socket 0600/0660 且归属运行用户;每个动作
-// 都由 catalog 的固定 argv 拼出,代理地址经 URL 校验;所有执行的命令落审计日志。
+// Package hostd: ARTEX 的特权安装助手(artex-hostd)。
 package hostd
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/user"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Autumn-27/artex/hosttools"
 )
@@ -28,12 +25,23 @@ const (
 	PkgNone PkgMgr = ""
 )
 
-// DetectPkgMgr 探测本机包管理器(只认这两个;其它发行版走 GitHub/pip 配方)。
+// DetectPkgMgr 探测本机包管理器(优先查 PATH，再回退常见系统路径)。
 func DetectPkgMgr() PkgMgr {
+	if _, err := exec.LookPath("apt-get"); err == nil {
+		return PkgApt
+	}
+	if _, err := exec.LookPath("dnf"); err == nil {
+		return PkgDnf
+	}
 	for _, p := range []struct {
 		mgr  PkgMgr
 		path string
-	}{{PkgApt, "/usr/bin/apt-get"}, {PkgApt, "/usr/local/bin/apt-get"}, {PkgDnf, "/usr/bin/dnf"}} {
+	}{
+		{PkgApt, "/usr/bin/apt-get"},
+		{PkgApt, "/usr/local/bin/apt-get"},
+		{PkgDnf, "/usr/bin/dnf"},
+		{PkgDnf, "/bin/dnf"},
+	} {
 		if st, err := os.Stat(p.path); err == nil && !st.IsDir() {
 			return p.mgr
 		}
@@ -41,8 +49,7 @@ func DetectPkgMgr() PkgMgr {
 	return PkgNone
 }
 
-// ValidateProxy 校验代理地址。只允许 http/https/socks5,且必须有 host:port——
-// 因为代理串会作为 argv/env 传给 apt/子进程,必须挡住换行/空格等注入面。
+// ValidateProxy 校验代理地址。只允许 http/https/socks5,且必须有 host:port。
 func ValidateProxy(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -91,7 +98,6 @@ func aptArgv(tool hosttools.Tool, mgr PkgMgr, proxy string) ([]string, error) {
 	if pkg == "" {
 		return nil, fmt.Errorf("%s 没有适配本机包管理器的包名", tool.Name)
 	}
-	// 一个工具可能对应多个系统包（如 LibreOffice 三组件），包名字段允许空格分隔。
 	pkgs := strings.Fields(pkg)
 	if len(pkgs) == 0 {
 		return nil, fmt.Errorf("%s 没有适配本机包管理器的包名", tool.Name)
@@ -109,7 +115,7 @@ func aptArgv(tool hosttools.Tool, mgr PkgMgr, proxy string) ([]string, error) {
 	return append(argv, pkgs...), nil
 }
 
-// aptUpdateArgv apt 索引刷新(apt 源随时间失效,装之前先 update 一次)。
+// aptUpdateArgv apt 索引刷新。
 func aptUpdateArgv(mgr PkgMgr, proxy string) []string {
 	if mgr == PkgApt {
 		argv := append([]string{"apt-get"}, APTProxyArgs(proxy)...)
@@ -118,31 +124,94 @@ func aptUpdateArgv(mgr PkgMgr, proxy string) []string {
 	return []string{"dnf", "makecache"}
 }
 
+var (
+	pipBreakMu  sync.Mutex
+	pipBreakKey string
+	pipBreakVal bool
+)
+
+// pipVersionSupportsBreakSystem reports whether `pip --version` output indicates pip >= 23.0.1
+// (the version that introduced PEP 668 `--break-system-packages`).
+func pipVersionSupportsBreakSystem(verOut string) bool {
+	fields := strings.Fields(strings.TrimSpace(verOut))
+	if len(fields) < 2 || fields[0] != "pip" {
+		return false
+	}
+	parts := strings.Split(fields[1], ".")
+	var nums [3]int
+	for i := 0; i < 3 && i < len(parts); i++ {
+		seg := parts[i]
+		// Strip pre-release/dev suffixes like "1rc1" or "0dev0"
+		end := 0
+		for end < len(seg) && seg[end] >= '0' && seg[end] <= '9' {
+			end++
+		}
+		if end == 0 {
+			return false
+		}
+		n, err := strconv.Atoi(seg[:end])
+		if err != nil {
+			return false
+		}
+		nums[i] = n
+	}
+	if nums[0] != 23 {
+		return nums[0] > 23
+	}
+	if nums[1] != 0 {
+		return nums[1] > 0
+	}
+	return nums[2] >= 1
+}
+
+func pipSupportsBreakSystemPackages(pyBin string) bool {
+	if pyBin == "" {
+		pyBin = hosttools.ResolvePythonBin()
+	}
+	if pyBin == "" {
+		pyBin = "python3"
+	}
+	key := pyBin + "\x00" + os.Getenv("PATH")
+	pipBreakMu.Lock()
+	if pipBreakKey == key {
+		val := pipBreakVal
+		pipBreakMu.Unlock()
+		return val
+	}
+	pipBreakMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, pyBin, "-m", "pip", "--version").Output()
+	supported := err == nil && pipVersionSupportsBreakSystem(string(out))
+
+	pipBreakMu.Lock()
+	pipBreakKey = key
+	pipBreakVal = supported
+	pipBreakMu.Unlock()
+	return supported
+}
+
 // pipArgv 构造 pip 安装命令。
-//
-// 两种模式：
-//
-//   - **纯库**（tool.PipLibrary=true）：走 `python3 -m pip install`。pipx 装不了
-//     纯库——它会报 "No apps associated with package X ... pipx should not be
-//     used"（2026-10-22 在 Kali 上实测：gmqtt/pika/pymongo/zeep 全部这样失败）。
-//     用 --break-system-packages 是为了绕开 PEP668 的 externally-managed 限制
-//     （Debian/Ubuntu/Kali 的系统 Python 都带这个标记）。
-//
-//   - **有 CLI 入口**（默认）：优先 pipx。隔离环境不污染系统 Python，正是
-//     我们想要的；没有 pipx 就回落到 pip。
-//
-// tool.Pip 可以是**空格分隔的多个包**（中间件类工具常需一组库）。按空格拆成
-// 多个 argv 元素——不拆的话 "pika amqpstorm" 会被当成一个包名，装不上。
 func pipArgv(tool hosttools.Tool, proxy string) []string {
+	pyBin := hosttools.ResolvePythonBin()
+	if pyBin == "" {
+		pyBin = "python3"
+	}
+	return pipArgvWithOptions(tool, proxy, pyBin, pipSupportsBreakSystemPackages(pyBin))
+}
+
+func pipArgvWithOptions(tool hosttools.Tool, proxy, pyBin string, breakSystemPackages bool) []string {
 	pkgs := strings.Fields(tool.Pip)
 	if len(pkgs) == 0 {
 		pkgs = []string{tool.Name}
 	}
 	if !tool.PipLibrary {
-		if _, err := os.Stat("/usr/bin/pipx"); err == nil {
+		if pipxBin, err := exec.LookPath("pipx"); err == nil || fileExists("/usr/bin/pipx") {
+			if pipxBin == "" {
+				pipxBin = "pipx"
+			}
 			argv := []string{"pipx", "install"}
-			// root 下必须 --global：否则入口脚本落 /root/.local/bin，
-			// 服务用户 pojun 既穿不过 /root 也不在 PATH（install.sh 同款坑）。
 			if runningAsRoot() {
 				argv = append(argv, "--global")
 			}
@@ -154,27 +223,26 @@ func pipArgv(tool hosttools.Tool, proxy string) []string {
 			return append(argv, pkgs...)
 		}
 	}
-	argv := []string{"python3", "-m", "pip", "install", "--break-system-packages", "--no-cache-dir"}
+	if pyBin == "" {
+		pyBin = "python3"
+	}
+	argv := []string{pyBin, "-m", "pip", "install"}
+	if breakSystemPackages {
+		argv = append(argv, "--break-system-packages")
+	}
+	argv = append(argv, "--no-cache-dir")
 	if proxy != "" {
 		argv = append(argv, "--proxy", proxy)
 	}
 	return append(argv, pkgs...)
 }
 
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
+}
+
 // GitHubAssetURL 由资产模板拼出下载地址。tag 形如 v3.4.10,资产名里不带 v。
-//
-// 模板占位符：
-//
-//	{ver}   版本号（不带 v），如 3.4.10
-//	{verv}  版本号（带 v），如 v3.4.10
-//	{arch}  架构，amd64 / arm64（Go 的 GOARCH 写法）
-//	{arch2} 架构，x86_64 / aarch64（部分项目用这套，如 gitleaks/amass）
-//	{arch3} 架构，x86 / arm（又一套，如 chisel 的部分资产）
-//	{arch4}  架构，x64 / arm64（gitleaks 用这套）
-//	{arch5}  架构，64bit / ARM64（trivy 用这套）
-//
-// 各项目的资产命名差异很大（架构在前/后、版本带不带 v、扩展名 .zip/.tar.gz/.gz），
-// 所以模板必须能覆盖这些差异，否则「一键安装」只能对着一半项目有效。
 func GitHubAssetURL(tool hosttools.Tool, assetTmpl, tag string) string {
 	ver := strings.TrimPrefix(tag, "v")
 	asset := strings.ReplaceAll(assetTmpl, "{ver}", ver)
@@ -192,8 +260,6 @@ func GitHubAPITagURL(tool hosttools.Tool) string {
 	return fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", tool.Repo)
 }
 
-// runningAsRoot 判断当前宿主进程是否 root。hostd 由 systemd 以 root 启动；
-// 非 root 时 pipx 不加 --global（保持用户级安装语义）。
 func runningAsRoot() bool {
 	u, err := user.Current()
 	return err == nil && u.Uid == "0"
