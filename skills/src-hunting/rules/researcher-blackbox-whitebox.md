@@ -1,49 +1,37 @@
-# Playwright Browser MCP — Always Prefer for Browser Work
+# 研究者模式：黑盒 / 白盒切换
 
-This rule applies to **every session**. The official Claude Code browser-control MCP is **Playwright MCP** (`@playwright/mcp`), configured globally as the Grok MCP server named `playwright`.
+> 默认白盒审计按 Phase 0–6 推进；黑盒 SRC 实战节奏与全类型矩阵认 `dig-scope-workflow.md` + `src-value-hunting.md`，落不落与版式认 `vuln-report-format.md`。
 
-## Mandatory tool routing
+---
 
-Whenever the user asks to do any of the following, **do not** use shell/`npx playwright` scripts, raw Chrome CDP hacks, or built-in `web_fetch`/`open_page` as a substitute for interactive control:
+## 1. 模式判断
 
-- open / control a real browser
-- click, type, scroll, fill forms, submit
-- take page snapshots / screenshots of a live UI
-- verify UI after code changes
-- navigate multi-step web flows
-- extract content that needs JS rendering or authenticated pages
-- generate PDF from a page
-- run browser-based QA / smoke checks
+- **白盒 / 源码审计**：给定源码仓库、反编译产物或本地项目目录 → 走 §3（Phase 0–6）。
+- **黑盒 SRC / 众测**：给定域名、URL 或集团范围 → 走 §6 与 `dig-scope-workflow.md`。
+- **混合（灰盒）**：既有前端源码/sourcemap（`js_audit`）或接口契约（`api_contract`），又有在线目标 → 白盒定位 Sink/权限检查点，黑盒验证可利用性与危害。
 
-**Always:**
+---
 
-1. Call `search_tool` with query like `playwright browser navigate snapshot click` (or the needed action) first.
-2. Call the discovered tools via `use_tool` with fully-qualified names such as `playwright__browser_navigate`, `playwright__browser_snapshot`, `playwright__browser_click`, etc.
-3. Prefer **accessibility snapshots** over screenshots when understanding page structure; use vision/screenshot tools when visual verification is required.
-4. Keep the browser session open across multi-step tasks; do not relaunch unnecessarily.
+## 2. 核心原则
 
-## When NOT to use Playwright MCP
+- **先理解再测试**：先搞清业务边界、身份模型与数据流，再构造针对性验证请求。
+- **以证据为准**：区分「理论代码风险」与「可复现利用」，未经实证的猜想不写成已确认漏洞。
+- **安全研究语境**：所有测试严格在 `task_scope` / `ProgramProfile` / RoE 授权范围内执行。
 
-- Pure static HTTP fetch of a public URL with no interaction → built-in `web_fetch` / `web_search` is fine.
-- Local file edits, git, terminal, code analysis → built-in tools only.
-- The `playwright` MCP server is disabled or `search_tool` returns no playwright tools → report that clearly and fall back.
+---
 
-## Auto-invocation checklist
+## 3. 白盒审计流程（Phase 0–6）
 
-Before answering browser-related requests with only text or shell:
+### Phase 0：攻击面测绘与优先级排序
 
-- [ ] Did I `search_tool` for playwright?
-- [ ] Did I use `playwright__*` tools for actual control?
-- [ ] Did I avoid inventing bash one-liners to drive the browser?
+先通览目录结构、路由注册、鉴权中间件与配置文件，按以下优先级切入审计：
 
-If any checkbox fails and the task needs a real browser, **stop and call the MCP**.
-
-## Session expectation
-
-Playwright MCP 常驻于 Claude Code（playwright 插件 MCP，工具前缀 `mcp__plugin_playwright_playwright__`）。Treat it as a first-class tool path, not an optional plugin the user must re-enable each time.
-） | 不可信输入最密集 |
-| 3 | 历史 CVE 相邻代码（读修复 commit → 同模块） | 同类错误会重复 |
-| 4 | 新功能 / 新 API | 测试不充分 |
+| 优先级 | 位置 | 原因 |
+|---|---|---|
+| 1 | 鉴权中间件 / 路由装饰器 / 未登录放行白名单 | 一旦漏配或解析偏差，直接影响整片接口（BFLA/未授权） |
+| 2 | 文件上传/下载、URL 抓取、模板渲染、反序列化、命令/SQL 拼接入口 | 不可信输入最密集，最易直接出 RCE/SSRF/SQLi |
+| 3 | 历史 CVE 相邻代码（读修复 commit → 同模块） | 同类错误会重复，且修补往往只堵了单入口 |
+| 4 | 新功能 / 新 API / 灰度或内部调试接口 | 测试不充分，常缺统一鉴权或参数校验 |
 
 ### Phase 1：建立心智模型（不要跳过）
 
@@ -160,7 +148,7 @@ PoC：
 | SSRF | 内网、云元数据、协议、DNS Rebinding |
 | RCE | 反序列化、命令/代码注入、文件包含 |
 | 文件 | 读写删、路径穿越（别停在能传能下，跟业务越权/可执行链） |
-| 前端 | XSS、CSRF、postMessage（CORS 不挖） |
+| 前端 | XSS、CSRF、postMessage（CORS 坚持链式利用优先，见 `cors-vuln-report-priority.md`） |
 | 逻辑 | 支付、竞态、流程绕过（滑块/试密没进号转认证链） |
 | 信息泄露 | 源码/配置/敏感接口/错误信息（跟完整账密/跨主体） |
 
@@ -219,28 +207,17 @@ PoC：
 
 ---
 
-## 9. 用户环境（GitHub 推送）
+## 9. 出口代理配置（按平台环境参数化）
 
-| 项 | 值 |
-|----|-----|
-| 代理 | Clash Verge |
-| 端口 | 7897 |
-| GitHub 用户 | wj-wyt |
+如需通过平台出口代理访问外部仓库或目标，优先使用运行时注入的 `${EGRESS_PROXY}` / `HTTP_PROXY` / `HTTPS_PROXY` 环境变量，不在文档或脚本中写死本机固定代理端口或个人账号：
 
 ```bash
-export https_proxy=http://127.0.0.1:7897
-export http_proxy=http://127.0.0.1:7897
-git push -u origin master
+# 仅在平台配置了 $EGRESS_PROXY 时启用
+if [ -n "${EGRESS_PROXY:-}" ]; then
+  export https_proxy="$EGRESS_PROXY"
+  export http_proxy="$EGRESS_PROXY"
+fi
 ```
-
-或：
-
-```bash
-git config --global http.proxy http://127.0.0.1:7897
-git config --global https.proxy http://127.0.0.1:7897
-```
-
-`Could not resolve host: github.com` → 先开代理再推。
 
 ---
 

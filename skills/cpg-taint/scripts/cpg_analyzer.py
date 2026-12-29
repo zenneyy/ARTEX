@@ -119,6 +119,46 @@ class TaintPath:
             "is_sanitized": self.sanitized
         }
 
+def _strip_comments_and_strings_for_braces(line: str, in_block_comment: bool) -> tuple[str, bool, bool]:
+    """Returns (brace_only_code, is_pure_comment, next_in_block_comment)."""
+    out = []
+    i = 0
+    n = len(line)
+    in_q = ""
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_q:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_q:
+                in_q = ""
+            i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "/":
+            break
+        if ch in ('"', "'", "`"):
+            in_q = ch
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    code = "".join(out)
+    return code, (not code.strip()), in_block_comment
+
+
 def analyze_file(file_path, lang):
     cfg = TAINT_CONFIG.get(lang)
     if not cfg:
@@ -131,13 +171,17 @@ def analyze_file(file_path, lang):
         return []
 
     paths = []
-    active_taints = {}  # var_name -> (line_num, line_text, is_sanitized_in_scope)
+    active_taints = {}  # var_name -> (line_num, line_text, is_sanitized_in_scope, san_depth)
     scope_depth = 0
     scope_vars: list[set] = [set()]
 
     source_regexes = [re.compile(s) for s in cfg["sources"]]
     sanitizer_regexes = [re.compile(s) for s in cfg["sanitizers"]]
-    assign_stmt_re = re.compile(r"^\s*(?:const|let|var|char\s*\*|int|auto|val|mut\s+)*([a-zA-Z_$][a-zA-Z0-9_$.]*)\s*(?::=|=)(?!=)\s*(.+)")
+    assign_stmt_re = re.compile(
+        r"^\s*(?:(?:const|let|var|auto|val|mut|final|static|unsigned|signed|struct)\s+)*"
+        r"(?:(?:[A-Za-z_][A-Za-z0-9_<>\[\]:.]*(?:\s*\*+\s*|\s+))+)"
+        r"?([a-zA-Z_$][a-zA-Z0-9_$.]*)\s*(?::=|=)(?!=)\s*(.+)"
+    )
 
     def _clear_scope_vars(level_set: set):
         for v in level_set:
@@ -149,11 +193,15 @@ def analyze_file(file_path, lang):
                 active_taints[tv] = (sline, stext, False, san_depth)
 
     indent_stack: list[int] = [0]
+    in_block_comment = False
     for line_idx, line in enumerate(lines, 1):
         stripped = line.strip()
-        if not stripped or stripped.startswith("//") or stripped.startswith("#"):
+        if not stripped:
             continue
         if lang == "python":
+            if stripped.startswith("#"):
+                continue
+            code_part = line
             cur_indent = len(line) - len(line.lstrip(" \t"))
             while len(indent_stack) > 1 and cur_indent < indent_stack[-1]:
                 indent_stack.pop()
@@ -164,32 +212,56 @@ def analyze_file(file_path, lang):
                 indent_stack.append(cur_indent)
                 scope_depth = len(indent_stack) - 1
                 scope_vars.append(set())
-        opens = line.count("{")
-        closes = line.count("}")
-        if opens > closes:
-            for _ in range(opens - closes):
-                scope_depth += 1
-                scope_vars.append(set())
+            opens = closes = 0
+            leading_closes = trailing_opens = 0
+        else:
+            if stripped.startswith("#"):
+                continue
+            code_part, pure_comment, in_block_comment = _strip_comments_and_strings_for_braces(line, in_block_comment)
+            if pure_comment:
+                continue
+            # Handle '} else {' cleanly: process closing braces BEFORE opening braces on the same line
+            # so if-branch sanitization/locals cannot bleed into else-branch.
+            brace_seq = [ch for ch in code_part if ch in ("{", "}")]
+            leading_closes = 0
+            while leading_closes < len(brace_seq) and brace_seq[leading_closes] == "}":
+                leading_closes += 1
+            for _ in range(leading_closes):
+                if len(scope_vars) > 1:
+                    _clear_scope_vars(scope_vars.pop())
+                    scope_depth = max(0, scope_depth - 1)
+            rem_seq = brace_seq[leading_closes:]
+            rem_opens = rem_seq.count("{")
+            rem_closes = rem_seq.count("}")
+            if rem_opens > rem_closes:
+                for _ in range(rem_opens - rem_closes):
+                    scope_depth += 1
+                    scope_vars.append(set())
+            trailing_closes = max(0, rem_closes - rem_opens)
+            opens = rem_opens
+            closes = rem_closes
 
         # Check block-level overwrite / field-alias / sanitization tracking
-        am = assign_stmt_re.match(line)
+        am = assign_stmt_re.match(code_part)
         lhs_var = am.group(1).strip() if am else ""
         rhs_expr = am.group(2).strip() if am else ""
 
-        src_hit = any(s_re.search(line) for s_re in source_regexes)
-        line_sanitized = any(san_re.search(line) for san_re in sanitizer_regexes)
+        src_hit = any(s_re.search(code_part) for s_re in source_regexes)
+        line_sanitized = any(san_re.search(code_part) for san_re in sanitizer_regexes)
 
         if src_hit:
             tname = lhs_var or "<direct_input>"
             if tname == "<direct_input>" and lang == "c":
-                buf_m = re.search(r"\b(?:read|recv|recvfrom|readlink)\s*\(\s*[^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)", line)
+                buf_m = re.search(r"\b(?:read|recv|recvfrom|readlink)\s*\(\s*[^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)", code_part)
                 if not buf_m:
-                    buf_m = re.search(r"\b(?:fgets|gets)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)", line)
+                    buf_m = re.search(r"\b(?:fgets|gets)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)", code_part)
                 if buf_m:
                     tname = buf_m.group(1)
             if tname != "<direct_input>":
+                is_new_var = tname not in active_taints
                 active_taints[tname] = (line_idx, line, line_sanitized, scope_depth)
-                scope_vars[-1].add(tname)
+                if is_new_var:
+                    scope_vars[-1].add(tname)
         elif lhs_var:
             propagated_from = None
             for tv, tmeta in active_taints.items():
@@ -201,21 +273,26 @@ def analyze_file(file_path, lang):
             if propagated_from is not None:
                 _, (sline, stext, prior_san, prior_depth) = propagated_from
                 is_san = prior_san or line_sanitized
+                is_new_var = lhs_var not in active_taints
                 active_taints[lhs_var] = (sline, stext, is_san, scope_depth if line_sanitized else prior_depth)
-                scope_vars[-1].add(lhs_var)
+                if is_new_var:
+                    scope_vars[-1].add(lhs_var)
+            elif lhs_var in active_taints and line_sanitized and re.search(r"\b" + re.escape(lhs_var) + r"\b", rhs_expr):
+                sline, stext, _, _ = active_taints[lhs_var]
+                active_taints[lhs_var] = (sline, stext, True, scope_depth)
             else:
                 active_taints.pop(lhs_var, None)
 
         # Upstream path-sensitive sanitizer call without assignment marks matching var at current scope depth
         if not src_hit and line_sanitized:
             for tv, (sline, stext, _, _) in list(active_taints.items()):
-                if tv != "<direct_input>" and re.search(r"\b" + re.escape(tv) + r"\b", line):
+                if tv != "<direct_input>" and re.search(r"\b" + re.escape(tv) + r"\b", code_part):
                     active_taints[tv] = (sline, stext, True, scope_depth)
 
         # Check for Sinks
         for sink_class, sink_patterns in cfg["sinks"].items():
             for sink_pat in sink_patterns:
-                if re.search(sink_pat, line):
+                if re.search(sink_pat, code_part):
                     if src_hit and not lhs_var and not line_sanitized:
                         paths.append(TaintPath(
                             file_path=os.path.abspath(file_path),
@@ -228,7 +305,7 @@ def analyze_file(file_path, lang):
                             sanitized=False
                         ))
                     for var, (src_line, src_text, is_san, _) in active_taints.items():
-                        if var != "<direct_input>" and re.search(r"\b" + re.escape(var) + r"(?:\.[A-Za-z0-9_]+)?\b", line):
+                        if var != "<direct_input>" and re.search(r"\b" + re.escape(var) + r"(?:\.[A-Za-z0-9_]+)?\b", code_part):
                             sanitized = is_san or line_sanitized
                             paths.append(TaintPath(
                                 file_path=os.path.abspath(file_path),
@@ -241,8 +318,8 @@ def analyze_file(file_path, lang):
                                 sanitized=sanitized
                             ))
 
-        if closes > opens:
-            for _ in range(closes - opens):
+        if lang != "python" and trailing_closes > 0:
+            for _ in range(trailing_closes):
                 if len(scope_vars) > 1:
                     _clear_scope_vars(scope_vars.pop())
                     scope_depth = max(0, scope_depth - 1)
@@ -251,17 +328,17 @@ def analyze_file(file_path, lang):
 
 def detect_language(ext):
     ext = ext.lower()
-    if ext in [".c", ".h", ".cpp", ".cc", ".cxx"]:
+    if ext in [".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"]:
         return "c"
     elif ext in [".py"]:
         return "python"
-    elif ext in [".js", ".ts", ".jsx", ".tsx"]:
+    elif ext in [".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs"]:
         return "javascript"
     elif ext in [".go"]:
         return "go"
     elif ext in [".rs"]:
         return "rust"
-    elif ext in [".java", ".kt"]:
+    elif ext in [".java", ".kt", ".kts"]:
         return "java"
     elif ext in [".php"]:
         return "php"
@@ -323,7 +400,7 @@ def _cpg_ast_scan(target_path: str, is_dir: bool = False) -> tuple[list[dict], s
 
 def main():
     parser = argparse.ArgumentParser(description="Code Property Graph & Semantic Taint Analyzer")
-    parser.add_argument("--dir", required=True, help="Target codebase directory to scan")
+    parser.add_argument("--dir", required=False, default="", help="Target codebase directory to scan")
     parser.add_argument("--file", help="Single source file to analyze")
 
     args = parser.parse_args()
@@ -336,14 +413,17 @@ def main():
             sys.exit(1)
         cpg_paths, engine_label = _cpg_ast_scan(args.file, is_dir=False)
         local_paths = [p.to_dict() for p in analyze_file(args.file, lang)]
-    else:
+    elif args.dir:
         cpg_paths, engine_label = _cpg_ast_scan(args.dir, is_dir=True)
         local_paths = scan_directory(args.dir)
+    else:
+        print(json.dumps({"error": "Either --dir or --file must be provided"}))
+        sys.exit(1)
 
-    seen_keys = {(p["file"], p["sink_line"], p["sink_class"]) for p in local_paths}
+    seen_keys = {(p["file"], p["sink_line"], p["sink_class"], p["source_line"], p["tainted_var"]) for p in local_paths}
     taint_paths = list(local_paths)
     for cp in cpg_paths:
-        ckey = (cp["file"], cp["sink_line"], cp["sink_class"])
+        ckey = (cp["file"], cp["sink_line"], cp["sink_class"], cp["source_line"], cp["tainted_var"])
         if ckey not in seen_keys:
             seen_keys.add(ckey)
             taint_paths.append(cp)

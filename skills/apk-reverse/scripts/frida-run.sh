@@ -10,7 +10,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KALI_BOOTSTRAP="$(cd "$SCRIPT_DIR/../../../kali/scripts" 2>/dev/null && pwd)/bootstrap-reverse.sh"
+KALI_BOOTSTRAP=""
+if [[ -d "$SCRIPT_DIR/../../../kali/scripts" ]]; then
+    KALI_BOOTSTRAP="$(cd "$SCRIPT_DIR/../../../kali/scripts" && pwd)/bootstrap-reverse.sh"
+fi
 
 # ─── 参数 ──────────────────────────────────────────────────────────────────────────
 
@@ -24,19 +27,26 @@ PAUSE=false
 LIST_DEVICES=false
 LIST_PROCESSES=false
 
+need_val() {
+    if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "ERR: 选项 $1 需要参数" >&2
+        exit 2
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --package|-p) PACKAGE="$2"; shift 2 ;;
-        --process) PROCESS="$2"; shift 2 ;;
-        --remote|-H) REMOTE_HOST="$2"; shift 2 ;;
-        --script|-l) SCRIPT_PATH="$2"; shift 2 ;;
+        --package|-p) need_val "$@"; PACKAGE="$2"; shift 2 ;;
+        --process) need_val "$@"; PROCESS="$2"; shift 2 ;;
+        --remote|-H) need_val "$@"; REMOTE_HOST="$2"; shift 2 ;;
+        --script|-l) need_val "$@"; SCRIPT_PATH="$2"; shift 2 ;;
         --usb|-U) USB=true; shift ;;
         --spawn|-f) SPAWN=true; shift ;;
         --pause) PAUSE=true; shift ;;
         --list-devices) LIST_DEVICES=true; shift ;;
         --list-processes) LIST_PROCESSES=true; shift ;;
-        -*) echo "未知选项: $1"; exit 1 ;;
-        *) echo "未知参数: $1"; exit 1 ;;
+        -*) echo "未知选项: $1" >&2; exit 1 ;;
+        *) echo "未知参数: $1" >&2; exit 1 ;;
     esac
 done
 

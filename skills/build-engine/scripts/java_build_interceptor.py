@@ -13,15 +13,46 @@ import argparse
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+_SKIP_DIRS = {".git", "node_modules", "target", "build", ".gradle", "__pycache__"}
+
 # Java method declaration pattern: public [static] [final] ReturnType methodName(args) [throws ...] {
 JAVA_METHOD_PATTERN = re.compile(
     r'(?P<mods>(?:(?:public|protected|private|static|final|synchronized|abstract|native)\s+)*)'
-    r'(?P<ret>[a-zA-Z0-9_<>[\]]+)\s+'
+    r'(?P<ret>[a-zA-Z_?][a-zA-Z0-9_.<>\[\],\s?]*?)\s+'
     r'(?P<name>[a-zA-Z_][a-zA-Z0-9_]*)\s*'
     r'\((?P<params>[^)]*)\)\s*'
-    r'(?:throws\s+[a-zA-Z0-9_,\s]+)?\s*\{',
+    r'(?:throws\s+[a-zA-Z0-9_.,\s]+)?\s*\{',
     re.MULTILINE
 )
+
+
+def _split_top_level_params(params_str: str) -> list:
+    parts, cur, depth_p, depth_t, depth_b = [], [], 0, 0, 0
+    for ch in params_str:
+        if ch == '(':
+            depth_p += 1
+        elif ch == ')':
+            depth_p = max(0, depth_p - 1)
+        elif ch == '<':
+            depth_t += 1
+        elif ch == '>':
+            depth_t = max(0, depth_t - 1)
+        elif ch == '[':
+            depth_b += 1
+        elif ch == ']':
+            depth_b = max(0, depth_b - 1)
+        elif ch == ',' and depth_p == 0 and depth_t == 0 and depth_b == 0:
+            tok = "".join(cur).strip()
+            if tok:
+                parts.append(tok)
+            cur = []
+            continue
+        cur.append(ch)
+    if cur:
+        tok = "".join(cur).strip()
+        if tok:
+            parts.append(tok)
+    return parts
 
 def strip_ns(tag: str) -> str:
     """Strips XML namespace from tag."""
@@ -74,6 +105,7 @@ class JavaProjectInterceptor:
         dependencies = []
         modules = []
 
+        parse_errors = []
         try:
             tree = ET.parse(pom_path)
             root = tree.getroot()
@@ -104,7 +136,7 @@ class JavaProjectInterceptor:
                         if dep_info:
                             dependencies.append(dep_info)
         except Exception as e:
-            pass
+            parse_errors.append(f"pom.xml parse error: {e}")
 
         src_dirs = []
         for mod_dir in modules:
@@ -121,14 +153,28 @@ class JavaProjectInterceptor:
 
         target_classes = os.path.join(self.project_dir, "target", "classes")
         target_test_classes = os.path.join(self.project_dir, "target", "test-classes")
-        target_deps = os.path.join(self.project_dir, "target", "dependency", "*")
+        target_deps_dir = os.path.join(self.project_dir, "target", "dependency")
+        lib_dir = os.path.join(self.project_dir, "lib")
         sep = ":" if os.name != "nt" else ";"
-        cp_items = [target_classes, target_test_classes, target_deps]
+        cp_items = [target_classes, target_test_classes]
+        if os.path.isdir(target_deps_dir):
+            cp_items.append(os.path.join(target_deps_dir, "*"))
+        if os.path.isdir(lib_dir):
+            cp_items.append(os.path.join(lib_dir, "*"))
+        m2_repo = os.path.join(os.path.expanduser("~"), ".m2", "repository")
+        for dep in dependencies:
+            gid = dep.get("groupId", "")
+            aid = dep.get("artifactId", "")
+            ver = dep.get("version", "")
+            if gid and aid and ver and not ver.startswith("${"):
+                jar_cand = os.path.join(m2_repo, *gid.split("."), aid, ver, f"{aid}-{ver}.jar")
+                if os.path.isfile(jar_cand):
+                    cp_items.append(jar_cand)
         for mod_dir in modules:
             cp_items.append(os.path.join(mod_dir, "target", "classes"))
         classpath = sep.join(cp_items)
 
-        return {
+        res = {
             "status": "success",
             "build_tool": "maven",
             "project_dir": self.project_dir,
@@ -143,6 +189,9 @@ class JavaProjectInterceptor:
             "dependencies": dependencies,
             "build_cmd": "mvn clean package -DskipTests"
         }
+        if parse_errors:
+            res["parse_warnings"] = parse_errors
+        return res
 
     def _parse_gradle(self) -> dict:
         gradle_path = os.path.join(self.project_dir, "build.gradle")
@@ -150,12 +199,15 @@ class JavaProjectInterceptor:
             gradle_path = os.path.join(self.project_dir, "build.gradle.kts")
 
         dependencies = []
+        parse_errors = []
         if os.path.exists(gradle_path):
             try:
                 with open(gradle_path, "r", encoding="utf-8", errors="replace") as f:
                     content = f.read()
-                    # Match implementation 'group:artifact:version'
-                    dep_pattern = re.compile(r'(?:implementation|api|compileOnly|testImplementation)\s+[\'"]([^\'"]+)[\'"]')
+                    # Match Groovy ('g:a:v') and Kotlin DSL ("g:a:v") implementation/api/compileOnly/runtimeOnly/testImplementation
+                    dep_pattern = re.compile(
+                        r'(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\s*\(?\s*[\'"]([^\'"]+)[\'"]\s*\)?'
+                    )
                     for m in dep_pattern.finditer(content):
                         dep_str = m.group(1)
                         parts = dep_str.split(':')
@@ -165,8 +217,18 @@ class JavaProjectInterceptor:
                                 "artifactId": parts[1],
                                 "version": parts[2] if len(parts) > 2 else "latest"
                             })
-            except Exception:
-                pass
+                    # Match named Gradle map syntax: group = "...", name = "...", version = "..."
+                    kv_pat = re.compile(
+                        r'(?:implementation|api|compileOnly|runtimeOnly)\s*\([^)]*group\s*[:=]\s*[\'"]([^\'"]+)[\'"][^)]*name\s*[:=]\s*[\'"]([^\'"]+)[\'"](?:[^)]*version\s*[:=]\s*[\'"]([^\'"]+)[\'"])?[^)]*\)'
+                    )
+                    for km in kv_pat.finditer(content):
+                        dependencies.append({
+                            "groupId": km.group(1),
+                            "artifactId": km.group(2),
+                            "version": km.group(3) or "latest",
+                        })
+            except Exception as e:
+                parse_errors.append(f"gradle parse error: {e}")
 
         src_dir = os.path.join(self.project_dir, "src", "main", "java")
         if not os.path.exists(src_dir):
@@ -177,7 +239,7 @@ class JavaProjectInterceptor:
         sep = ":" if os.name != "nt" else ";"
         classpath = sep.join([build_classes, build_libs])
 
-        return {
+        res = {
             "status": "success",
             "build_tool": "gradle",
             "project_dir": self.project_dir,
@@ -187,6 +249,9 @@ class JavaProjectInterceptor:
             "dependencies": dependencies,
             "build_cmd": "./gradlew build -x test"
         }
+        if parse_errors:
+            res["parse_warnings"] = parse_errors
+        return res
 
     def _parse_raw_javac(self) -> dict:
         src_dirs = []
@@ -211,13 +276,14 @@ class JavaProjectInterceptor:
         }
 
     def _discover_entrypoints(self, source_dirs: list) -> list:
-        """Finds candidate public classes and methods in source dirs."""
+        """Finds candidate public classes and methods in source dirs (including multi-class files)."""
         entrypoints = []
         pkg_pattern = re.compile(r'^\s*package\s+(?P<pkg>[a-zA-Z0-9_.]+)\s*;', re.MULTILINE)
-        class_pattern = re.compile(r'public\s+(?:final\s+|abstract\s+)?class\s+(?P<cls>[a-zA-Z0-9_]+)')
+        class_pattern = re.compile(r'(?:public\s+)?(?:final\s+|abstract\s+|static\s+)*class\s+(?P<cls>[a-zA-Z0-9_]+)')
 
         for s_dir in source_dirs:
-            for root, _, files in os.walk(s_dir):
+            for root, dirnames, files in os.walk(s_dir):
+                dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
                 for f in files:
                     if f.endswith(".java"):
                         f_path = os.path.join(root, f)
@@ -228,13 +294,11 @@ class JavaProjectInterceptor:
                             pkg_match = pkg_pattern.search(content)
                             pkg = pkg_match.group('pkg') if pkg_match else ""
 
-                            cls_match = class_pattern.search(content)
-                            if not cls_match:
+                            class_spans = [(cm.start(), cm.group('cls')) for cm in class_pattern.finditer(content)]
+                            if not class_spans:
                                 continue
-                            cls_name = cls_match.group('cls')
-                            fqcn = f"{pkg}.{cls_name}" if pkg else cls_name
 
-                            # Extract public methods
+                            # Extract public methods, associating each with nearest enclosing class declaration
                             for m in JAVA_METHOD_PATTERN.finditer(content):
                                 mods = m.group('mods').strip()
                                 if "public" not in mods:
@@ -243,6 +307,14 @@ class JavaProjectInterceptor:
                                 m_name = m.group('name').strip()
                                 params_str = m.group('params').strip()
                                 is_static = "static" in mods
+
+                                cls_name = class_spans[0][1]
+                                for cpos, cname in class_spans:
+                                    if cpos <= m.start():
+                                        cls_name = cname
+                                    else:
+                                        break
+                                fqcn = f"{pkg}.{cls_name}" if pkg else cls_name
 
                                 # Ignore constructor methods and common object methods
                                 if m_name == cls_name or m_name in ["equals", "hashCode", "toString"]:
@@ -273,7 +345,7 @@ class JavaProjectInterceptor:
         if not params_str:
             return []
         params = []
-        for part in params_str.split(','):
+        for part in _split_top_level_params(params_str):
             part = part.strip()
             if not part:
                 continue

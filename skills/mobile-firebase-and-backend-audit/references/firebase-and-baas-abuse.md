@@ -11,7 +11,7 @@
    - Read-only check: `GET https://<db>.firebaseio.com/.json?shallow=true` (returns top-level keys only without pulling gigabytes!).
    - Also check sub-paths discovered in APK (`users.json?limitToFirst=1`, `config.json`, `admins.json`).
    - **Authenticated bypass**: Register User A (`identitytoolkit.googleapis.com/v1/accounts:signUp?key=<apiKey>` if open signup allowed in scope!) and test whether any authenticated token (`auth!=null`) can read OTHER users' PII trees!
-   - **Write check**: ONLY write `.write` test inside dedicated sandbox/authorized rules, e.g., non-destructive harmless key write ONLY when permitted by test scope; otherwise verify read/open signup privilege + report security rule defect clearly.
+   - **Write check**: Align `.write` / write-rule checks with `exploitation_mode` and `task_scope` (`non_destructive` verifies rule misconfiguration via read-only / preflight probes or skips destructive mutations; when `task_scope` and `exploitation_mode` authorize write verification, write a harmless unique canary key, read it back, and delete/restore it immediately).
 2. **Cloud Firestore (`firestore.googleapis.com`)**:
    - Query `GET https://firestore.googleapis.com/v1/projects/<proj>/databases/(default)/documents/<collection>?pageSize=1` with anonymous or User A Bearer token for every collection referenced in DEX/JS!
 3. **Firebase Storage (`firebasestorage.googleapis.com`)**:

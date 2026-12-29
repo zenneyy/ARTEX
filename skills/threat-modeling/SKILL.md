@@ -3,7 +3,7 @@ name: threat-modeling
 description: 任务早期威胁建模方法论。当需要从资产/信任边界/攻击面/滥用场景推导测试优先级，或规划者要判断先打哪里、哪些风险值得投入时调用。
 tags:
   cwe: [CWE-1053, CWE-693]
-  attack: [TA0043, TA0001]
+  attack: [T1595, T1190]
   class: [threat-modeling, planning, architecture, abuse-case, prioritization]
 ---
 
@@ -109,13 +109,13 @@ tags:
 - 优先级只看影响，不看证据成本，导致任务卡在高成本方向；
 - 把假设写成结论：未验证的场景只能写 fact（inferred），不能 report_finding。
 
-## 7. 参考
+## 6. 参考
 
 - `references/worksheet.md`：可填写的资产/边界/滥用场景/优先级表。
 - 相关 skill：`attack-surface-recon`（资产）、`vuln-hunting`（漏洞）、
   `api-security-testing`（接口）、`payment-security`（支付）、`business-fraud-testing`（业务滥用）。
 
-## 8. ARTEX 可执行工具路由（Closed-Loop Binding）
+## 7. ARTEX 可执行工具路由（Closed-Loop Binding）
 
 - **全量态势与情报对齐**：建模前除 `graph_overview`、`list_assets`、`list_untested_assets` 外，同时调用 `blackboard_get_state`、`resolve_exploit_chains`、`search_recent_critical`（CVE/KEV/EPSS 高危情报匹配）与 `hexstrike_status` 掌握已获原语与可用工具面。
 - **边界实测派发**：按信任边界派发对应意图：`api_contract`/`api_ingest_surface`（API 依赖图）、`web_test_auth_matrix`（多角色越权）、`business_invariant_fuzz` / `payment_security_audit`（业务/支付状态机）、`llm_app_audit`（AI/Agent 提示注入）、`cloud_audit_surface` / `k8s_surface_audit`（云与容器边界）。

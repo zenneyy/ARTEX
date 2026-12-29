@@ -1,12 +1,15 @@
 ---
 name: playwright-cli
-description: Automate browser interactions, test web pages and work with Playwright tests.
-allowed-tools: Bash(playwright-cli:*) Bash(npx:*) Bash(npm:*)
+description: "Automate browser interactions, test web pages and work with Playwright tests."
 tags:
-  class: [browser-automation, helper]
+  cwe: [CWE-79, CWE-352, CWE-601, CWE-284]
+  attack: [T1189, T1190, T1539]
+  class: [browser-automation, web, helper]
 ---
 
 # Browser Automation with playwright-cli
+
+> **ARTEX Tooling Alignment**: For ARTEX SPA crawling, state-graph discovery, and interactive human login/anti-bot clearance, prefer ARTEX native browser tools (`web_crawl_spa`, `web_crawl_state_graph`, `request_human_browser_clearance`). Use `playwright-cli` when you need direct CLI step-by-step browser scripting, tracing, or attaching to an explicit CDP endpoint.
 
 ## Quick start
 
@@ -235,8 +238,8 @@ playwright-cli attach --extension=chrome
 playwright-cli attach --cdp=chrome
 playwright-cli attach --cdp=msedge
 
-# Connect to a running browser via CDP endpoint
-playwright-cli attach --cdp=http://localhost:9222
+# Connect to a running browser via CDP endpoint (override via ARTEX_CDP_ENDPOINT)
+playwright-cli attach --cdp="${ARTEX_CDP_ENDPOINT:-http://localhost:9222}"
 
 # Start with config file
 playwright-cli open --config=my-config.json

@@ -2,6 +2,8 @@
 name: reporting
 description: Production-grade vulnerability export, standards-compliant OASIS SARIF v2.1.0 reporting, CVSS v3.1 scoring, and DARPA AIxCC audit bundle packaging.
 tags:
+  cwe: [CWE-200, CWE-787, CWE-89, CWE-79, CWE-639]
+  attack: [T1190, T1203]
   class: [reporting, sarif, cvss, aixcc, audit]
 ---
 
@@ -16,16 +18,7 @@ The `reporting` skill provides production-grade vulnerability export, standards-
 
 ### 1. OASIS SARIF 2.1.0 Exporter (`sarif_exporter.py`)
 - **Schema Compliance:** Strict adherence to OASIS SARIF v2.1.0 (`https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json`).
-- **Comprehensive Rules Taxonomy:**
-  - `ARTEX-CWE-787`: Out-of-bounds Write / Memory Corruption
-  - `ARTEX-CWE-416`: Use After Free (UAF)
-  - `ARTEX-CWE-122`: Heap-based Buffer Overflow
-  - `ARTEX-CWE-89`: SQL Injection (SQLi)
-  - `ARTEX-CWE-78`: OS Command Injection
-  - `ARTEX-CWE-639`: Authorization Bypass Through User-Controlled Key (IDOR / BOLA)
-  - `ARTEX-CWE-362`: Concurrent Execution using Shared Resource with Improper Synchronization (Race Condition)
-  - `ARTEX-CWE-918`: Server-Side Request Forgery (SSRF)
-  - `ARTEX-CWE-200`: Information Exposure / Memory Leak
+- **Comprehensive Rules Taxonomy:** Covers binary memory corruption (`CWE-787`, `CWE-416`, `CWE-122`, `CWE-125`, `CWE-190`), Web/API (`CWE-89`, `CWE-78`, `CWE-79`, `CWE-94`, `CWE-639`, `CWE-362`, `CWE-918`, `CWE-22`, `CWE-502`, `CWE-611`, `CWE-1336`, `CWE-601`, `CWE-287`), and caller-supplied `cwe` overrides without forcing unrelated classes into `CWE-787`.
 - **Advanced SARIF Features:**
   - Multi-hop `codeFlows`: Encodes end-to-end source-to-sink taint flows with line-by-line thread steps.
   - Automated `fixes`: Embeds synthesized unified AST patches directly into findings for one-click IDE or CI/CD application.

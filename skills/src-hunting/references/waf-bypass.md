@@ -232,7 +232,7 @@ Payload blocked by WAF?
 │   ├── SQL: comments (/**/), alternative functions, hex literals
 │   ├── XSS: alternative tags/events, JS template literals
 │   ├── RCE: wildcard abuse, string concatenation, variable expansion
-│   └── Check WAF_PRODUCT_MATRIX.md for vendor-specific mutations
+│   └── Check [附件：WAF_PRODUCT_MATRIX](#附件waf_product_matrix) for vendor-specific mutations
 │
 ├── Try IP-source bypass
 │   ├── X-Forwarded-For / True-Client-IP spoofing
@@ -278,12 +278,12 @@ Payload blocked by WAF?
 
 ## 1. Cloudflare WAF
 
-### Detection
+### Cloudflare Detection
 
 - `cf-ray` header, `Server: cloudflare`, block page references "Cloudflare"
 - Cookie: `__cfduid`, `__cf_bm`
 
-### Known Bypass Techniques
+### Cloudflare Known Bypass Techniques
 
 | Category | Technique |
 |---|---|
@@ -305,12 +305,12 @@ Payload blocked by WAF?
 
 ## 2. AWS WAF
 
-### Detection
+### AWS WAF Detection
 
 - `x-amzn-requestid` header, runs in front of ALB/CloudFront/API Gateway
 - Block response often returns 403 with JSON body or custom error page
 
-### Known Bypass Techniques
+### AWS WAF Known Bypass Techniques
 
 | Category | Technique |
 |---|---|
@@ -331,13 +331,13 @@ Payload blocked by WAF?
 
 ## 3. ModSecurity + OWASP CRS
 
-### Detection
+### ModSecurity Detection
 
 - `Server: Apache` or `nginx` with ModSecurity module
 - Block page: "ModSecurity" reference, or generic 403
 - Error contains rule ID (e.g., `id:942100`)
 
-### Known Bypass Techniques
+### ModSecurity Known Bypass Techniques
 
 | Category | Technique |
 |---|---|
@@ -359,12 +359,12 @@ Payload blocked by WAF?
 
 ## 4. Akamai (Kona Site Defender / App & API Protector)
 
-### Detection
+### Akamai Detection
 
 - `Server: AkamaiGHost`, `x-akamai-*` headers
 - Error reference number in block page
 
-### Known Bypass Techniques
+### Akamai Known Bypass Techniques
 
 | Category | Technique |
 |---|---|
@@ -385,12 +385,12 @@ Payload blocked by WAF?
 
 ## 5. Imperva / Incapsula
 
-### Detection
+### Imperva Detection
 
 - `X-CDN: Imperva`, `Set-Cookie: incap_ses_*`, `visid_incap_*`
 - Block page: "Powered by Incapsula" or Imperva branding
 
-### Known Bypass Techniques
+### Imperva Known Bypass Techniques
 
 | Category | Technique |
 |---|---|
@@ -411,12 +411,12 @@ Payload blocked by WAF?
 
 ## 6. F5 BIG-IP ASM / Advanced WAF
 
-### Detection
+### F5 BIG-IP Detection
 
 - `Server: BigIP`, `BIGipServer` cookie, `TS` cookie prefix
 - Block page: "The requested URL was rejected" with support ID
 
-### Known Bypass Techniques
+### F5 BIG-IP Known Bypass Techniques
 
 | Category | Technique |
 |---|---|
@@ -437,12 +437,12 @@ Payload blocked by WAF?
 
 ## 7. Sucuri WAF
 
-### Detection
+### Sucuri Detection
 
 - `Server: Sucuri/Cloudproxy`, `X-Sucuri-ID` header
 - Block page: "Access Denied - Sucuri Website Firewall"
 
-### Known Bypass Techniques
+### Sucuri Known Bypass Techniques
 
 | Category | Technique |
 |---|---|

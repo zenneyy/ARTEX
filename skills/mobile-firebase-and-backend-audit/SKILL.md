@@ -1,10 +1,6 @@
 ---
 name: mobile-firebase-and-backend-audit
-description: >
-  Deep audit methodology connecting Mobile/APK/iOS client artifacts to cloud backends: Firebase
-  (RTDB, Firestore, Cloud Storage, Remote Config, Cloud Functions), AWS Cognito/Amplify, Supabase,
-  Appwrite, GraphQL/gRPC mobile APIs, hardcoded API keys/OAuth secrets, and mobile-to-web BOLA/IDOR
-  chaining. Use alongside `android-mastg-deep-audit` and `api-protocols-and-auth-abuse`.
+description: "Deep audit methodology connecting Mobile/APK/iOS client artifacts to cloud backends: Firebase (RTDB, Firestore, Cloud Storage, Remote Config, Cloud Functions), AWS Cognito/Amplify, Supabase, Appwrite, GraphQL/gRPC mobile APIs, hardcoded API keys/OAuth secrets, and mobile-to-web BOLA/IDOR chaining. Use alongside android-mastg-deep-audit and api-protocols-and-auth-abuse."
 license: MIT
 tags:
   cwe: [CWE-284, CWE-798, CWE-862, CWE-200, CWE-639, CWE-918]

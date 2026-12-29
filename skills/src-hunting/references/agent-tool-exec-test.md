@@ -4,7 +4,7 @@
 > **不是**越狱 / 提示词（别开 `llm-security-test.md` 当开场）。  
 > **不是**云 IDE 弱口令 + `command/exec` RPC（那套见 `cloud-ide-codex-rce-chain.md`）。  
 > 未授权读历史见 `idor-test.md`「助手历史未授权读他人任务」（正文只在那一篇）。  
-> 写不写只认 `vuln-report-format.md`。命令只做无害标记 / `id`。
+> 写不写只认 [../rules/vuln-report-format.md](../rules/vuln-report-format.md)。命令只做无害标记 / `id`。
 
 ## 认什么
 
@@ -49,4 +49,4 @@ stdout / SSE 里是下面任一：
 
 没这类口 → 本枪 N/A，回去打换 id / 改密 / 其它四件套。  
 有口只出沙箱 `uid=`、跟不出 flag / 云钥 / 他主体正文 → 证伪就停，不要磨到出 root。  
-认到只打**当前站**；禁止为此 FOFA 全网助手同皮。
+在 `task_scope` / `ProgramProfile` 授权范围内可对同类已入库资产做横向验证；遵守 `../rules/dig-scope-workflow.md` 一种子闭环节奏，不无序发散。

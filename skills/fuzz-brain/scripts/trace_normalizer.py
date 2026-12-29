@@ -71,20 +71,28 @@ def is_ignored_frame(func_name: str) -> bool:
     return False
 
 
-def normalize_source_path(raw_path: str) -> str:
-    """Normalizes build/container absolute paths to a clean relative source anchor."""
-    clean = raw_path.strip()
-    # Strip line & column suffix for base path manipulation: file.c:12:34
-    parts = clean.split(":")
-    base_file = parts[0]
-    line_col = parts[1:] if len(parts) > 1 else []
+def _split_path_line_col(raw_loc: str) -> Tuple[str, List[str]]:
+    """Split file:line[:col] from the right while preserving Windows drive colons (e.g. C:\\src\\a.c:12:4)."""
+    clean = raw_loc.strip()
+    m = re.match(r"^(.*?):(\d+):(\d+)$", clean)
+    if m:
+        return m.group(1), [m.group(2), m.group(3)]
+    m = re.match(r"^(.*?):(\d+)$", clean)
+    if m:
+        return m.group(1), [m.group(2)]
+    return clean, []
 
-    # Strip common build directory prefixes: /tmp/..., /build/..., /app/..., /workspace/...
-    base_file = re.sub(r"^/tmp/[^/]+/", "", base_file)
-    base_file = re.sub(r"^/build/[^/]+/", "", base_file)
-    base_file = re.sub(r"^/workspace/", "", base_file)
-    base_file = re.sub(r"^/app/", "", base_file)
-    base_file = os.path.normpath(base_file).replace("\\", "/")
+
+def normalize_source_path(raw_path: str) -> str:
+    """Normalizes build/container absolute paths (POSIX or Windows) to a clean relative source anchor."""
+    base_file, line_col = _split_path_line_col(raw_path)
+
+    # Strip common build directory prefixes on POSIX and Windows
+    base_file = re.sub(r"^(?:[A-Za-z]:)?[/\\](?:tmp|build|app)[/\\][^/\\]+[/\\]", "", base_file)
+    base_file = re.sub(r"^(?:[A-Za-z]:)?[/\\]workspace[/\\]", "", base_file)
+    base_file = base_file.replace("\\", "/")
+    # Collapse redundant ./ or // without losing drive letters
+    base_file = re.sub(r"/+", "/", base_file).lstrip("./") if not re.match(r"^[A-Za-z]:/", base_file) else re.sub(r"/+", "/", base_file)
 
     if line_col:
         return f"{base_file}:{':'.join(line_col)}"
@@ -95,11 +103,13 @@ def parse_frames(section_text: str) -> List[Dict[str, Any]]:
     """
     Parses stack frames in the format:
     #0 0x555555556214 in parse_header /workspace/src/parser.c:42:10
+    #1 0x7ff61234abcd in Ns::Cls::run(int, char*) C:\\src\\app.cpp:88
     """
     frames = []
-    # Pattern matching #N 0xHEX in FUNC FILE:LINE[:COL]
     frame_re = re.compile(
-        r"#(\d+)\s+0x[0-9a-fA-F]+\s+(?:in\s+([^\s]+))?\s+(?:(?:\((?:[^\)]+)\))|([^\s\n\r]+))?"
+        r"^#(\d+)\s+0x[0-9a-fA-F]+\s+"
+        r"(?:in\s+(.+?))?"
+        r"(?:\s+(?:\(([^)]+)\)|((?:[A-Za-z]:[/\\]|/|~|\.)[^\s]+|[^\s:]+\.[A-Za-z0-9_+]+(?::\d+(?::\d+)?)?)))?\s*$"
     )
 
     for line in section_text.splitlines():
@@ -112,8 +122,8 @@ def parse_frames(section_text: str) -> List[Dict[str, Any]]:
             continue
 
         raw_idx = int(m.group(1))
-        func = m.group(2) or "unknown"
-        loc = m.group(3) or ""
+        func = (m.group(2) or "unknown").strip()
+        loc = (m.group(4) or m.group(3) or "").strip()
 
         if is_ignored_frame(func):
             continue
@@ -122,10 +132,10 @@ def parse_frames(section_text: str) -> List[Dict[str, Any]]:
         line_num = 0
         if loc:
             norm_loc = normalize_source_path(loc)
-            loc_parts = norm_loc.split(":")
-            norm_file = loc_parts[0]
-            if len(loc_parts) > 1 and loc_parts[1].isdigit():
-                line_num = int(loc_parts[1])
+            base_part, line_col = _split_path_line_col(norm_loc)
+            norm_file = base_part
+            if line_col and line_col[0].isdigit():
+                line_num = int(line_col[0])
         else:
             norm_file = func
 

@@ -8,6 +8,8 @@
 
 # Evidence, comparison, and verification workflows
 
+> **ARTEX Tooling Note**: Upstream REA Evidence MCP tool names (`inspect_analysis_view`, `compare_functions`, `correlate_static_and_runtime`, etc.) are conceptual references only and are not registered in ARTEX. On ARTEX, use `save_evidence`, `record_fact`, `report_finding`, `debugger_triage_binary`, `forge_verify_chain_pov`, and `pentest-verification`.
+
 Evidence-producing tools return the complete Evidence record directly in MCP
 `structuredContent` and CLI JSON. Read `normalized_result` for operation data,
 and cite `evidence_id` when another tool or your explanation needs a stable

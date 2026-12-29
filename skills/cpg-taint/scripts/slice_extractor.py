@@ -111,14 +111,43 @@ class ProgramSlicer:
         for c in enclosing_func.get("calls", []):
             calls_by_line[c["line"]].append(c)
 
+        unlimited_depth = max_depth <= 0
+        lang = self.ast_data.get("language", "")
+
+        def _strip_str_comments(s: str) -> str:
+            return re.sub(r'//.*?$|\'(?:\\.|[^\\\'])*\'|"(?:\\.|[^\\"])*"', "", s)
+
+        def _branch_encloses_target(branch_line: int) -> bool:
+            if not (1 <= branch_line <= len(self.raw_lines) and 1 <= target_line <= len(self.raw_lines)):
+                return False
+            if lang == "python":
+                b_txt = self.raw_lines[branch_line - 1]
+                t_txt = self.raw_lines[target_line - 1]
+                b_ind = len(b_txt) - len(b_txt.lstrip(" \t"))
+                t_ind = len(t_txt) - len(t_txt.lstrip(" \t"))
+                if t_ind <= b_ind:
+                    return False
+                for chk_l in range(branch_line + 1, target_line):
+                    chk_raw = self.raw_lines[chk_l - 1]
+                    if chk_raw.strip() and (len(chk_raw) - len(chk_raw.lstrip(" \t"))) <= b_ind:
+                        return False
+                return True
+            open_depth = 0
+            b_clean = _strip_str_comments(self.raw_lines[branch_line - 1])
+            has_brace = "{" in b_clean
+            for chk_l in range(branch_line, target_line + 1):
+                chk_clean = _strip_str_comments(self.raw_lines[chk_l - 1])
+                open_depth += chk_clean.count("{") - chk_clean.count("}")
+                if chk_l < target_line and has_brace and open_depth <= 0:
+                    return False
+            return open_depth > 0
+
         if direction in ["backward", "bidirectional"]:
             # Backward traversal from target_line down to func_start
             work_vars = set(active_vars)
             current_line = target_line - 1
 
-            while current_line >= func_start and len(slice_line_set) < max_depth + 1:
-                line_text = self.raw_lines[current_line - 1].strip() if 1 <= current_line <= len(self.raw_lines) else ""
-
+            while current_line >= func_start and (unlimited_depth or len(slice_line_set) < max_depth + 1):
                 # A. Check all assignment definitions on current_line in reverse order
                 for assign in reversed(assignments_by_line.get(current_line, [])):
                     raw_t = str(assign.get("raw_target") or assign["target"])
@@ -138,18 +167,7 @@ class ProgramSlicer:
                 # B. Check control dependencies (only branches whose block encloses target_line or shares vars)
                 for branch in branches_by_line.get(current_line, []):
                     b_vars = extract_identifiers(branch["condition"])
-                    encloses_target = False
-                    if 1 <= current_line <= len(self.raw_lines):
-                        open_depth = 0
-                        for chk_l in range(current_line, target_line + 1):
-                            chk_txt = self.raw_lines[chk_l - 1]
-                            open_depth += chk_txt.count("{") - chk_txt.count("}")
-                            if chk_l < target_line and open_depth <= 0 and "{" in self.raw_lines[current_line - 1]:
-                                encloses_target = False
-                                break
-                        else:
-                            encloses_target = open_depth > 0
-                    if b_vars.intersection(work_vars) or encloses_target:
+                    if b_vars.intersection(work_vars) or _branch_encloses_target(current_line):
                         slice_line_set.add(current_line)
                         control_predicates.append({
                             "line": current_line,
@@ -160,10 +178,12 @@ class ProgramSlicer:
 
                 # C. Check call sites that might define variables via out-parameters or return values
                 for call in calls_by_line.get(current_line, []):
-                    call_vars = extract_identifiers(call["raw_call"])
-                    if call_vars.intersection(work_vars):
+                    arg_vars = set()
+                    for a in call.get("args", []):
+                        arg_vars.update(extract_identifiers(a))
+                    if arg_vars.intersection(work_vars):
                         slice_line_set.add(current_line)
-                        work_vars.update(call_vars)
+                        work_vars.update(arg_vars)
 
                 current_line -= 1
 
@@ -179,7 +199,7 @@ class ProgramSlicer:
             fwd_vars = set(active_vars)
             current_line = target_line + 1
 
-            while current_line <= func_end and len(slice_line_set) < max_depth * 2:
+            while current_line <= func_end and (unlimited_depth or len(slice_line_set) < max_depth * 2):
                 for assign in assignments_by_line.get(current_line, []):
                     rhs_vars = extract_identifiers(assign["expr"])
                     if fwd_vars.intersection(rhs_vars):

@@ -1,10 +1,6 @@
 ---
 name: cloud-iam-cicd-and-saas-attack
-description: >
-  Deep cloud, CI/CD, and SaaS security auditing across AWS, Azure/Entra ID, GCP, GitHub Actions,
-  GitLab CI, S3/Blob/GCS buckets, Serverless, and IMDS/workload identity pivots. Use whenever
-  cloud endpoints, CI/CD repos, storage URLs, STS/managed identity tokens, Terraform/IaC, or SaaS
-  webhooks/integrations appear in scope.
+description: "Deep cloud, CI/CD, and SaaS security auditing across AWS, Azure/Entra ID, GCP, GitHub Actions, GitLab CI, S3/Blob/GCS buckets, Serverless, and IMDS/workload identity pivots. Use whenever cloud endpoints, CI/CD repos, storage URLs, STS/managed identity tokens, Terraform/IaC, or SaaS webhooks/integrations appear in scope."
 license: MIT
 tags:
   cwe: [CWE-269, CWE-284, CWE-522, CWE-732, CWE-918, CWE-94]

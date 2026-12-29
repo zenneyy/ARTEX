@@ -547,7 +547,7 @@ def exploit_te_cl(host, port=443):
 
 ---
 
-## 十、注意事项
+## 九、注意事项
 
 1. **测试环境**: 优先在测试环境测试，生产环境谨慎
 2. **影响范围**: 走私可能影响其他用户，测试时注意
@@ -562,7 +562,7 @@ def exploit_te_cl(host, port=443):
 
 ### HTTP Request Smuggling
 
-## 1. QUICK START
+## 0. QUICK START
 
 ### CL.TE first probe (front-end trusts CL, back-end trusts chunked)
 
@@ -833,7 +833,7 @@ fetch("https://target.example/vulnerable", {
                                                                         v
                                                               Confirm with second request
                                                               smuggled (replay-safe)
-                                                              or Collaborator-style side signal
+                                                              or ARTEX `oast_token` / `listener_sessions` side signal
 ```
 
 ---

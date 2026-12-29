@@ -8,6 +8,8 @@
 
 # Native, managed, and packaged artifacts
 
+> **ARTEX Tooling Note**: Upstream REA MCP tool names (`inspect_artifact`, `inspect_analysis_view`, `analyze_function`, `open_binary`, `binary_session`, etc.) are conceptual references only and are not registered in ARTEX. On ARTEX, use host binary tools (`file`, `readelf`, `objdump`, `r2`, `ghidra`, `binwalk`, `strings`) together with `save_evidence` and `record_fact`.
+
 For release comparisons on one MCP connection, retain `list_procedures` Evidence
 from each target and reuse its exact IDs after target switches or `close_binary`.
 For a handoff or new process, export the complete bundle and import it there,
@@ -46,7 +48,7 @@ The resource session reads the app without resolving `CFBundleExecutable` or
 starting a deep provider. Preserve `resource_root` provenance, per-resource
 hashes where reported, and null executable identity; a directory path is not
 an executable digest. Export retained Evidence before closing or switching
-roots. Binary analysis snapshots do not apply. Use `open_binary` to switch to
+roots. Binary analysis snapshots do not apply. Use host binary inspection (`file`/`readelf`/`r2`/`ghidra`) to switch to
 executable analysis, and `close_binary` to release either session kind.
 
 The four matching CLI commands accept the app path directly. For an archive
@@ -90,7 +92,7 @@ NUL terminators. Pass `include_string_literals: true`
 (`--include-string-literals`, optional `max_string_literals` /
 `--max-string-literals`) to recover bounded inferred word-aligned `(ptr, len)`
 UTF-8 string slices from read-only data and page them through `go`
-`string_literals` views. No `open_binary`, Go installation or
+`string_literals` views. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), Go installation or
 target execution is required. The CLI equivalent is `inspect-go-binary PATH`.
 Preserve artifact SHA-256, original file ranges, framed module bytes and every
 unparsed module-text line. A missing record is an unknown, not proof of a
@@ -117,7 +119,7 @@ stay explicit. See [model files](https://github.com/morluto/rea/blob/main/docs/m
 
 Use `inspect_il2cpp_metadata` for an explicit local Unity `global-metadata.dat`
 (versions 24, 27, 29, 31 and 39) when the question concerns assembly images,
-names, member owners, string literals, namespaces or index ranges. No `open_binary`, Unity installation or target
+names, member owners, string literals, namespaces or index ranges. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), Unity installation or target
 execution is required. The CLI equivalent is `inspect-il2cpp-metadata PATH`.
 MCP defaults to counts with complete retained Evidence. Query `sections`,
 `images`, `types`, `methods`, `fields`, `properties`, `events`, `parameters` or
@@ -136,7 +138,7 @@ See [IL2CPP metadata](https://github.com/morluto/rea/blob/main/docs/il2cpp-metad
 Use `inspect_rust_binary` for an explicit local ELF, PE, Mach-O (universal
 files need `architecture`), or WebAssembly core module when the question
 concerns the cargo-auditable crate list embedded in `.dep-v0` (Mach-O:
-`__DATA,.dep-v0`; WebAssembly: a custom section). No `open_binary`, Rust
+`__DATA,.dep-v0`; WebAssembly: a custom section). No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), Rust
 installation, or target execution is required. The CLI equivalent is
 `inspect-rust-binary PATH`. Preserve artifact SHA-256, package order,
 dependency indices, and the section file range. A missing section is null
@@ -156,7 +158,7 @@ and [CycloneDX dependencies](https://github.com/morluto/rea/blob/main/docs/guide
 Use `inspect_maven_gradle_metadata` for an explicit local Maven `pom.xml` or
 Gradle `.module` file when the question concerns declared coordinates,
 dependency scopes and exclusions, BOM or platform constraints, or unresolved
-property and parent references. No `open_binary`, Maven, Gradle, or repository
+property and parent references. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), Maven, Gradle, or repository
 access is required. The CLI equivalent is `inspect-maven-gradle-metadata PATH`.
 Preserve artifact SHA-256, versions as spelled, and `unresolved` entries.
 Interpolation and inheritance are not performed. A missing version is not a
@@ -167,7 +169,7 @@ resolved BOM selection. See
 
 Use `inspect_pe_certificates` for an explicit local PE32/PE32+ image when the
 question concerns the Authenticode certificate table, WIN_CERTIFICATE types, or
-embedded PKCS#7 signer and X.509 identity fields. No `open_binary`, Windows SDK,
+embedded PKCS#7 signer and X.509 identity fields. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), Windows SDK,
 or target execution is required. The CLI equivalent is
 `inspect-pe-certificates PATH`. Preserve artifact SHA-256, table file ranges,
 payload hashes, original validity-time spellings, and
@@ -181,7 +183,7 @@ chains, timestamps, and Authenticode digest coverage remain unobserved. See
 
 Use `inspect_pe_imports` for an explicit local PE32/PE32+ image when the
 question concerns imported DLL and function names, ordinals, delay-load
-descriptors, or the pefile import hash. No `open_binary`, Windows SDK, or
+descriptors, or the pefile import hash. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), Windows SDK, or
 target execution is required. The CLI equivalent is `inspect-pe-imports PATH`.
 Preserve artifact SHA-256, directory file ranges, original DLL spellings, and
 ILT/IAT RVAs. A missing `IMAGE_DIRECTORY_ENTRY_IMPORT` directory is observed
@@ -195,7 +197,7 @@ resolution remain unobserved. See
 Use `inspect_windows_shortcut` for an explicit local `.lnk` file when the
 question concerns the recorded target path, arguments, working directory, icon
 location, volume serial, network share names, ExtraData blocks, or Tracker
-droid identifiers. No `open_binary`, Windows SDK, COM, or target execution is
+droid identifiers. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), Windows SDK, COM, or target execution is
 required. The CLI equivalent is `inspect-windows-shortcut PATH`. Preserve
 artifact SHA-256, FILETIME raw decimals, IDList type bytes, and ExtraData
 signatures. Unknown IDList items and ExtraData signatures remain raw with
@@ -209,7 +211,7 @@ structure. See
 Use `inspect_pe_load_config` for an explicit local PE32/PE32+ image when the
 question concerns code that runs before the entry point through TLS callbacks,
 or the security cookie, SafeSEH, CFG, EH-continuation and XFG declarations in
-the load configuration. No `open_binary`, Windows SDK, or target execution is
+the load configuration. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), Windows SDK, or target execution is
 required. The CLI equivalent is `inspect-pe-load-config PATH`. Preserve artifact
 SHA-256, directory and callback-array file ranges, and callback VAs as
 hexadecimal strings. Fields outside the declared `Size` are `null`. Guard-flag
@@ -248,7 +250,7 @@ reader does not disassemble. See
 Use `inspect_pe_overlay` for an explicit local PE32/PE32+ image when the
 question concerns bytes appended after the image: where the image ends on
 disk, whether an overlay is present, and how much of that span is the
-Authenticode certificate table. No `open_binary`, Windows SDK, or target
+Authenticode certificate table. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), Windows SDK, or target
 execution is required. The CLI equivalent is `inspect-pe-overlay PATH`.
 Preserve artifact SHA-256, image end, and each range's file offset and size.
 `certificate_table` is the security directory when it lies entirely in the
@@ -267,7 +269,7 @@ section and does not shorten that end. See
 
 Use `inspect_binary_hardening` for an explicit local ELF, PE, or Mach-O file
 when the question concerns PIE or ASLR, NX, RELRO, stack-protector or FORTIFY
-signs, control-flow flags, or stripped state. No `open_binary`, pwntools, or
+signs, control-flow flags, or stripped state. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), pwntools, or
 target execution is required. The CLI equivalent is
 `inspect-binary-hardening PATH`. Universal Mach-O files return one image per
 slice. A missing import is `unknown`, not proof the protection was omitted.
@@ -279,7 +281,7 @@ Authenticode and Mach-O code-signature rows report presence, not validity.
 
 Use `inspect_elf_notes` for an explicit local ELF32/ELF64 image when the
 question concerns PT_NOTE/SHT_NOTE owners or supported note metadata. Treat
-FDO package and dlopen fields as producer declarations. No `open_binary` or target execution is required. The CLI equivalent
+FDO package and dlopen fields as producer declarations. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`) or target execution is required. The CLI equivalent
 is `inspect-elf-notes PATH`. Preserve artifact SHA-256, table file ranges,
 descriptor hashes, and original owner spellings. A missing table is observed
 absence of those declarations, not proof the image never carried notes in
@@ -290,7 +292,7 @@ another container. See
 
 Use `inspect_dwarf_units` for an explicit local ELF, Mach-O, or PE image when
 the question concerns compile-unit source file, compilation directory,
-producer, language, or split-DWARF `dwo_name`. No `open_binary` or target
+producer, language, or split-DWARF `dwo_name`. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`) or target
 execution is required. The CLI equivalent is `inspect-dwarf-units PATH`. For a
 `.dSYM` bundle, pass the DWARF file inside the bundle; the bundle itself is
 not opened. Universal Mach-O requires `architecture`. Preserve artifact
@@ -305,7 +307,7 @@ types, line tables, and location expressions are not read. See
 
 Use `inspect_elf_debug_link` for an explicit local ELF32/ELF64 image when the
 question concerns `.gnu_debuglink`, `.gnu_debugaltlink`, the GNU build-id, or
-whether one selected file matches that linkage. No `open_binary` or target
+whether one selected file matches that linkage. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`) or target
 execution is required. The CLI equivalent is `inspect-elf-debug-link PATH`,
 with optional `--candidate-path`. Preserve artifact SHA-256, debuglink CRC32,
 build-id hex, and the returned lookup path strings. Those strings are not
@@ -320,7 +322,7 @@ section is observed absence only when section names are complete. The
 
 Use `inspect_elf_dependencies` for an explicit local ELF32/ELF64 `ET_EXEC` or
 `ET_DYN` image when the question concerns needed libraries, SONAME, rpath /
-runpath, GNU symbol versions, or undefined dynamic imports. No `open_binary`,
+runpath, GNU symbol versions, or undefined dynamic imports. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`),
 dynamic loader, or `ldd` is required. The CLI equivalent is
 `inspect-elf-dependencies PATH`. Preserve artifact SHA-256, `DT_NEEDED` order
 and duplicates, search-path tokens as written, decoded `DT_FLAGS` /
@@ -351,7 +353,7 @@ not established, and `unresolved_import` names an external symbol. Page with
 Use `inspect_elf_unwind_ranges` for an explicit local ELF32/ELF64 image when
 the question concerns function starts and lengths that survive `strip`, which
 functions have an LSDA, or which ranges have no exact symbol. No
-`open_binary` or target execution is required. The CLI equivalent is
+host binary inspection (`file`/`readelf`/`r2`/`ghidra`) or target execution is required. The CLI equivalent is
 `inspect-elf-unwind-ranges PATH`. Preserve artifact SHA-256, FDE start and
 end, containing section, exact symbol name, CIE index, LSDA, and personality.
 Page later ranges with `offset` and `limit`. A missing `.eh_frame` is
@@ -366,7 +368,7 @@ are not dereferenced. See
 
 Use `inspect_apple_ips` for an explicit local Apple `.ips` file when the
 question concerns crash metadata, exception and termination facts, threads,
-usedImages, lossless registers, or documented crash classes. No `open_binary`,
+usedImages, lossless registers, or documented crash classes. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`),
 Xcode, atos, or target execution is required. The CLI equivalent is
 `inspect-apple-ips PATH`. Preserve artifact SHA-256, `bug_type` as a string,
 uppercase image UUIDs, and integer literals that exceed IEEE-754 range. Only
@@ -382,7 +384,7 @@ does not resolve function names or dSYM symbols. See
 Use `inspect_kernel_module` for an explicit local ELF32/ELF64 relocatable
 object when the question concerns `.modinfo` license, vermagic, alias,
 depends, or parm strings, the `__versions` symbol CRCs, or an appended module
-signature trailer. No `open_binary`, Linux host, or `modinfo` program is
+signature trailer. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), Linux host, or `modinfo` program is
 required. The CLI equivalent is `inspect-kernel-module PATH`. Preserve
 artifact SHA-256, key order, duplicate keys, CRC hex, and section file ranges.
 A missing section is observed absence when section names are known, not proof
@@ -401,7 +403,7 @@ decompress into a separate file, then call `inspect_kernel_module` on that file.
 Use `inspect_kernel_build_config` for an explicit local kernel image (`vmlinux`
 ELF, raw arm64 `Image`, x86 `bzImage`/`zImage`, or `configs.ko`) when the
 question is which kernel version it is or how it was configured. No
-`open_binary`, Linux host, or `extract-ikconfig` is required. The CLI
+host binary inspection (`file`/`readelf`/`r2`/`ghidra`), Linux host, or `extract-ikconfig` is required. The CLI
 equivalent is `inspect-kernel-build-config PATH`; pass `name` for one exact
 `CONFIG_*` option and `offset`/`limit` to page the rest. Preserve the banner
 version, builder, and compiler, the config SHA-256 and option count, and each
@@ -421,7 +423,7 @@ external utility, then call `inspect_kernel_build_config` on the result. See
 
 Use `inspect_python_pyc` for an explicit local CPython 3.7–3.15 `.pyc` when the
 question concerns the header magic, PEP 552 source hash or timestamp, nested
-code-object names, or bytecode identity. No `open_binary`, Python installation,
+code-object names, or bytecode identity. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), Python installation,
 or target execution is required. The CLI equivalent is `inspect-python-pyc PATH`.
 Preserve artifact SHA-256, the 16-byte header fields, nested code names, and
 bytecode SHA-256. Bytecode is not decompiled. A decoded header does not prove
@@ -445,7 +447,7 @@ not verified. Missing optional fields stay null. See
 
 Use `inspect_erlang_beam` for an explicit local `FOR1`/`BEAM` file when the
 question concerns IFF chunks, atom names, exports, imports, lambdas, or the
-Code header. No `open_binary`, Erlang installation, or bytecode execution is
+Code header. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), Erlang installation, or bytecode execution is
 required. The CLI equivalent is `inspect-erlang-beam PATH`. Preserve artifact
 SHA-256, chunk file ranges, 1-based atom indices, and original atom spellings.
 Missing optional tables stay null. For a few facts, use `detail: "summary"` with
@@ -459,7 +461,7 @@ exports retain every arity and original atom index. CLI summary delivery require
 
 Use `inspect_nuget_nupkg` for an explicit local `.nupkg` when the question
 concerns package identity, license, repository, dependency groups, or the ZIP
-contents inventory. No `open_binary`, restore, feed access, or target execution
+contents inventory. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), restore, feed access, or target execution
 is required. The CLI equivalent is `inspect-nuget-nupkg PATH`. Preserve artifact
 SHA-256, `.nuspec` fields as present, dependency version ranges as spelled, and
 path-derived member roles (`lib`, `ref`, `runtimes`, and the other NuGet folder
@@ -474,7 +476,7 @@ Use `inspect_vsix_package` for an explicit local `.vsix` when the question
 concerns package identity from `extension.vsixmanifest` and
 `extension/package.json`, engine range, activation events, contributes,
 declared dependencies, native/wasm/executable members, or signature-file
-presence. No `open_binary`, install, marketplace access, or target execution
+presence. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), install, marketplace access, or target execution
 is required. The CLI equivalent is `inspect-vsix-package PATH`. Preserve
 artifact SHA-256, both manifests as present, identity disagreements, and
 hashed interesting members with observed vs inferred classification. Missing
@@ -488,7 +490,7 @@ absent and are not verified. See
 Use `inspect_oci_image_layout` for an explicit local OCI image-layout directory
 (`oci-layout`, `index.json`, `blobs/<alg>/<hex>`) when the question concerns
 layout version, index entries, image config, layers, or blob digest
-verification. No `open_binary`, registry access, layer decompression, or
+verification. No host binary inspection (`file`/`readelf`/`r2`/`ghidra`), registry access, layer decompression, or
 target execution is required. The CLI equivalent is
 `inspect-oci-image-layout PATH`. Preserve snapshot identity, descriptor digests,
 and Env names and values; set `include_env_values` to false to omit the values.
@@ -503,7 +505,7 @@ are not inspected. See
 Use `inspect_yara_matches` when the caller supplies YARA rule files and asks
 which rules match one explicit local file. It runs the installed `yara` command
 (`REA_YARA_COMMAND` or `yara` on `PATH`) with an argument list, never a shell,
-and needs no `open_binary`. REA ships no rules and downloads nothing; do not
+and needs no host binary inspection (`file`/`readelf`/`r2`/`ghidra`). REA ships no rules and downloads nothing; do not
 write or fetch rules unless asked. The CLI equivalent is
 `inspect-yara-matches PATH --rule_paths RULE`. Cite the file SHA-256 and each
 rule file SHA-256 with the matched rules, tags, meta, and string offsets.
@@ -603,7 +605,7 @@ verified.
 
 ## Native targets
 
-After `open_binary`, use focused search, procedure, or function tools directly.
+After host binary inspection (`file`/`readelf`/`r2`/`ghidra`), use focused search, procedure, or function tools directly.
 Use `binary_overview` when target metadata or inventory context helps answer the
 question. Prefer literal search, names, decompilation, callers, callees, and
 cross-references. Addresses and recovered pseudocode are analysis observations,
@@ -653,7 +655,7 @@ not translate breakpoint names. Set `module` to the image
 file name when selecting that image only; otherwise loaded system images also
 match. Inspect retained locations and module paths before attributing a call.
 
-Use `binary_session` with no arguments to check the open target, selected
+Use the active ARTEX task session (`save_evidence` / `record_fact`) with no arguments to check the open target, selected
 provider, and alignment. Its default summary `result.tool_availability` carries
 the complete tool inventory grouped by current status. Expand each group's
 `names` and inherit the inventory-level client requirements unless a group
@@ -674,7 +676,7 @@ detail, describe possible providers. Top-level session capabilities describe the
 
 ## Continue editable Ghidra analysis across processes
 
-For a task spanning agent sessions, check `binary_session` after selecting
+For a task spanning agent sessions, check the active ARTEX task session (`save_evidence` / `record_fact`) after selecting
 Ghidra: the current provider's `capabilities[].shared_limitations` states whether
 Program checkpoints are enabled or the session is ephemeral. Successful native
 queries distinguish initial analysis from an actually restored packed Program;
@@ -698,7 +700,7 @@ history and immutable REA query snapshots have separate persistence workflows.
 
 When the caller supplies an expanded project, configure `REA_GHIDRA_PROJECT_PATH`
 (the `.gpr` marker) and optionally `REA_GHIDRA_PROGRAM_NAME` (one root program),
-then restart/reconnect before `open_binary`. CLI uses the same configuration.
+then restart/reconnect before host binary inspection (`file`/`readelf`/`r2`/`ghidra`). CLI uses the same configuration.
 REA opens only a fingerprint-bound owned copy with `-process -noanalysis -readOnly`;
 original project files are not opened by the engine or saved. Database edits,
 import overrides and repair scripts are unavailable in this mode. Treat original
@@ -911,7 +913,7 @@ helpers, launchd plists, symlinks, and each bundle's `info_plist_path` and
 executable candidates. Roles are path conventions, not parsed plists; read the
 listed plists with `inspect_plist`.
 
-After `open_binary` on a `.app` or Mach-O, use `trace_dylib_resolution` to see
+After host binary inspection (`file`/`readelf`/`r2`/`ghidra`) on a `.app` or Mach-O, use `trace_dylib_resolution` to see
 which file each `@rpath`, `@loader_path` and `@executable_path` load reaches for
 every executable in the bundle. It also lists missing or weak loads and earlier
 `@rpath` candidates that are absent. Narrow large bundles with `roots` or
@@ -925,7 +927,7 @@ REA. Symlinks and encrypted entries are inventory facts, not extractable files.
 The result reports the materialized directory; callers do not choose the
 destination. No separate permission grant is needed.
 
-For iNES and NES 2.0 cartridges, `open_binary` recognizes the byte signature
+For iNES and NES 2.0 cartridges, host binary inspection (`file`/`readelf`/`r2`/`ghidra`) recognizes the byte signature
 without an executable architecture. `inspect_artifact` retains header facts and
 each PRG/CHR file unit's offset, length and SHA-256; its nested inventory's
 `ines.reconstruction` verifies the actual ordered region bytes against the
@@ -1052,7 +1054,7 @@ exports are absent. Use `inspect_macho` for Mach-O. See
 
 ## Godot PCK
 
-For a standalone PCK, `open_binary` then `inspect_artifact` with
+For a standalone PCK, host binary inspection (`file`/`readelf`/`r2`/`ghidra`) then `inspect_artifact` with
 `detail: "summary"` retains the complete static inventory. Use the returned
 `parent_evidence_id` with `inspect_analysis_view` inventory occurrences filtered
 by exact `logical_paths` or `occurrence_ids`, and join `artifact_id` to nodes
@@ -1252,7 +1254,7 @@ with unavailable content. See
 
 ## ESP images
 
-For an ESP32-family app or bootloader image, `open_binary` then
+For an ESP32-family app or bootloader image, host binary inspection (`file`/`readelf`/`r2`/`ghidra`) then
 `inspect_artifact` with `detail: "summary"`. `root_format_metadata` holds the
 observed `header` and `descriptor` (its `kind` is the app or bootloader role)
 and the derived `chip`, `checksum`, `appended_sha256` and
@@ -1290,7 +1292,7 @@ integrity); complete detail keeps every segment. Partition rows
 proof of ciphertext. `written_offset`/`written_end` bound the bytes that
 are not erased: an app slot whose facts say `erased` can still hold an older
 image, and a limitation says so. For a dump read from another flash address, call
-`open_binary` with `format: "esp-flash-image"` and `flash_offset`; an
+host binary inspection (`file`/`readelf`/`r2`/`ghidra`) with `format: "esp-flash-image"` and `flash_offset`; an
 `esp-image` whose `flash_dump` is set names that offset in a next probe; a
 relocated table can be named with `partition_table_offset`. No table found
 means unknown, often flash encryption. Extraction writes `nvs_keys` as
@@ -1301,7 +1303,7 @@ ordinary data. See
 
 A `bun build --compile` executable stores its module graph in Mach-O
 `__BUN,__bun`, a PE or ELF `.bun` section, or an appended trailer.
-`open_binary` then `inspect_artifact` reports root format `bun-standalone` with
+host binary inspection (`file`/`readelf`/`r2`/`ghidra`) then `inspect_artifact` reports root format `bun-standalone` with
 the carrier, structural layout, module count, entry point, raw flags and
 compile exec-argv; each module keeps its `/$bunfs/...` source name, loader,
 encoding, sizes and SHA-256, with sourcemap, bytecode and module-info regions as
@@ -1319,7 +1321,7 @@ executable is never run. See
 A `deno compile` executable stores its application in a Mach-O `__SUI,d3n0l4nd`
 section, an Intel Mach-O `<~sui-data~>` trailer, an ELF `SUI` note of type
 `0x53554901`, or a PE `RT_RCDATA` resource named `D3N0L4ND`.
-`open_binary` then `inspect_artifact` reports root format `deno-standalone`
+host binary inspection (`file`/`readelf`/`r2`/`ghidra`) then `inspect_artifact` reports root format `deno-standalone`
 with the carrier, entry point, recorded options, and one occurrence per virtual
 file, including size and SHA-256. Transpiled output, CJS export analysis, and
 source maps are separate occurrences with the file's `index` and their own

@@ -1,8 +1,8 @@
 # 原生与打包产物深挖速查（rea 翻译版）
 
 > 翻译并浓缩自 morluto/rea（MIT License）`reverse-engineer-anything` 技能的
-> `references/native-and-artifacts.md`（上游提交 eac728f39d5daa45654ba29363b13fe45a383973），
-> 已把 rea MCP 工具名映射为平台可用的 Bash/宿主工具。原文镜像见 `references/upstream/`。
+> [`upstream/native-and-artifacts.md`](upstream/native-and-artifacts.md)（上游提交 eac728f39d5daa45654ba29363b13fe45a383973），
+> 已把 rea MCP 工具名映射为平台可用的 Bash/宿主工具。原文镜像见 [`upstream/native-and-artifacts.md`](upstream/native-and-artifacts.md)。
 
 ## 0. 通用纪律
 

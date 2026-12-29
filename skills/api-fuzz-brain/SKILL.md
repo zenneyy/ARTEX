@@ -1,6 +1,10 @@
 ---
 name: api-fuzz-brain
 description: Stateful, feedback-driven API fuzzing brain & closed-loop viable harness synthesizer for HTTP/REST/GraphQL/RPC targets (Producer->Consumer DAG, 401/415/422 validation repair, CMP-style validation constraint solving, AST response bucketing, and 7 automated security oracles). Use when hunting logic bugs, IDOR/BOLA, mass assignment, auth bypass, or deep 0-day injection chains across APIs.
+tags:
+  cwe: [CWE-284, CWE-639, CWE-862, CWE-89, CWE-918, CWE-915]
+  attack: [T1190, T1078]
+  class: [api, fuzzing, idor, bola, auth-bypass, stateful-fuzz]
 ---
 
 # API FuzzBrain (Stateful API Cyber Reasoning Engine)
@@ -15,7 +19,7 @@ Autonomous multi-step API fuzzing engine mirroring ARTEX's binary `fuzz-brain` /
 
 2. **Synthesize Closed-Loop Viable Harness (`api_synthesize_viable_harness`)**:
    - Synthesize stateful auth setup, primary/secondary identity cookie jars (`session_a`, `session_b`), CSRF/nonce bindings, and CRUD setup/teardown recipes.
-   - Execute up to 5 live calibration repair rounds resolving `401/403/415/422` validation errors (`Content-Type`, missing fields, enum/regex hints) until target endpoints clear shallow validation gates and emit a reproducible harness + Python PoV template.
+   - Execute configurable live calibration repair rounds (`max_rounds` via `CapabilityProfile`, `0` = unlimited until convergence or stall cutoff) resolving `401/403/415/422` validation errors (`Content-Type`, missing fields, enum/regex hints) until target endpoints clear shallow validation gates and emit a reproducible harness + Python PoV template (`scripts/api_harness_synth.py`, `scripts/api_surface_ingest.py`, `scripts/api_fuzz_brain.py`).
 
 3. **Launch Continuous Stateful API Fuzz Daemon (`api_fuzz_start_daemon`)**:
    - Runs the schema/AST/validation-constraint brain in `artex-runner` (`StartStream` NDJSON) while Go's `APIFuzzManager` executes all HTTP traffic under `authorizeWebTarget`, `SSRFProtectedDialContext`, per-host RPS limits, `login_breaker`, Netscape cookie jars, `port_oast` callbacks, and MITM traffic capture.

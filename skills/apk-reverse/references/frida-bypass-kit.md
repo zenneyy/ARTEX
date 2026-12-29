@@ -39,13 +39,14 @@ FridaBypassKit 是一个集成了四大绕过能力的 Frida 脚本，无需针�
 ## 使用方法
 
 ```bash
-# 前置条件
+# 前置条件（路径与端口可通过 ARTEX_FRIDA_SERVER_PATH / ARTEX_FRIDA_HOST 覆盖）
 pip install frida-tools
-adb push frida-server /data/local/tmp/
-adb shell chmod 755 /data/local/tmp/frida-server
-adb shell su -c /data/local/tmp/frida-server &
+FRIDA_REMOTE_BIN="${ARTEX_FRIDA_SERVER_PATH:-/data/local/tmp/frida-server}"
+adb push frida-server "$(dirname "$FRIDA_REMOTE_BIN")/"
+adb shell chmod 755 "$FRIDA_REMOTE_BIN"
+adb shell su -c "$FRIDA_REMOTE_BIN &"
 
-# 注入目标 APP
+# 注入目标 APP（USB 设备用 -U；远端转发用 -H "${ARTEX_FRIDA_HOST:-127.0.0.1:27042}"）
 frida -U -f com.example.app -l FridaBypassKit.js
 ```
 

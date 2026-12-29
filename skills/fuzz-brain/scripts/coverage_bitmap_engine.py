@@ -56,6 +56,8 @@ class CoverageBitmap:
             self.bitmap = bytearray(raw_bytes)
         else:
             self.bitmap = bytearray(MAP_SIZE)
+        self.synthetic = False
+        self.observed_cov_count = 0
 
     def record_transition(self, prev_loc: int, cur_loc: int):
         edge_id = compute_edge_id(prev_loc, cur_loc)
@@ -98,13 +100,27 @@ class CoverageBitmap:
 
     def to_dict(self) -> dict:
         active = self.get_active_edges()
-        return {
+        out = {
             "total_edges": len(active),
             "density_pct": round((len(active) / MAP_SIZE) * 100.0, 4),
             "bitmap_sha256": self.sha256(),
             "active_edges": active,
-            "synthetic": False,
+            "synthetic": bool(self.synthetic),
         }
+        if self.observed_cov_count > 0:
+            out["observed_cov_count"] = self.observed_cov_count
+        return out
+
+
+def _cov_timeout(base: float) -> float:
+    raw = (os.environ.get("ARTEX_TIMEOUT_SCALE") or "").strip()
+    if not raw:
+        return base
+    try:
+        return max(0.5, base * max(0.1, float(raw)))
+    except ValueError:
+        return base
+
 
 class CoverageExtractor:
     """
@@ -115,7 +131,7 @@ class CoverageExtractor:
         self.binary_path = os.path.abspath(binary_path) if binary_path else ""
 
     def _parse_sancov_files(self, cov_dir: str, bm: CoverageBitmap) -> int:
-        """Read raw .sancov PC tables produced by ASAN/UBSAN/MSAN dump_coverage=1."""
+        """Read raw .sancov PC tables (little- or big-endian) produced by Sanitizer dump_coverage=1."""
         pcs_recorded = 0
         prev_loc = 0x1000
         for sc_path in glob.glob(os.path.join(cov_dir, "*.sancov")):
@@ -123,11 +139,16 @@ class CoverageExtractor:
                 raw = Path(sc_path).read_bytes()
                 if len(raw) < 8:
                     continue
-                magic = struct.unpack("<Q", raw[:8])[0]
-                if magic == 0xC0BFFFFFFFFFFF64:
+                le_magic = struct.unpack("<Q", raw[:8])[0]
+                be_magic = struct.unpack(">Q", raw[:8])[0]
+                if le_magic == 0xC0BFFFFFFFFFFF64:
                     fmt, width = "<Q", 8
-                elif magic == 0xC0BFFFFFFFFFFF32:
+                elif le_magic == 0xC0BFFFFFFFFFFF32:
                     fmt, width = "<I", 4
+                elif be_magic == 0xC0BFFFFFFFFFFF64:
+                    fmt, width = ">Q", 8
+                elif be_magic == 0xC0BFFFFFFFFFFF32:
+                    fmt, width = ">I", 4
                 else:
                     continue
                 for off in range(8, len(raw) - width + 1, width):
@@ -150,7 +171,12 @@ class CoverageExtractor:
         try:
             res = subprocess.run(
                 [showmap, "-q", "-o", "-", "--", self.binary_path, seed_path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_cov_timeout(5.0),
             )
             hits = 0
             for line in (res.stdout or "").splitlines():
@@ -173,7 +199,6 @@ class CoverageExtractor:
 
         with tempfile.TemporaryDirectory(prefix="artex_cov_") as tmpdir:
             profraw = os.path.join(tmpdir, "seed.profraw")
-            cmd = [self.binary_path, seed_path, "-runs=1", "-print_pcs=1", "-print_final_stats=1"]
             env = os.environ.copy()
             opts = f"detect_leaks=0:dump_coverage=1:coverage_dir={tmpdir}"
             env["ASAN_OPTIONS"] = opts
@@ -182,26 +207,35 @@ class CoverageExtractor:
             env["LLVM_PROFILE_FILE"] = profraw
 
             try:
-                attempts = [cmd]
+                attempts = []
                 if os.path.isfile(seed_path):
                     seed_dir = os.path.join(tmpdir, "seed_corpus")
                     os.makedirs(seed_dir, exist_ok=True)
                     dst_seed = os.path.join(seed_dir, os.path.basename(seed_path) or "seed")
                     shutil.copy2(seed_path, dst_seed)
-                    # Real libFuzzer enters single-file reproducer mode when given a file
-                    # path (suppressing cov:/ft:/NEW_PC:). Passing a corpus directory runs
-                    # the seed through libFuzzer's coverage engine cleanly.
+                    # Try corpus-dir mode first so libFuzzer prints cov:/ft:/NEW_PC:/COVERED_FUNC:
                     attempts.append([self.binary_path, seed_dir, "-runs=0", "-print_pcs=1", "-print_coverage=1", "-print_final_stats=1"])
+                attempts.append([self.binary_path, seed_path, "-runs=1", "-print_pcs=1", "-print_final_stats=1"])
+                attempts.append([self.binary_path, seed_path])
 
                 for run_cmd in attempts:
-                    res = subprocess.run(run_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8, env=env)
+                    res = subprocess.run(
+                        run_cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=_cov_timeout(8.0),
+                        env=env,
+                    )
                     output = (res.stderr or "") + "\n" + (res.stdout or "")
 
                     # 1. Real .sancov binary PC dump
                     if self._parse_sancov_files(tmpdir, bm) > 0:
                         return bm
 
-                    # 2. Real libFuzzer NEW_PC trace (matches "NEW_PC: 0x..." and standalone PC lines)
+                    # 2. Real libFuzzer NEW_PC trace
                     new_pcs = [int(h, 16) for h in re.findall(r"NEW_PC:\s*(0x[0-9a-fA-F]+)", output)]
                     if new_pcs:
                         prev_loc = 0x1000
@@ -214,9 +248,22 @@ class CoverageExtractor:
                     # 3. llvm-profdata + llvm-cov export JSON region/branch coverage if profraw generated
                     if os.path.exists(profraw) and shutil.which("llvm-profdata") and shutil.which("llvm-cov"):
                         profdata = os.path.join(tmpdir, "seed.profdata")
-                        mr = subprocess.run(["llvm-profdata", "merge", "-sparse", profraw, "-o", profdata], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                        mr = subprocess.run(
+                            ["llvm-profdata", "merge", "-sparse", profraw, "-o", profdata],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=_cov_timeout(5.0),
+                        )
                         if mr.returncode == 0 and os.path.exists(profdata):
-                            er = subprocess.run(["llvm-cov", "export", self.binary_path, f"-instr-profile={profdata}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
+                            er = subprocess.run(
+                                ["llvm-cov", "export", self.binary_path, f"-instr-profile={profdata}"],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=_cov_timeout(5.0),
+                            )
                             if er.returncode == 0 and er.stdout:
                                 cov_doc = json.loads(er.stdout)
                                 prev_loc = 0x1000
@@ -229,19 +276,7 @@ class CoverageExtractor:
                                 if bm.count_unique_edges() > 0:
                                     return bm
 
-                    # 4. Fallback: libFuzzer cov: <N> count hashed over binary+cov (NOT md5(seed_path) only)
-                    cov_match = re.search(r"cov:\s*(\d+)", output)
-                    ft_match = re.search(r"ft:\s*(\d+)", output)
-                    if cov_match and int(cov_match.group(1)) > 0:
-                        cov_count = int(cov_match.group(1))
-                        ft_count = int(ft_match.group(1)) if ft_match else cov_count
-                        seed_bytes = Path(seed_path).read_bytes() if os.path.exists(seed_path) else b""
-                        seed_sig = int(hashlib.sha256(seed_bytes).hexdigest()[:8], 16)
-                        for i in range(cov_count):
-                            bm.record_edge((seed_sig + i * 131) & (MAP_SIZE - 1), max(1, ft_count // max(1, cov_count)))
-                        return bm
-
-                    # 5. libFuzzer COVERED_FUNC fallback (-print_coverage=1)
+                    # 4. libFuzzer COVERED_FUNC (-print_coverage=1) hashed on real function names (never seed bytes)
                     covered_funcs = re.findall(r"COVERED_FUNC:\s+hits:\s*\d+\s+edges:\s*\d+/\d+\s+(\S+)", output)
                     if covered_funcs:
                         prev_loc = 0x1000
@@ -251,6 +286,17 @@ class CoverageExtractor:
                             prev_loc = cur_loc
                         if bm.count_unique_edges() > 0:
                             return bm
+
+                    # 5. Count-only fallback when cov: N is reported without PCs/functions; never fabricate per-seed edges
+                    cov_match = re.search(r"cov:\s*(\d+)", output)
+                    if cov_match and int(cov_match.group(1)) > 0:
+                        bm.synthetic = True
+                        bm.observed_cov_count = int(cov_match.group(1))
+                        return bm
+
+                    # Stop trying extra libFuzzer flag variants if binary is non-libFuzzer and already ran cleanly
+                    if "-runs=1" in run_cmd and ("unknown option" in output.lower() or "unrecognized" in output.lower()):
+                        continue
             except Exception:
                 pass
         return bm

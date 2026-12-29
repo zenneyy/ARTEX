@@ -1,6 +1,10 @@
 ---
 name: patch-watch
 description: Continuous patch monitoring, pre-vs-post semantic AST/schema/IAM/K8s/Android diffing, Draft A (unpatched/incomplete-fix) & Draft B (+-line regression) dual synthesis, tri-state version recon (unpatched/patched/unknown), and closed-loop verification across Web/Plugins/JS, API, Cloud/K8s, and Android.
+tags:
+  cwe: [CWE-20, CWE-284, CWE-862, CWE-79, CWE-89]
+  attack: [T1190, T1588]
+  class: [patch-watch, patch-diff, regression, n-day, variant-analysis]
 ---
 
 # Patch Watch & Regression Discovery Workflow

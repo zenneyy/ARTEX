@@ -13,44 +13,31 @@
 
 ## 流程一：接口发现
 
-### 1. 查看网络请求
+### 1. 捕获网络请求与 SPA 路由
 
-使用 js-reverse MCP 工具（浏览器已打开目标页面时）：
+使用 ARTEX 原生浏览器/爬虫与代理工具发现动态接口：
 
+```text
+- 前端动态爬取与 XHR/fetch 捕获：调用 `web_crawl_spa` 或 `web_crawl_state_graph`（复杂 JS 站无凭据撑开路由可配合 `api-recon` 的 `runtime_harvest.js` / `preload.js`）
+- 代理流量与重放分析：调用 `burp_get_proxy_history` / `burp_send_http_request` 筛选含业务参数的接口（`/user/`、`/api/`、`/order/`、`/account/`）
 ```
-操作: list_network_requests()
-筛选: resourceTypes=["xhr", "fetch"]
-关注: 含用户数据的接口（/user/, /api/, /order/, /account/）
-```
 
-### 2. 从 JS 源码批量提取接口
+### 2. 从 JS 源码与 Sourcemap 批量提取接口
 
-```javascript
-// 在 evaluate_script 中执行，提取页面所有 XHR 路径
-() => {
-  const scripts = Array.from(document.querySelectorAll('script[src]'))
-    .map(s => s.src);
-  return scripts;
-}
-```
+优先使用平台 **`js_audit`** 自动抽取 `<script src>`、还原 `.js.map` `sourcesContent`、识别硬编码密钥与接口/路由清单；或结合 `api-recon` 的 `harvest_static.py` 批量下载 chunk：
 
 ```bash
-# 下载所有 JS 文件，grep 接口路径
-for url in $(cat js_files.txt); do
-  curl -s "$url" | grep -oP '"(/api/[^"]+)"' | tr -d '"'
-done | sort -u > discovered_apis.txt
-
-# 关键词搜索
+# 对已下载的 JS 目录 grep 接口路径与关键字段
+grep -rhoE '"(/api/[^"]+)"' js/ | tr -d '"' | sort -u > discovered_apis.txt
 grep -E "(userId|uid|token|sign|order|payment)" discovered_apis.txt
 ```
 
-### 3. 使用 search_in_sources 搜索
+### 3. 在已提取的 JS 源码中检索关键字
 
-```
-search_in_sources("userId")          // 找用户ID相关接口
-search_in_sources("/api/")           // 找所有 API 路径
-search_in_sources("Authorization")   // 找 token 设置位置
-search_in_sources("signature")       // 找签名参数
+对 `js_audit` 还原的 `jsmap/` 或本地提取的 `js/` 目录执行源码关键字检索：
+
+```bash
+grep -rnE "userId|/api/|Authorization|signature|encrypt|signRequest" js/ jsmap/
 ```
 
 ---
@@ -59,30 +46,22 @@ search_in_sources("signature")       // 找签名参数
 
 适用于请求中有 `sign`/`_token`/`x-sign` 等加密参数。
 
-### Step 1: XHR 断点定位
+### Step 1: 定位加密与组包调用点
 
-```
-1. break_on_xhr("/api/target-endpoint")
-2. 在页面触发对应操作
-3. 执行暂停后: get_paused_info()
-4. 查看调用栈，找到设置加密参数的函数
-```
+1. 在 `js_audit` / `js/` 中搜索请求路径或签名头（如 `sign`、`x-sign`、`Authorization`、`setRequestHeader`）定位组包函数；
+2. 若需运行时动态观测入参，可通过 `api-recon` 的 `preload.js` / `runtime_harvest.js`（或 `playwright-cli` 注入调试 hook）截获加密前明文参数与调用栈。
 
-### Step 2: 分析调用栈
+### Step 2: 分析调用栈与上下文源码
 
-```
-get_paused_info() 返回示例:
+```text
+典型调用栈（通过 Hook / DevTools 定位）：
   Frame 0: setRequestHeader (XMLHttpRequest)
-  Frame 1: signRequest (utils.js:342)     ← 关注这里
+  Frame 1: signRequest (utils.js:342)     ← 关注签名组装函数
   Frame 2: sendApiRequest (api.js:89)
   Frame 3: onClick (page.js:234)
 ```
 
-定位到 Frame 1，读取源码：
-
-```
-get_script_source(url="utils.js", startLine=335, endLine=355)
-```
+读取本地提取的 `utils.js` 对应行区间（如 `sed -n '335,355p' js/utils.js`）还原算法与密钥来源。
 
 ### Step 3: 提取签名逻辑
 
@@ -106,14 +85,11 @@ function sign(data) {
 const sign = md5(userId + ':' + timestamp + ':' + SALT);
 ```
 
-### Step 4: 在浏览器中执行签名函数
+### Step 4: 在 Node / 浏览器调试环境校验签名函数
 
 ```javascript
-// evaluate_script 直接调用页面内的签名函数
-() => {
-  // 如果函数在全局作用域
-  return window.signRequest({userId: "victim_id", action: "getInfo"});
-}
+// 在抽取出的 JS 模块或受控运行时上下文中验证签名函数输出
+const result = signRequest({ userId: "victim_id", action: "getInfo" });
 ```
 
 ### Step 5: Python 复现签名

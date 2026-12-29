@@ -22,8 +22,52 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+_COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+
+try:
+    from artex_guard import (
+        scale_timeout as _scale_timeout,
+        truncate_text as _truncate_text,
+    )
+except Exception:
+    def _scale_timeout(base_timeout: float, env=None) -> float:
+        raw = (os.environ.get("ARTEX_TIMEOUT_SCALE") or "").strip()
+        try:
+            scale = max(0.1, float(raw)) if raw else 1.0
+        except Exception:
+            scale = 1.0
+        return max(0.1, float(base_timeout) * scale)
+
+    def _truncate_text(text: str, default: int = 4096, env=None) -> str:
+        raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+        try:
+            lim = max(0, int(raw)) if raw else default
+        except Exception:
+            lim = default
+        if lim <= 0 or len(text) <= lim:
+            return text
+        return text[:lim]
+
+
+def _cap_list(items: list, default_cap: int) -> list:
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    if raw:
+        try:
+            lim = max(0, int(raw))
+            return items if lim == 0 else items[:lim]
+        except Exception:
+            pass
+    return items if default_cap <= 0 else items[:default_cap]
 
 
 URL_RE = re.compile(rb"https?://[A-Za-z0-9.\-_/:?=&%#]{6,180}")
@@ -99,6 +143,12 @@ Java.perform(function () {
 });
 
 // 5. Anti-Root & Anti-Frida Bypass (Build.TAGS, File.exists, ptrace, /proc/self/maps|status TracerPid)
+var _retainedCallbacks = [];
+function _retainCb(cb) {
+    _retainedCallbacks.push(cb);
+    return cb;
+}
+
 Java.perform(function () {
     try {
         var FileCls = Java.use('java.io.File');
@@ -119,14 +169,35 @@ Java.perform(function () {
             send({event: 'root_anti_frida_bypass', layer: 'Build.TAGS'});
         }
     } catch (e) {}
+    try {
+        var BufferedReader = Java.use('java.io.BufferedReader');
+        var origReadLine = BufferedReader.readLine.overload();
+        origReadLine.implementation = function () {
+            var line = origReadLine.call(this);
+            while (line !== null) {
+                var s = String(line);
+                if (/frida|gum-js|gmain|linjector|27042/i.test(s)) {
+                    send({event: 'anti_frida_bypass', layer: 'BufferedReader_proc_maps'});
+                    line = origReadLine.call(this);
+                    continue;
+                }
+                if (/^TracerPid:\s*[1-9]\d*/i.test(s)) {
+                    send({event: 'anti_frida_bypass', layer: 'BufferedReader_TracerPid'});
+                    return 'TracerPid:\t0';
+                }
+                break;
+            }
+            return line;
+        };
+    } catch (e) {}
 });
 
 var _ptrace = Module.findExportByName(null, 'ptrace');
 if (_ptrace) {
-    Interceptor.replace(_ptrace, new NativeCallback(function () {
+    Interceptor.replace(_ptrace, _retainCb(new NativeCallback(function () {
         send({event: 'anti_frida_bypass', layer: 'ptrace'});
         return 0;
-    }, 'long', ['int', 'int', 'pointer', 'pointer']));
+    }, 'long', ['int', 'int', 'pointer', 'pointer'])));
 }
 var _strstr = Module.findExportByName(null, 'strstr');
 if (_strstr) {
@@ -135,7 +206,7 @@ if (_strstr) {
             this.block = false;
             if (!args[1].isNull()) {
                 var needle = Memory.readCString(args[1]) || '';
-                if (/frida|gum-js|gmain|27042|TracerPid/i.test(needle)) {
+                if (/frida|gum-js|gmain|linjector|27042|TracerPid/i.test(needle)) {
                     this.block = true;
                 }
             }
@@ -146,7 +217,7 @@ if (_strstr) {
     });
 }
 
-// 6. Native BoringSSL / Cronet SSL_CTX_set_custom_verify + dynamic dlopen/openat hooks
+// 6. Native BoringSSL / Cronet SSL_CTX_set_custom_verify + dynamic dlopen/openat + /proc/self/{maps,status} spoofing
 function hookSslMod(libName) {
     var mod = Process.findModuleByName(libName);
     if (!mod) return false;
@@ -154,7 +225,7 @@ function hookSslMod(libName) {
     if (sym) {
         Interceptor.attach(sym, {
             onEnter: function (args) {
-                var cb = new NativeCallback(function () { return 0; }, 'int', ['pointer', 'pointer']);
+                var cb = _retainCb(new NativeCallback(function () { return 0; }, 'int', ['pointer', 'pointer']));
                 args[2] = cb;
                 send({event: 'pin_bypass', layer: 'boringssl_' + libName});
             }
@@ -177,16 +248,96 @@ function hookSslMod(libName) {
         }
     });
 });
-var _openat = Module.findExportByName(null, 'openat');
-if (_openat) {
-    Interceptor.attach(_openat, {
+var _procFds = {};
+function _classifyProcPath(fp) {
+    if (!fp) return '';
+    if (/^\/proc\/(?:self|\d+|thread-self)\/(?:s?maps)$/.test(fp)) return 'maps';
+    if (/^\/proc\/(?:self|\d+|thread-self)(?:\/task\/\d+)?\/status$/.test(fp)) return 'status';
+    return '';
+}
+['openat', 'open'].forEach(function (openSym) {
+    var fn = Module.findExportByName(null, openSym);
+    if (!fn) return;
+    Interceptor.attach(fn, {
         onEnter: function (args) {
-            if (!args[1].isNull()) {
-                var fp = Memory.readCString(args[1]) || '';
-                if (/\/(su|magisk|frida|maps|status)/i.test(fp)) {
-                    send({event: 'anti_frida_file_probe', path: fp});
-                }
+            var idx = openSym === 'openat' ? 1 : 0;
+            this.fp = !args[idx].isNull() ? (Memory.readCString(args[idx]) || '') : '';
+            this.procKind = _classifyProcPath(this.fp);
+            if (this.fp && /\/(su|magisk|frida|maps|status)/i.test(this.fp)) {
+                send({event: 'anti_frida_file_probe', path: this.fp});
             }
+        },
+        onLeave: function (retval) {
+            var fd = retval.toInt32();
+            if (fd >= 0 && this.procKind) {
+                _procFds[fd] = this.procKind;
+            }
+        }
+    });
+});
+var _close = Module.findExportByName(null, 'close');
+if (_close) {
+    Interceptor.attach(_close, {
+        onEnter: function (args) {
+            var fd = args[0].toInt32();
+            if (_procFds[fd]) delete _procFds[fd];
+        }
+    });
+}
+var _read = Module.findExportByName(null, 'read');
+if (_read) {
+    Interceptor.attach(_read, {
+        onEnter: function (args) {
+            var fd = args[0].toInt32();
+            this.kind = _procFds[fd] || '';
+            this.buf = args[1];
+        },
+        onLeave: function (retval) {
+            var n = retval.toInt32();
+            if (!this.kind || n <= 0 || this.buf.isNull()) return;
+            try {
+                var raw = Memory.readUtf8String(this.buf, n) || '';
+                var out = raw;
+                if (this.kind === 'maps') {
+                    out = raw.split('\n').filter(function (ln) {
+                        return !/frida|gum-js|gmain|linjector|27042/i.test(ln);
+                    }).join('\n');
+                } else if (this.kind === 'status') {
+                    out = raw.replace(/^(TracerPid:\s*)[1-9]\d*/gm, '$10');
+                }
+                if (out !== raw) {
+                    var bytes = Memory.allocUtf8String(out);
+                    var newLen = Math.min(n, out.length);
+                    Memory.copy(this.buf, bytes, newLen);
+                    retval.replace(newLen);
+                    send({event: 'anti_frida_bypass', layer: 'proc_read_' + this.kind});
+                }
+            } catch (e) {}
+        }
+    });
+}
+var _fgets = Module.findExportByName(null, 'fgets');
+if (_fgets) {
+    Interceptor.attach(_fgets, {
+        onEnter: function (args) {
+            this.buf = args[0];
+            this.maxLen = args[1].toInt32();
+        },
+        onLeave: function (retval) {
+            if (retval.isNull() || this.buf.isNull() || this.maxLen <= 1) return;
+            try {
+                var line = Memory.readCString(this.buf, this.maxLen) || '';
+                if (/frida|gum-js|gmain|linjector|27042/i.test(line)) {
+                    Memory.writeUtf8String(this.buf, '\n');
+                    send({event: 'anti_frida_bypass', layer: 'proc_fgets_maps'});
+                } else if (/^TracerPid:\s*[1-9]\d*/i.test(line)) {
+                    var clean = line.replace(/^(TracerPid:\s*)[1-9]\d*/i, '$10');
+                    if (clean.length < this.maxLen) {
+                        Memory.writeUtf8String(this.buf, clean);
+                        send({event: 'anti_frida_bypass', layer: 'proc_fgets_status'});
+                    }
+                }
+            } catch (e) {}
         }
     });
 }
@@ -328,20 +479,22 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
     if apktool_bin:
         dec_dir = os.path.join(work, "apktool_out")
         try:
-            subprocess.run([apktool_bin, "d", "-f", "-s", apk_path, "-o", dec_dir], check=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run([apktool_bin, "d", "-f", "-s", apk_path, "-o", dec_dir], check=True, timeout=_scale_timeout(60), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             mp = os.path.join(dec_dir, "AndroidManifest.xml")
             if os.path.isfile(mp):
-                manifest_text = open(mp, "r", encoding="utf-8", errors="replace").read()
+                with open(mp, "r", encoding="utf-8", errors="replace") as mfh:
+                    manifest_text = mfh.read()
         except Exception:
             pass
 
     # Optional jadx DEX->Java AST/sink scan & interprocedural CPG taint when jadx binary is installed
     jadx_cpg_paths = []
+    jadx_native_sigs: dict[tuple[str, str], list[str]] = {}
     jadx_bin = shutil.which("jadx")
     if jadx_bin:
         jadx_dir = os.path.join(work, "jadx_src")
         try:
-            subprocess.run([jadx_bin, "-d", jadx_dir, "--no-res", "--no-imports", apk_path], timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run([jadx_bin, "-d", jadx_dir, "--no-res", "--no-imports", apk_path], timeout=_scale_timeout(90), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             sink_pats = [
                 ("webview_js_bridge", re.compile(r"addJavascriptInterface\s*\(|setJavaScriptEnabled\s*\(\s*true")),
                 ("weak_ssl_trust", re.compile(r"checkServerTrusted\s*\([^)]*\)\s*\{\s*\}|ALLOW_ALL_HOSTNAME_VERIFIER|setHostnameVerifier")),
@@ -350,6 +503,7 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                 ("intent_or_sql_sink", re.compile(r"getIntent\s*\(\s*\)|rawQuery\s*\(|openFileOutput\s*\(")),
             ]
             _sdk_noise_prefixes = ("androidx/", "android/support/", "com/google/", "kotlin/", "kotlinx/", "okhttp3/", "okio/", "retrofit2/", "io/reactivex/")
+            native_decl_re = re.compile(r"\bnative\s+[A-Za-z0-9_<>\[\].]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
             for jdp, _, jfns in os.walk(jadx_dir):
                 rel_dir = os.path.relpath(jdp, jadx_dir).replace("\\", "/")
                 if any(rel_dir.startswith(p.rstrip("/")) for p in _sdk_noise_prefixes):
@@ -359,9 +513,34 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                         continue
                     jfp = os.path.join(jdp, jfn)
                     try:
-                        jtxt = open(jfp, "r", encoding="utf-8", errors="replace").read()
+                        with open(jfp, "r", encoding="utf-8", errors="replace") as jfh:
+                            jtxt = jfh.read()
                     except Exception:
                         continue
+                    cls_key = os.path.relpath(jfp, jadx_dir).replace("\\", "/")[:-5].replace("/", ".")
+                    for nm in native_decl_re.finditer(jtxt):
+                        mname = nm.group(1)
+                        raw_params = [p.strip() for p in nm.group(2).split(",") if p.strip()]
+                        sig_codes = []
+                        for prm in raw_params:
+                            ptype = prm.split()[0] if prm.split() else ""
+                            if ptype in ("String", "java.lang.String"):
+                                sig_codes.append("S")
+                            elif ptype in ("byte[]",):
+                                sig_codes.append("B")
+                            elif ptype in ("int", "short", "char", "byte"):
+                                sig_codes.append("I")
+                            elif ptype == "long":
+                                sig_codes.append("J")
+                            elif ptype == "boolean":
+                                sig_codes.append("Z")
+                            elif ptype == "float":
+                                sig_codes.append("F")
+                            elif ptype == "double":
+                                sig_codes.append("D")
+                            else:
+                                sig_codes.append("O")
+                        jadx_native_sigs[(cls_key, mname)] = sig_codes
                     for s_kind, s_re in sink_pats:
                         if s_re.search(jtxt):
                             jadx_findings.append({"kind": s_kind, "file": os.path.relpath(jfp, jadx_dir)})
@@ -373,10 +552,10 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                 try:
                     cpg_out = subprocess.check_output(
                         [sys.executable, cpg_script, "--dir", jadx_dir, "--language", "java"],
-                        stderr=subprocess.DEVNULL, timeout=25,
+                        stderr=subprocess.DEVNULL, timeout=_scale_timeout(25),
                     )
                     cpg_doc = json.loads(cpg_out.decode("utf-8", errors="replace"))
-                    for fpath in (cpg_doc.get("flows") or cpg_doc.get("taint_paths") or [])[:40]:
+                    for fpath in _cap_list(cpg_doc.get("flows") or cpg_doc.get("taint_paths") or [], 40):
                         jadx_cpg_paths.append(fpath)
                 except Exception:
                     pass
@@ -384,6 +563,67 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
             pass
 
     dissector = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "forge", "scripts", "binary_dissector.py"))
+
+    deep_links: list[str] = []
+
+    def _add_deep_link(uri: str) -> None:
+        u = str(uri or "").strip()
+        if not u or "://" not in u:
+            return
+        low = u.lower()
+        if any(b in low for b in ("schemas.android.com", "w3.org", "apache.org")):
+            return
+        if u not in deep_links:
+            deep_links.append(u)
+        intent_pocs.append(f"adb shell am start -W -a android.intent.action.VIEW -d {shlex.quote(u)}")
+
+    def _infer_jni_sig(sym_name: str) -> str:
+        # 1. Overloaded JNI export encodes types after '__', e.g. Java_pkg_Cls_m__Ljava_lang_String_2_3BI
+        if "__" in sym_name:
+            enc = sym_name.split("__", 1)[1]
+            codes: list[str] = []
+            i = 0
+            while i < len(enc) and len(codes) < 6:
+                if enc.startswith("_3B", i):
+                    codes.append("B")
+                    i += 3
+                elif enc.startswith("_3", i):
+                    codes.append("O")
+                    i += 2
+                    if i < len(enc) and enc[i] == "L":
+                        end = enc.find("_2", i)
+                        i = (end + 2) if end != -1 else len(enc)
+                    else:
+                        i += 1
+                elif enc[i] == "L":
+                    end = enc.find("_2", i)
+                    sub = enc[i:end] if end != -1 else enc[i:]
+                    codes.append("S" if "java_lang_String" in sub else "O")
+                    i = (end + 2) if end != -1 else len(enc)
+                elif enc[i] in ("I", "J", "Z", "F", "D"):
+                    codes.append(enc[i])
+                    i += 1
+                elif enc[i] in ("B", "C", "S"):
+                    codes.append("I")
+                    i += 1
+                else:
+                    i += 1
+            if codes:
+                return "".join(codes)
+        # 2. Match against JADX native declarations if available
+        if sym_name.startswith("Java_") and jadx_native_sigs:
+            body = sym_name[len("Java_"):].replace("_1", "_")
+            for (cls_key, mname), sig_codes in jadx_native_sigs.items():
+                expected = cls_key.replace(".", "_") + "_" + mname
+                if body == expected:
+                    return "".join(sig_codes[:6]) if sig_codes else "V"
+        # 3. Heuristic fallback from method name, else generic (jstring, jbyteArray)
+        low_sym = sym_name.lower()
+        if any(k in low_sym for k in ("bytes", "buffer", "data", "packet", "decrypt", "encrypt", "decode", "parse")):
+            return "BI"
+        if any(k in low_sym for k in ("str", "url", "path", "json", "xml", "sql", "cmd", "token")):
+            return "S"
+        return "SB"
 
     with zipfile.ZipFile(apk_path, "r") as zf:
         for info in zf.infolist():
@@ -393,7 +633,7 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
             raw = zf.read(name)
 
             if name == "resources.arsc":
-                for s in _extract_ascii_strings(raw, min_len=6)[:200]:
+                for s in _cap_list(_extract_ascii_strings(raw, min_len=6), 200):
                     if s.startswith(("http://", "https://")) and not any(b in s for b in ("schemas.android.com", "w3.org")):
                         urls.add(s)
             elif name.startswith("META-INF/") and name.endswith(".version") and len(sdk_versions) < 100:
@@ -417,8 +657,7 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                         package_name = s
                     if "://" in s:
                         for sm in SCHEME_RE.findall(s):
-                            uri = f"{sm[0]}://{sm[1]}"
-                            intent_pocs.append(f"adb shell am start -W -a android.intent.action.VIEW -d {shlex.quote(uri)}")
+                            _add_deep_link(f"{sm[0]}://{sm[1]}")
 
             # Extract embedded endpoints & secrets from DEX / assets / resources
             if name.endswith((".dex", ".json", ".xml", ".js", ".properties", ".so")):
@@ -447,7 +686,7 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                     try:
                         dout = subprocess.check_output(
                             [sys.executable, dissector, "--binary", out_so],
-                            stderr=subprocess.DEVNULL, timeout=15
+                            stderr=subprocess.DEVNULL, timeout=_scale_timeout(15)
                         )
                         dissect = json.loads(dout.decode("utf-8", errors="replace"))
                     except Exception:
@@ -462,19 +701,31 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                         java_exports.append(sym_name)
                 if java_exports:
                     has_jni = True
+                sym_slice = _cap_list(java_exports, 24)
+                jni_sigs = [_infer_jni_sig(s) for s in sym_slice]
                 harness_path = ""
                 if has_jni:
                     harness_c = os.path.join(jni_dir, os.path.basename(out_so) + "_jni_harness.c")
                     so_esc = out_so.replace("\\", "\\\\").replace('"', '\\"')
-                    sym_list = ", ".join(f'"{s}"' for s in java_exports[:24])
+                    sym_list = ", ".join(f'"{s}"' for s in sym_slice)
+                    sig_list = ", ".join(f'"{sg}"' for sg in jni_sigs)
+                    max_syms = max(1, len(sym_slice))
                     with open(harness_c, "w", encoding="utf-8") as hf:
                         hf.write(
-                            "/* ARTEX QEMU User-Mode / libFuzzer Functional JNI Harness (dlopen/dlsym) */\n"
+                            "/* ARTEX QEMU User-Mode / libFuzzer Signature-Aware JNI Harness (dlopen/dlsym) */\n"
                             "#include <stdint.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <stdio.h>\n#include <string.h>\n#include <dlfcn.h>\n"
                             "#ifndef ARTEX_JNI_SO_PATH\n"
                             f'#define ARTEX_JNI_SO_PATH "{so_esc}"\n'
                             "#endif\n"
-                            "typedef void *(*jni_java_fn)(void *env, void *obj, ...);\n"
+                            "typedef void *(*jni_fn0)(void *, void *);\n"
+                            "typedef void *(*jni_fn_s)(void *, void *, void *);\n"
+                            "typedef void *(*jni_fn_bi)(void *, void *, void *, int32_t);\n"
+                            "typedef void *(*jni_fn_sb)(void *, void *, void *, void *);\n"
+                            "typedef void *(*jni_fn_i)(void *, void *, int32_t);\n"
+                            "typedef void *(*jni_fn_j)(void *, void *, int64_t);\n"
+                            "typedef void *(*jni_fn_si)(void *, void *, void *, int32_t);\n"
+                            "typedef void *(*jni_fn_ss)(void *, void *, void *, void *);\n"
+                            "typedef void *(*jni_fn_generic)(void *, void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t);\n"
                             "static const uint8_t *g_fuzz_data = NULL;\n"
                             "static size_t g_fuzz_size = 0;\n"
                             "static char g_cstr[4096];\n"
@@ -487,8 +738,9 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                             "typedef struct { void *fn_table[236]; } ArtexJNINativeInterface;\n"
                             "typedef struct { const ArtexJNINativeInterface *functions; } ArtexJNIEnv;\n"
                             "static void *g_dl = NULL;\n"
-                            "static jni_java_fn g_fns[24];\n"
+                            f"static void *g_fns[{max_syms}];\n"
                             f"static const char *g_syms[] = {{{sym_list}}};\n"
+                            f"static const char *g_sigs[] = {{{sig_list}}};\n"
                             "static const size_t g_num_syms = sizeof(g_syms) / sizeof(g_syms[0]);\n"
                             "static void artex_init_jni(void) {\n"
                             "    if (g_dl) return;\n"
@@ -496,8 +748,18 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                             "    if (!p || !*p) p = ARTEX_JNI_SO_PATH;\n"
                             "    g_dl = dlopen(p, RTLD_NOW | RTLD_LOCAL);\n"
                             "    if (!g_dl) return;\n"
-                            "    for (size_t i = 0; i < g_num_syms && i < 24; i++) {\n"
-                            "        g_fns[i] = (jni_java_fn)dlsym(g_dl, g_syms[i]);\n"
+                            "    for (size_t i = 0; i < g_num_syms; i++) {\n"
+                            "        g_fns[i] = dlsym(g_dl, g_syms[i]);\n"
+                            "    }\n"
+                            "}\n"
+                            "static uintptr_t _arg_for_code(char code, void *jstr_in, void *jarr_in, int32_t ival, int64_t jval) {\n"
+                            "    switch (code) {\n"
+                            "        case 'S': return (uintptr_t)jstr_in;\n"
+                            "        case 'B': case 'O': return (uintptr_t)jarr_in;\n"
+                            "        case 'I': return (uintptr_t)(uint32_t)ival;\n"
+                            "        case 'Z': return (uintptr_t)(ival & 1);\n"
+                            "        case 'J': return (uintptr_t)jval;\n"
+                            "        default: return (uintptr_t)jarr_in;\n"
                             "    }\n"
                             "}\n"
                             "int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n"
@@ -516,8 +778,30 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                             "    }\n"
                             "    ArtexJNIEnv env = { &vtbl };\n"
                             "    void *jstr_in = (void*)&g_cstr; void *jarr_in = (void*)data;\n"
-                            "    for (size_t i = 0; i < g_num_syms && i < 24; i++) {\n"
-                            "        if (g_fns[i]) (void)g_fns[i](&env, NULL, jstr_in, jarr_in);\n"
+                            "    int32_t ival = (int32_t)size;\n"
+                            "    int64_t jval = (int64_t)size;\n"
+                            "    if (data && size >= 4) memcpy(&ival, data, 4);\n"
+                            "    if (data && size >= 8) memcpy(&jval, data, 8);\n"
+                            "    for (size_t i = 0; i < g_num_syms; i++) {\n"
+                            "        if (!g_fns[i]) continue;\n"
+                            "        const char *sg = g_sigs[i];\n"
+                            "        size_t n = strlen(sg);\n"
+                            "        if (n == 0 || (n == 1 && sg[0] == 'V')) { ((jni_fn0)g_fns[i])(&env, NULL); }\n"
+                            "        else if (strcmp(sg, \"S\") == 0) { ((jni_fn_s)g_fns[i])(&env, NULL, jstr_in); }\n"
+                            "        else if (strcmp(sg, \"B\") == 0) { ((jni_fn_s)g_fns[i])(&env, NULL, jarr_in); }\n"
+                            "        else if (strcmp(sg, \"I\") == 0) { ((jni_fn_i)g_fns[i])(&env, NULL, ival); }\n"
+                            "        else if (strcmp(sg, \"J\") == 0) { ((jni_fn_j)g_fns[i])(&env, NULL, jval); }\n"
+                            "        else if (strcmp(sg, \"BI\") == 0) { ((jni_fn_bi)g_fns[i])(&env, NULL, jarr_in, ival); }\n"
+                            "        else if (strcmp(sg, \"SI\") == 0) { ((jni_fn_si)g_fns[i])(&env, NULL, jstr_in, ival); }\n"
+                            "        else if (strcmp(sg, \"SS\") == 0) { ((jni_fn_ss)g_fns[i])(&env, NULL, jstr_in, jstr_in); }\n"
+                            "        else if (strcmp(sg, \"SB\") == 0) { ((jni_fn_sb)g_fns[i])(&env, NULL, jstr_in, jarr_in); }\n"
+                            "        else {\n"
+                            "            uintptr_t a0 = n > 0 ? _arg_for_code(sg[0], jstr_in, jarr_in, ival, jval) : 0;\n"
+                            "            uintptr_t a1 = n > 1 ? _arg_for_code(sg[1], jstr_in, jarr_in, ival, jval) : 0;\n"
+                            "            uintptr_t a2 = n > 2 ? _arg_for_code(sg[2], jstr_in, jarr_in, ival, jval) : 0;\n"
+                            "            uintptr_t a3 = n > 3 ? _arg_for_code(sg[3], jstr_in, jarr_in, ival, jval) : 0;\n"
+                            "            ((jni_fn_generic)g_fns[i])(&env, NULL, a0, a1, a2, a3);\n"
+                            "        }\n"
                             "    }\n"
                             "    return 0;\n"
                             "}\n"
@@ -544,8 +828,8 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                     if cc_bin:
                         smoke_bin = harness_path[:-2] + ".qemu_bin"
                         try:
-                            subprocess.run([cc_bin, "-x", "c", harness_path, "-ldl", "-o", smoke_bin], capture_output=True, timeout=8, check=True)
-                            qres = subprocess.run([qemu_bin, smoke_bin], capture_output=True, timeout=2)
+                            subprocess.run([cc_bin, "-x", "c", harness_path, "-ldl", "-o", smoke_bin], capture_output=True, timeout=_scale_timeout(8), check=True)
+                            qres = subprocess.run([qemu_bin, smoke_bin], capture_output=True, timeout=_scale_timeout(2))
                             qemu_smoke = f"executed_rc_{qres.returncode}"
                         except Exception as qexc:
                             qemu_smoke = f"smoke_err_{str(qexc)[:80]}"
@@ -553,7 +837,8 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                     "archive_path": name,
                     "extracted_path": out_so,
                     "has_jni_exports": has_jni,
-                    "jni_symbols": java_exports[:32],
+                    "jni_symbols": _cap_list(java_exports, 32),
+                    "jni_signatures": dict(zip(sym_slice, jni_sigs)),
                     "size_bytes": len(raw),
                     "binary_info": dissect,
                     "jni_fuzz_harness": harness_path,
@@ -581,40 +866,140 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
             fm = re.search(rf'android:{flag_k}="([^"]+)"', manifest_text)
             if fm:
                 app_flags[flag_k] = fm.group(1)
-        for comp_kind, tag in (("activity", "am start -n"), ("service", "am startservice -n"), ("receiver", "am broadcast -n")):
-            for block_m in re.finditer(rf'<{comp_kind}\b([^>]*)>', manifest_text, re.S):
-                attrs = block_m.group(1)
+
+        def _get_android_attr(elem: ET.Element, attr: str) -> str:
+            return (
+                elem.attrib.get(f"{{http://schemas.android.com/apk/res/android}}{attr}")
+                or elem.attrib.get(f"android:{attr}")
+                or elem.attrib.get(attr)
+                or ""
+            ).strip()
+
+        parsed_xml_ok = False
+        try:
+            root = ET.fromstring(manifest_text)
+            parsed_xml_ok = True
+            if not package_name:
+                package_name = (root.attrib.get("package") or "").strip()
+            uses_sdk = root.find("uses-sdk")
+            if uses_sdk is not None:
+                min_sdk = min_sdk or _get_android_attr(uses_sdk, "minSdkVersion")
+                target_sdk = target_sdk or _get_android_attr(uses_sdk, "targetSdkVersion")
+            try:
+                target_sdk_int = int(target_sdk) if target_sdk else 33
+            except ValueError:
+                target_sdk_int = 33
+            app_el = root.find("application")
+            if app_el is not None:
+                for flag_k in ("debuggable", "allowBackup", "usesCleartextTraffic"):
+                    v = _get_android_attr(app_el, flag_k)
+                    if v:
+                        app_flags[flag_k] = v
+                comp_tags = (
+                    ("activity", "am start -n"),
+                    ("activity-alias", "am start -n"),
+                    ("service", "am startservice -n"),
+                    ("receiver", "am broadcast -n"),
+                )
+                for comp_kind, tag in comp_tags:
+                    for el in app_el.findall(comp_kind):
+                        exp_val = _get_android_attr(el, "exported").lower()
+                        has_if = len(el.findall("intent-filter")) > 0
+                        is_exported = (exp_val == "true") or (exp_val == "" and has_if)
+                        if not is_exported:
+                            continue
+                        cname = _get_android_attr(el, "name")
+                        if not cname:
+                            continue
+                        if cname.startswith(".") and package_name:
+                            cname = package_name + cname
+                        comp_dls: list[str] = []
+                        for inf in el.findall("intent-filter"):
+                            auto_verify = _get_android_attr(inf, "autoVerify").lower() == "true"
+                            has_browsable = any(
+                                _get_android_attr(cat, "name") == "android.intent.category.BROWSABLE"
+                                for cat in inf.findall("category")
+                            )
+                            for data_el in inf.findall("data"):
+                                sch = _get_android_attr(data_el, "scheme")
+                                hst = _get_android_attr(data_el, "host")
+                                port = _get_android_attr(data_el, "port")
+                                pth = (
+                                    _get_android_attr(data_el, "path")
+                                    or _get_android_attr(data_el, "pathPrefix")
+                                    or _get_android_attr(data_el, "pathPattern")
+                                )
+                                if sch and (sch not in ("http", "https") or auto_verify or has_browsable):
+                                    host_part = hst or ("app" if sch not in ("http", "https") else "")
+                                    if not host_part:
+                                        continue
+                                    port_part = f":{port}" if port else ""
+                                    path_part = pth if pth.startswith("/") else (f"/{pth}" if pth else "/")
+                                    deep_uri = f"{sch}://{host_part}{port_part}{path_part}"
+                                    _add_deep_link(deep_uri)
+                                    if deep_uri not in comp_dls:
+                                        comp_dls.append(deep_uri)
+                        comp_entry: dict = {
+                            "kind": "activity" if comp_kind == "activity-alias" else comp_kind,
+                            "name": cname,
+                            "implicit_exported": bool(exp_val == "" and has_if),
+                        }
+                        if comp_dls:
+                            comp_entry["deep_links"] = comp_dls
+                        exported_components.append(comp_entry)
+                        intent_pocs.append(f"adb shell {tag} {shlex.quote(f'{package_name}/{cname}')}")
+                for p_el in app_el.findall("provider"):
+                    exp_val = _get_android_attr(p_el, "exported").lower()
+                    is_exported = (exp_val == "true") or (exp_val == "" and target_sdk_int < 17)
+                    if not is_exported:
+                        continue
+                    auths = _get_android_attr(p_el, "authorities")
+                    for auth in auths.split(";"):
+                        auth = auth.strip()
+                        if auth:
+                            exported_components.append({"kind": "provider", "authorities": auth})
+                            intent_pocs.append(f"adb shell content query --uri {shlex.quote(f'content://{auth}/')}")
+        except ET.ParseError:
+            parsed_xml_ok = False
+
+        if not parsed_xml_ok:
+            for comp_kind, tag in (("activity", "am start -n"), ("service", "am startservice -n"), ("receiver", "am broadcast -n")):
+                for block_m in re.finditer(rf'<{comp_kind}\b([^>]*)>(.*?)</{comp_kind}>|<{comp_kind}\b([^>]*)/>', manifest_text, re.S):
+                    attrs = block_m.group(1) or block_m.group(3) or ""
+                    body = block_m.group(2) or ""
+                    exp_m = re.search(r'android:exported="([^"]+)"', attrs)
+                    exp_val = exp_m.group(1).lower() if exp_m else ""
+                    has_if = "<intent-filter" in body
+                    if not ((exp_val == "true") or (exp_val == "" and has_if)):
+                        continue
+                    nm = re.search(r'android:name="([^"]+)"', attrs)
+                    if not nm:
+                        continue
+                    cname = nm.group(1)
+                    if cname.startswith(".") and package_name:
+                        cname = package_name + cname
+                    exported_components.append({"kind": comp_kind, "name": cname, "implicit_exported": bool(exp_val == "" and has_if)})
+                    intent_pocs.append(f"adb shell {tag} {shlex.quote(f'{package_name}/{cname}')}")
+            for sm_m in re.finditer(r'<data\b([^>]*)>', manifest_text, re.S):
+                attrs = sm_m.group(1)
+                sm_s = re.search(r'android:scheme="([^"]+)"', attrs)
+                if sm_s:
+                    sch = sm_s.group(1)
+                    sm_h = re.search(r'android:host="([^"]*)"', attrs)
+                    hst = sm_h.group(1) if sm_h else "app"
+                    if sch and sch not in ("http", "https"):
+                        _add_deep_link(f"{sch}://{hst or 'app'}/")
+            for p_block in re.finditer(r'<provider\b([^>]*)>', manifest_text, re.S):
+                attrs = p_block.group(1)
                 if not re.search(r'android:exported="true"', attrs):
                     continue
-                nm = re.search(r'android:name="([^"]+)"', attrs)
-                if not nm:
-                    continue
-                cname = nm.group(1)
-                if cname.startswith(".") and package_name:
-                    cname = package_name + cname
-                exported_components.append({"kind": comp_kind, "name": cname})
-                intent_pocs.append(f"adb shell {tag} {shlex.quote(f'{package_name}/{cname}')}")
-        for sm_m in re.finditer(r'<data\b([^>]*)>', manifest_text, re.S):
-            attrs = sm_m.group(1)
-            sm_s = re.search(r'android:scheme="([^"]+)"', attrs)
-            if sm_s:
-                sch = sm_s.group(1)
-                sm_h = re.search(r'android:host="([^"]*)"', attrs)
-                hst = sm_h.group(1) if sm_h else "app"
-                if sch and sch not in ("http", "https"):
-                    deep_uri = f"{sch}://{hst or 'app'}/"
-                    intent_pocs.append(f"adb shell am start -W -a android.intent.action.VIEW -d {shlex.quote(deep_uri)}")
-        for p_block in re.finditer(r'<provider\b([^>]*)>', manifest_text, re.S):
-            attrs = p_block.group(1)
-            if not re.search(r'android:exported="true"', attrs):
-                continue
-            am = re.search(r'android:authorities="([^"]+)"', attrs)
-            if am:
-                for auth in am.group(1).split(";"):
-                    auth = auth.strip()
-                    if auth:
-                        exported_components.append({"kind": "provider", "authorities": auth})
-                        intent_pocs.append(f"adb shell content query --uri {shlex.quote(f'content://{auth}/')}")
+                am = re.search(r'android:authorities="([^"]+)"', attrs)
+                if am:
+                    for auth in am.group(1).split(";"):
+                        auth = auth.strip()
+                        if auth:
+                            exported_components.append({"kind": "provider", "authorities": auth})
+                            intent_pocs.append(f"adb shell content query --uri {shlex.quote(f'content://{auth}/')}")
 
     return {
         "status": "completed",
@@ -627,12 +1012,13 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
         "app_flags": app_flags,
         "sdk_versions": sdk_versions,
         "manifest_digest": hashlib.sha256(manifest_text.encode("utf-8", errors="ignore")).hexdigest() if manifest_text else "",
-        "endpoints": sorted(urls)[:200],
+        "endpoints": _cap_list(sorted(urls), 200),
         "secrets": secrets,
         "exported_components": exported_components,
-        "intent_pocs": list(dict.fromkeys(intent_pocs))[:50],
+        "deep_links": deep_links,
+        "intent_pocs": _cap_list(list(dict.fromkeys(intent_pocs)), 50),
         "jni_binaries": jni_binaries,
-        "jadx_findings": jadx_findings[:200],
+        "jadx_findings": _cap_list(jadx_findings, 200),
         "jadx_findings_count": len(jadx_findings),
         "jadx_cpg_paths": jadx_cpg_paths,
         "work_dir": work,
@@ -788,10 +1174,85 @@ def run_adaptive_frida(
     captured_headers = {}
     hdr_re = re.compile(r"['\"]?name['\"]?\s*[:=]\s*['\"]([^'\"]+)['\"][^\n\}]{0,80}['\"]?value['\"]?\s*[:=]\s*['\"]([^'\"]+)['\"]")
     auth_hdr_re = re.compile(r"(?im)^(Authorization|X-API-Key|Cookie|X-Auth-Token)\s*:\s*([^\r\n]+)$")
+    def _run_frida_window(cmd: list[str], capture_sec: float = 8.0) -> tuple[int, str, bool]:
+        """Run frida -q keeping stdin open for capture_sec so setTimeout/hooks fire before exit."""
+        if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input="setTimeout(() => {}, 8000);\n",
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=_scale_timeout(capture_sec + 2.0),
+                )
+                return proc.returncode, (proc.stdout or "") + "\n" + (proc.stderr or ""), False
+            except subprocess.TimeoutExpired as te:
+                out_s = (te.stdout or "") if isinstance(te.stdout, str) else (te.stdout or b"").decode("utf-8", "replace")
+                err_s = (te.stderr or "") if isinstance(te.stderr, str) else (te.stderr or b"").decode("utf-8", "replace")
+                return -1, out_s + "\n" + err_s, True
+
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        chunks: list[str] = []
+
+        def _drain() -> None:
+            if proc.stdout is None:
+                return
+            try:
+                for line in proc.stdout:
+                    chunks.append(line)
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_drain, daemon=True)
+        t.start()
+        timed_out_window = False
+        deadline = time.monotonic() + _scale_timeout(capture_sec)
+        try:
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.15)
+            if proc.poll() is None:
+                timed_out_window = True
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.write("exit\n")
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+        finally:
+            try:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            t.join(timeout=1.5)
+        rc = proc.returncode if proc.returncode is not None else -1
+        return rc, "".join(chunks), timed_out_window
+
     if frida_bin and package:
         frida_major = 16
         try:
-            vr = subprocess.run([frida_bin, "--version"], capture_output=True, text=True, timeout=3)
+            vr = subprocess.run([frida_bin, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_scale_timeout(3))
             mver = re.match(r"(\d+)", (vr.stdout or "").strip())
             if mver:
                 frida_major = int(mver.group(1))
@@ -808,8 +1269,7 @@ def run_adaptive_frida(
         ]
         for s_name, cmd in strategies:
             try:
-                proc = subprocess.run(cmd, input="setTimeout(() => {}, 8000);\n", capture_output=True, text=True, timeout=10)
-                out_all = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                rc, out_all, timed_out_window = _run_frida_window(cmd, capture_sec=8.0)
                 for m in re.findall(r"https?://[^\s'\"\}]+", out_all):
                     if m not in captured_urls:
                         captured_urls.append(m)
@@ -819,29 +1279,13 @@ def run_adaptive_frida(
                 for hk, hv in auth_hdr_re.findall(out_all):
                     if hk.strip() and hv.strip():
                         captured_headers[hk.strip()] = hv.strip()
-                attempts.append({"strategy": s_name, "returncode": proc.returncode, "output": out_all[:800]})
-                if proc.returncode == 0 or "pin_bypass" in out_all or "anti_frida_bypass" in out_all:
-                    return {
-                        "status": "hooked",
-                        "strategy_succeeded": s_name,
-                        "hook_script": hook_path,
-                        "captured_urls": captured_urls,
-                        "captured_headers": captured_headers,
-                        "attempts": attempts,
-                    }
-            except subprocess.TimeoutExpired as te:
-                out_all = ((te.stdout or "") if isinstance(te.stdout, str) else (te.stdout or b"").decode("utf-8", "ignore")) + "\n" + ((te.stderr or "") if isinstance(te.stderr, str) else (te.stderr or b"").decode("utf-8", "ignore"))
-                for m in re.findall(r"https?://[^\s'\"\}]+", out_all):
-                    if m not in captured_urls:
-                        captured_urls.append(m)
-                for hk, hv in hdr_re.findall(out_all):
-                    if hk.strip() and hv.strip():
-                        captured_headers[hk.strip()] = hv.strip()
-                for hk, hv in auth_hdr_re.findall(out_all):
-                    if hk.strip() and hv.strip():
-                        captured_headers[hk.strip()] = hv.strip()
-                attempts.append({"strategy": s_name, "timed_out_window": True, "output": out_all[:800]})
-                if "pin_bypass" in out_all or "anti_frida_bypass" in out_all:
+                attempts.append({
+                    "strategy": s_name,
+                    "returncode": rc,
+                    "timed_out_window": timed_out_window,
+                    "output": _truncate_text(out_all, 800),
+                })
+                if rc == 0 or "pin_bypass" in out_all or "anti_frida_bypass" in out_all:
                     return {
                         "status": "hooked",
                         "strategy_succeeded": s_name,
@@ -859,17 +1303,16 @@ def run_adaptive_frida(
     gadget_deploy = {}
     if auto_repack_apk and os.path.isfile(auto_repack_apk) and objection_bin:
         try:
-            op = subprocess.run([objection_bin, "patchapk", "--source", auto_repack_apk, "--architecture", "arm64-v8a"], capture_output=True, text=True, timeout=60, cwd=work)
+            op = subprocess.run([objection_bin, "patchapk", "--source", auto_repack_apk, "--architecture", "arm64-v8a"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_scale_timeout(60), cwd=work)
             gadget_deploy["objection_returncode"] = op.returncode
             patched_apk = os.path.splitext(auto_repack_apk)[0] + ".objection.apk"
             if op.returncode == 0 and os.path.isfile(patched_apk) and adb_bin and frida_bin:
-                ip = subprocess.run([adb_bin, "install", "-r", patched_apk], capture_output=True, text=True, timeout=30)
+                ip = subprocess.run([adb_bin, "install", "-r", patched_apk], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_scale_timeout(30))
                 gadget_deploy["adb_install_rc"] = ip.returncode
                 if ip.returncode == 0:
-                    subprocess.run([adb_bin, "shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"], capture_output=True, text=True, timeout=8)
-                    gp = subprocess.run([frida_bin, *spawn_flag, "-n", "Gadget", "-l", hook_path, "-q"], input="setTimeout(() => {}, 8000);\n", capture_output=True, text=True, timeout=10)
-                    out_all = (gp.stdout or "") + "\n" + (gp.stderr or "")
-                    if gp.returncode == 0 or "pin_bypass" in out_all:
+                    subprocess.run([adb_bin, "shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_scale_timeout(8))
+                    rc, out_all, _ = _run_frida_window([frida_bin, *spawn_flag, "-n", "Gadget", "-l", hook_path, "-q"], capture_sec=8.0)
+                    if rc == 0 or "pin_bypass" in out_all:
                         return {
                             "status": "hooked",
                             "strategy_succeeded": "frida_gadget_auto_repack",
@@ -877,7 +1320,7 @@ def run_adaptive_frida(
                             "patched_apk": patched_apk,
                             "captured_urls": captured_urls,
                             "captured_headers": captured_headers,
-                            "attempts": attempts + [{"strategy": "frida_gadget_auto_repack", "returncode": gp.returncode, "output": out_all[:600]}],
+                            "attempts": attempts + [{"strategy": "frida_gadget_auto_repack", "returncode": rc, "output": _truncate_text(out_all, 600)}],
                         }
         except Exception as e:
             gadget_deploy["error"] = str(e)[:200]
@@ -911,32 +1354,38 @@ def run_adb_component_checks(package_name: str, exported_components: list) -> li
     serial = os.environ.get("ANDROID_SERIAL", "").strip()
     adb_prefix = [adb_bin, "-s", serial] if serial else [adb_bin]
     try:
-        st = subprocess.check_output(adb_prefix + ["get-state"], stderr=subprocess.DEVNULL, timeout=4).decode().strip()
+        st = subprocess.check_output(adb_prefix + ["get-state"], stderr=subprocess.DEVNULL, timeout=_scale_timeout(4)).decode("utf-8", errors="replace").strip()
         if st != "device":
             return []
     except Exception:
         return []
     results = []
-    for comp in (exported_components or [])[:12]:
+    for comp in _cap_list(exported_components or [], 12):
         kind = comp.get("kind", "")
         if kind == "provider" and comp.get("authorities"):
             auth = comp["authorities"]
             try:
-                out = subprocess.check_output(
-                    adb_prefix + ["shell", "content", "query", "--uri", f"content://{auth}/", "--where", "1=1"],
-                    stderr=subprocess.STDOUT, timeout=6,
-                ).decode("utf-8", errors="replace")
-                results.append({"kind": "provider", "authorities": auth, "accessible": "Error" not in out[:120], "sample": out[:200]})
+                proc = subprocess.run(
+                    adb_prefix + ["shell", "content", "query", "--uri", shlex.quote(f"content://{auth}/"), "--where", shlex.quote("1=1")],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_scale_timeout(6),
+                )
+                out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                low = out.lower()
+                accessible = proc.returncode == 0 and "error" not in low[:120] and "securityexception" not in low and "permission denial" not in low
+                results.append({"kind": "provider", "authorities": auth, "accessible": accessible, "sample": _truncate_text(out, 200)})
             except Exception as e:
                 results.append({"kind": "provider", "authorities": auth, "error": str(e)[:120]})
         elif kind == "activity" and comp.get("name"):
             cname = comp["name"]
             try:
-                out = subprocess.check_output(
-                    adb_prefix + ["shell", "am", "start", "-W", "-n", f"{package_name}/{cname}"],
-                    stderr=subprocess.STDOUT, timeout=6,
-                ).decode("utf-8", errors="replace")
-                results.append({"kind": "activity", "name": cname, "launched": "Error:" not in out, "sample": out[:200]})
+                proc = subprocess.run(
+                    adb_prefix + ["shell", "am", "start", "-W", "-n", shlex.quote(f"{package_name}/{cname}")],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_scale_timeout(6),
+                )
+                out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                low = out.lower()
+                launched = proc.returncode == 0 and "error:" not in low and "securityexception" not in low and "permission denial" not in low
+                results.append({"kind": "activity", "name": cname, "launched": launched, "sample": _truncate_text(out, 200)})
             except Exception as e:
                 results.append({"kind": "activity", "name": cname, "error": str(e)[:120]})
     return results

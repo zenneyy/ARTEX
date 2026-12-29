@@ -2,6 +2,8 @@
 name: remediation
 description: Automated dual-criteria vulnerability repair, copy-on-write transactional Virtual File System (VFS), revertible multi-hunk patch synthesis, and cross-binary differential patch fuzzing.
 tags:
+  cwe: [CWE-119, CWE-787, CWE-190, CWE-476, CWE-416]
+  attack: [T1190, T1203]
   class: [remediation, patching, vfs, diff-engine, differential-fuzzing]
 ---
 

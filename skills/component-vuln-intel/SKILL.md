@@ -34,7 +34,7 @@ tags:
 
 ## nuclei 的正确用法
 
-- 先确认模板覆盖：`nuclei -t <匹配的模板/标签> -u <url> -severity high,critical -stats`；
+- 先确认模板覆盖：`nuclei -t <匹配的模板/标签> -u <url> -stats`（按目标技术栈覆盖 `critical,high,medium,low,info` 暴露面，不盲目过滤中低危配置与信息泄露线索以免漏掉利用链起点）；
 - 平台工具 `scan_with_nuclei` 会组好命令并留流量；自己跑时结果落文件后 `save_evidence`；
 - 平台配了出口代理时，手工 `nuclei` 命令一律追加 `-proxy "$EGRESS_PROXY"`；`scan_with_nuclei` 已自动带，不要重复加。
 - 模板命中 ≠ 漏洞：核对请求/响应是否真的触发（有些模板只匹配版本 banner）；
@@ -43,7 +43,7 @@ tags:
 ## PoC 使用纪律
 
 - 公开 PoC 常带反连/写文件行为：先读代码，确认不会破坏目标（无 rm/无加密/无批量）；
-- 需要 OOB 时用平台回连器（`listener_start` 或 interactsh）留证；
+- 需要 OOB 时用平台内建回连器（`listener_start` / `oast_token` 或 `web_burp_generate_collaborator`）留证（egress-guard 沙箱禁用外部公网 OAST）；
 - 利用失败也落 fact（哪一步失败、错误特征），避免换人再打一遍。
 
 ## 高频组件优先表（先看这些）

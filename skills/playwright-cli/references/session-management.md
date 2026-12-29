@@ -1,5 +1,7 @@
 # Browser Session Management
 
+> **ARTEX Tooling Alignment**: For automated SPA state-graph discovery or human-assisted login/clearance in ARTEX tasks, use `web_crawl_spa`, `web_crawl_state_graph`, and `request_human_browser_clearance`; use `playwright-cli` when manual CLI session control or CDP attachment is needed.
+
 Run multiple isolated browser sessions concurrently with state persistence.
 
 ## Named Browser Sessions
@@ -133,10 +135,10 @@ When `--session` is not provided, the session is named after the channel (e.g. `
 
 ### Attach via CDP endpoint
 
-Connect to a browser that exposes a Chrome DevTools Protocol endpoint:
+Connect to a browser that exposes a Chrome DevTools Protocol endpoint (parameterized via `ARTEX_CDP_ENDPOINT`):
 
 ```bash
-playwright-cli attach --cdp=http://localhost:9222
+playwright-cli attach --cdp="${ARTEX_CDP_ENDPOINT:-http://localhost:9222}"
 ```
 
 ### Attach via browser extension

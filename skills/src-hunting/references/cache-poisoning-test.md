@@ -1,6 +1,6 @@
 > 结构：上半原有是主线（unkeyed / 欺骗）；下半补充 + 文末附件加深。先确认缓存键再打投毒。短表「缓存欺骗偷会话页」在原有「四、Web 缓存欺骗」下，用标题搜即可。
 >
-> 写不写只认 `~/.grok/rules/vuln-report-format.md`。只探到缓存键、没有投毒/偷会话 → 继续跟投毒/偷会话。有会话个人页/账单/`/api/me` 就可以打后缀，不必先看见 `X-Cache`。没这类页，不要为了勾表空加 `.css`。
+> 写不写只认 [../rules/vuln-report-format.md](../rules/vuln-report-format.md)。只探到缓存键、没有投毒/偷会话 → 继续跟投毒/偷会话。有会话个人页/账单/`/api/me` 就可以打后缀，不必先看见 `X-Cache`。没这类页，不要为了勾表空加 `.css`。
 
 ## 一、原有知识库
 
@@ -433,7 +433,7 @@ curl "https://target.com/profile/victim.css"
 
 ---
 
-## 十一、参考资源
+## 十、参考资源
 
 ```
 # Web Cache Poisoning 研究
@@ -643,7 +643,7 @@ X-Forwarded-Host: evil.com
 
 ---
 
-## 6. TESTING CHECKLIST
+## 7. TESTING CHECKLIST
 
 ```
 □ Identify CDN/cache layer (X-Cache, Age, Via headers)
@@ -1001,7 +1001,7 @@ GET /page;jsessionid=abc;param=value HTTP/1.1
 
 ## 6. CDN-SPECIFIC BEHAVIOR
 
-### 6.1 Cloudflare
+### 6.1 Cloudflare (CDN Cache Key & Rules)
 
 ```
 ### Cache status header: cf-cache-status

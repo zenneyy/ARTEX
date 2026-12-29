@@ -23,12 +23,19 @@ OUT=""
 APPID=""
 QUALITY="auto"
 
+need_val() {
+  if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+    echo "选项 $1 缺少参数" >&2
+    exit 2
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --in) IN="${2:-}"; shift 2 ;;
-    --out) OUT="${2:-}"; shift 2 ;;
-    --appid) APPID="${2:-}"; shift 2 ;;
-    --quality) QUALITY="${2:-}"; shift 2 ;;
+    --in) need_val "$@"; IN="$2"; shift 2 ;;
+    --out) need_val "$@"; OUT="$2"; shift 2 ;;
+    --appid) need_val "$@"; APPID="$2"; shift 2 ;;
+    --quality) need_val "$@"; QUALITY="$2"; shift 2 ;;
     -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "未知参数: $1" >&2; exit 2 ;;
   esac
@@ -63,8 +70,9 @@ gate_json() {
   "$PY" "$SCRIPT_DIR/quality_gate.py" --dir "$1" 2>/dev/null || true
 }
 
-# ── 1. 输入归一化（zip 安全解压） ─────────────────────────────
+# ── 1. 输入归一化（zip 安全解压，单文件不扫同级目录） ────────
 SRC="$IN"
+SINGLE_PKG=""
 if [ -f "$IN" ]; then
   case "$IN" in
     *.zip|*.ZIP)
@@ -73,29 +81,41 @@ if [ -f "$IN" ]; then
       "$PY" - "$IN" "$ZIPDIR" <<'PY'
 import os, sys, zipfile
 src, dst = sys.argv[1], sys.argv[2]
+dst_real = os.path.realpath(dst)
 count = 0
 total = 0
 with zipfile.ZipFile(src) as z:
     for info in z.infolist():
-        name = info.filename.replace("\\", "/")
-        if name.startswith("/") or ".." in name.split("/"):
-            raise SystemExit("unsafe zip entry: " + name)
+        if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+            raise SystemExit("unsafe symlink zip entry: " + info.filename)
+        name = info.filename.replace("\\", "/").lstrip("/")
+        if not name or ".." in name.split("/"):
+            raise SystemExit("unsafe zip entry: " + info.filename)
         if info.is_dir():
             continue
         count += 1
-        total += info.file_size
-        if count > 20000 or total > 512 * 1024 * 1024:
-            raise SystemExit("zip too many/large entries")
-        out = os.path.join(dst, name)
+        if count > 20000:
+            raise SystemExit("zip too many entries")
+        out = os.path.realpath(os.path.join(dst_real, name))
+        if os.path.commonpath([dst_real, out]) != dst_real:
+            raise SystemExit("unsafe zip traversal: " + info.filename)
         os.makedirs(os.path.dirname(out), exist_ok=True)
         with z.open(info) as r, open(out, "wb") as w:
-            w.write(r.read())
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 512 * 1024 * 1024:
+                    raise SystemExit("zip extracted bytes exceed limit")
+                w.write(chunk)
 print("unzipped %d files" % count)
 PY
       [ $? -eq 0 ] || { echo "zip 解压失败/含不安全条目" >&2; exit 3; }
       SRC="$ZIPDIR"
       ;;
     *)
+      SINGLE_PKG="$IN"
       SRC="$(cd "$(dirname "$IN")" && pwd)"
       ;;
   esac
@@ -104,9 +124,13 @@ fi
 # ── 2. 收集包 ─────────────────────────────────────────────────
 # 不用 mapfile（macOS bash 3.2 没有），用 while + 索引数组。
 PKGS=()
-while IFS= read -r p; do
-  [ -n "$p" ] && PKGS+=("$p")
-done < <(find "$SRC" -type f -name '*.wxapkg' -not -path "$OUT/*" | sort)
+if [ -n "$SINGLE_PKG" ]; then
+  PKGS+=("$SINGLE_PKG")
+else
+  while IFS= read -r p; do
+    [ -n "$p" ] && PKGS+=("$p")
+  done < <(find "$SRC" -type f -name '*.wxapkg' -not -path "$OUT/*" | sort)
+fi
 if [ "${#PKGS[@]}" -eq 0 ]; then
   echo "未找到任何 .wxapkg（输入: $SRC）" >&2
   exit 3
@@ -177,7 +201,9 @@ run_quality_tool() {
   [ "$QUALITY" = "auto" ] || [ "$QUALITY" = "$name" ] || return 1
   rm -rf "$outdir"
   mkdir -p "$(dirname "$outdir")"
-  if run_with_timeout 900 "$@" >"$WORK/${name}.log" 2>&1; then
+  local tsec
+  tsec="$("$PY" -c 'import os; print(max(10, int(900 * max(0.1, float(os.environ.get("ARTEX_TIMEOUT_SCALE","1") or 1)))))' 2>/dev/null || echo 900)"
+  if run_with_timeout "$tsec" "$@" >"$WORK/${name}.log" 2>&1; then
     local score; score="$(gate_score "$outdir")"
     log "$name: score=$score log=$WORK/${name}.log"
     return 0
@@ -230,7 +256,7 @@ if [ "$BEST_SCORE" = "0" ] && [ -z "$(ls -A "$WORK/raw" 2>/dev/null)" ]; then
   echo "解包失败：AppID 未知或包格式不支持（raw 为空，质量分 0）" >&2
   exit 4
 fi
-ln -sfn "$BEST" "$WORK/source"
+ln -sfn "$BEST" "$WORK/source" 2>/dev/null || { rm -rf "$WORK/source" && cp -a "$BEST" "$WORK/source"; }
 log "最优产物: $BEST (score=$BEST_SCORE)"
 
 # ── 7. 写 manifest ──────────────────────────────────────────

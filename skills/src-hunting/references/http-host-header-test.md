@@ -62,13 +62,13 @@ The most common and impactful Host header attack.
 
 ```http
 POST /forgot-password HTTP/1.1
-Host: attacker-collaborator.burpcollaborator.net
+Host: ${OAST_DOMAIN}
 Content-Type: application/x-www-form-urlencoded
 
 email=victim@target.com
 ```
 
-Check Burp Collaborator for incoming HTTP request with the reset token.
+Using ARTEX `listener_start` + `oast_token` (or authorized callback host), check `listener_sessions` for incoming HTTP/DNS requests carrying the reset token.
 
 ### Variants
 
@@ -260,10 +260,10 @@ Connection 1:
 
 This works against proxies that perform Host validation only on the first request of a keep-alive connection.
 
-### Testing
+### Testing Connection-State Host Splitting
 
 ```
-1. Use Burp Repeater with "Connection: keep-alive"
+1. Use Burp Repeater (`burp_send_http_request`) or persistent HTTP/1.1 socket with "Connection: keep-alive"
 2. Send normal request first
 3. On same connection, send request with manipulated Host
 4. Check if second request is processed differently

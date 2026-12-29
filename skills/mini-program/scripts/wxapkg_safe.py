@@ -81,14 +81,15 @@ def aes_cbc_decrypt(key, data):
 
 
 def decrypt_v1mmwx(data, appid):
-    ensure(len(appid) >= 2, "bad_appid", "AppID 至少 2 个字符")
+    ensure(isinstance(appid, str) and len(appid) >= 2, "bad_appid", "AppID 至少 2 个字符")
+    ensure(appid.isascii(), "bad_appid", "AppID 必须为 ASCII 字符串")
     ensure(len(data) >= 6 + 1024, "truncated", "V1MMWX 数据不足 1030 字节")
     key = derive_key(appid)
     head = aes_cbc_decrypt(key, data[6:6 + 1024])[:1023]
-    xor_key = ord(appid[-2])
+    xor_key = ord(appid[-2]) & 0xFF
     tail = bytes(b ^ xor_key for b in data[6 + 1024:])
     plain = head + tail
-    ensure(plain[0] == 0xBE and plain[13] == 0xED, "bad_plain", "解密结果缺少 0xBE/0xED 标记（AppID 可能不对）")
+    ensure(len(plain) >= 18 and plain[0] == 0xBE and plain[13] == 0xED, "bad_plain", "解密结果缺少 0xBE/0xED 标记（AppID 可能不对）")
     return plain
 
 
@@ -141,6 +142,7 @@ def parse_wxapkg(data):
 
     pos = 18
     entries = []
+    seen_names = set()
     for _ in range(file_count):
         ensure(pos + 4 <= size, "bad_index", "索引截断(nameLen)")
         nlen = u32(data, pos)
@@ -153,6 +155,8 @@ def parse_wxapkg(data):
         except UnicodeDecodeError:
             raise PkgError("bad_index", "文件名不是合法 UTF-8")
         name = sanitize_name(name)
+        ensure(name not in seen_names, "duplicate_name", "重复文件路径: %s" % name)
+        seen_names.add(name)
         ensure(pos + 8 <= size, "bad_index", "索引截断(offset/size)")
         off = u32(data, pos)
         sz = u32(data, pos + 4)
@@ -181,8 +185,8 @@ def parse_wxapkg(data):
     for e in entries:
         base = 0 if mode == "absolute" else data_start
         abs_off = base + e["offset"]
-        ensure(abs_off >= 0 and abs_off + e["size"] <= size, "bad_offset",
-               "文件越界: %s off=%d size=%d" % (e["name"], abs_off, e["size"]))
+        ensure(abs_off >= data_start and abs_off + e["size"] <= size, "bad_offset",
+               "文件越界或落入头部区域: %s off=%d size=%d data_start=%d" % (e["name"], abs_off, e["size"], data_start))
         e["abs_offset"] = abs_off
 
     return {
@@ -193,6 +197,17 @@ def parse_wxapkg(data):
         "data_start": data_start,
         "entries": entries,
     }
+
+
+def _cap_entries(items):
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    if raw:
+        try:
+            lim = max(0, int(raw))
+            return items if lim == 0 else items[:lim]
+        except Exception:
+            pass
+    return items[:50]
 
 
 def cmd_info(args):
@@ -207,7 +222,7 @@ def cmd_info(args):
             "index_len": parsed["index_len"],
             "body_len": parsed["body_len"],
             "offset_mode": parsed["offset_mode"],
-            "entries": [{"name": e["name"], "size": e["size"]} for e in parsed["entries"][:50]],
+            "entries": _cap_entries([{"name": e["name"], "size": e["size"]} for e in parsed["entries"]]),
         })
     elif kind == "mac_legacy":
         info["note"] = "macOS <3.8 旧加密包，需要 Frida 提取密钥后另行解密"
@@ -255,13 +270,21 @@ def cmd_extract(args):
     total = sum(e["size"] for e in parsed["entries"])
     ensure(total <= max_total, "too_large", "解压总量超过上限: %d" % total)
 
-    out_root = os.path.abspath(args.out)
+    out_root = os.path.realpath(args.out)
     os.makedirs(out_root, exist_ok=True)
     written = 0
     for e in parsed["entries"]:
-        dst = os.path.abspath(os.path.join(out_root, e["name"]))
+        rel_parts = e["name"].split("/")
+        cur = out_root
+        for part in rel_parts[:-1]:
+            cur = os.path.join(cur, part)
+            if os.path.islink(cur):
+                raise PkgError("unsafe_name", "路径含符号链接越界风险: %s" % e["name"])
+        dst = os.path.realpath(os.path.join(out_root, e["name"]))
         if os.path.commonpath([out_root, dst]) != out_root:
             raise PkgError("unsafe_name", "路径越界: %s" % e["name"])
+        if os.path.islink(dst):
+            raise PkgError("unsafe_name", "目标文件为符号链接: %s" % e["name"])
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         with open(dst, "wb") as f:
             f.write(data[e["abs_offset"]:e["abs_offset"] + e["size"]])

@@ -280,10 +280,20 @@ def build_call_graph(project_dir: str, source_files: list = None) -> tuple:
         for f in funcs:
             name_counts[f["name"]] = name_counts.get(f["name"], 0) + 1
 
-    # 1. First pass: extract all function definitions with file-qualified keys when symbols collide
+    # 1. First pass: extract all function definitions with relative-path qualified keys when symbols collide
+    def _rel_file_key(fpath: str) -> str:
+        try:
+            rel = os.path.relpath(fpath, str(p)).replace("\\", "/")
+            if not rel.startswith(".."):
+                return rel
+        except Exception:
+            pass
+        return Path(fpath).name
+
     for f in parsed_funcs:
         fname = f["name"]
-        node_key = fname if name_counts.get(fname, 0) <= 1 else f"{Path(f['file']).name}::{fname}"
+        rel_f = _rel_file_key(f["file"])
+        node_key = fname if name_counts.get(fname, 0) <= 1 else f"{rel_f}::{fname}"
         all_functions.setdefault(node_key, []).append(f)
 
         is_entrypoint = (fname == "main" or fname.startswith("LLVMFuzzerTestOneInput") or fname.startswith("fuzzerTestOneInput"))
@@ -291,6 +301,7 @@ def build_call_graph(project_dir: str, source_files: list = None) -> tuple:
             node_key,
             symbol_name=fname,
             file=f["file"],
+            rel_file=rel_f,
             start_line=f["start_line"],
             end_line=f["end_line"],
             return_type=f["return_type"],
@@ -300,24 +311,33 @@ def build_call_graph(project_dir: str, source_files: list = None) -> tuple:
             is_entrypoint=is_entrypoint,
         )
 
-    # 2. Second pass: resolve edges (caller -> callee), preferring same-file qualified targets first
+    # 2. Second pass: resolve edges (caller -> callee), handling obj.method / this->method / Ns::method
     for caller_key, f_list in all_functions.items():
         for f in f_list:
-            caller_file = Path(f["file"]).name
+            caller_rel = _rel_file_key(f["file"])
             for call in f["calls"]:
                 callee_name = call["callee"]
-                same_file_key = f"{caller_file}::{callee_name}"
-                if G.has_node(same_file_key):
-                    callee_key = same_file_key
+                short_callee = callee_name.split("->")[-1].split(".")[-1].split("::")[-1]
+                same_file_exact = f"{caller_rel}::{callee_name}"
+                same_file_short = f"{caller_rel}::{short_callee}"
+                if G.has_node(same_file_exact):
+                    callee_key = same_file_exact
+                elif G.has_node(same_file_short):
+                    callee_key = same_file_short
                 elif G.has_node(callee_name):
                     callee_key = callee_name
+                elif G.has_node(short_callee):
+                    callee_key = short_callee
                 else:
-                    matched = [k for k in G.nodes() if k.endswith("::" + callee_name)]
+                    matched = [
+                        k for k in G.nodes()
+                        if k.endswith("::" + callee_name) or (short_callee and k.endswith("::" + short_callee))
+                    ]
                     callee_key = matched[0] if matched else callee_name
                     if not G.has_node(callee_key):
                         G.add_node(
                             callee_key,
-                            symbol_name=callee_name,
+                            symbol_name=short_callee or callee_name,
                             file="external",
                             start_line=0,
                             end_line=0,
@@ -350,9 +370,18 @@ def main():
     sources = []
     if args.compile_commands and os.path.exists(args.compile_commands):
         try:
-            with open(args.compile_commands, "r", encoding="utf-8") as f:
+            with open(args.compile_commands, "r", encoding="utf-8", errors="replace") as f:
                 comp_db = json.load(f)
-                sources = [item["file"] for item in comp_db if "file" in item]
+                for item in comp_db:
+                    raw_file = item.get("file", "")
+                    if not raw_file:
+                        continue
+                    item_dir = item.get("directory") or project_dir
+                    resolved = raw_file if os.path.isabs(raw_file) else os.path.normpath(os.path.join(item_dir, raw_file))
+                    if "CMakeFiles" in Path(resolved).parts or Path(resolved).name.startswith(("CompilerId", "CMakeCCompilerId", "CMakeCXXCompilerId")):
+                        continue
+                    if os.path.isfile(resolved):
+                        sources.append(resolved)
         except Exception:
             sources = []
 
@@ -363,7 +392,10 @@ def main():
     externals = [n for n, d in G.nodes(data=True) if d.get("is_external")]
     defined_funcs = [n for n, d in G.nodes(data=True) if not d.get("is_external")]
 
-    graph_data = nx.node_link_data(G)
+    try:
+        graph_data = nx.node_link_data(G, edges="links")
+    except TypeError:
+        graph_data = nx.node_link_data(G)
     summary = {
         "project_dir": project_dir,
         "total_nodes": G.number_of_nodes(),

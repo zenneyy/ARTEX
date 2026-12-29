@@ -19,7 +19,33 @@ from pathlib import Path
 COV_PATTERN = re.compile(r'cov:\s*(?P<cov>\d+)\s+ft:\s*(?P<ft>\d+)')
 EXEC_PATTERN = re.compile(r'exec/s:\s*(?P<exec>\d+)')
 DONE_PATTERN = re.compile(r'Done\s+(?P<runs>\d+)\s+runs')
-CRASH_PATTERN = re.compile(r'(ERROR:\s*AddressSanitizer|Assertion|Segmentation fault|SIGSEGV|SIGABRT|LeakSanitizer)')
+CRASH_PATTERN = re.compile(
+    r'(ERROR:\s*(?:AddressSanitizer|LeakSanitizer)|'
+    r'WARNING:\s*(?:MemorySanitizer|ThreadSanitizer)|'
+    r'runtime error:|UndefinedBehaviorSanitizer|'
+    r'Assertion .* failed|Segmentation fault|SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE|DEADLYSIGNAL)'
+)
+
+
+def _scaled_timeout(base: float) -> float:
+    raw = (os.environ.get("ARTEX_TIMEOUT_SCALE") or "").strip()
+    try:
+        scale = float(raw) if raw else 1.0
+    except ValueError:
+        scale = 1.0
+    return max(0.2, base * max(0.1, scale))
+
+
+def _truncate_text(text: str, default_limit: int) -> str:
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    try:
+        lim = int(raw) if raw else default_limit
+    except ValueError:
+        lim = default_limit
+    if lim <= 0:
+        return text
+    return text[:lim]
+
 
 class HarnessViabilityVerifier:
     """
@@ -57,7 +83,9 @@ class HarnessViabilityVerifier:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                timeout=self.timeout + 2,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_scaled_timeout(self.timeout + 2),
                 env=env
             )
             raw_out = (res.stderr or "") + "\n" + (res.stdout or "")
@@ -90,13 +118,14 @@ class HarnessViabilityVerifier:
         crash_detected = False
         crash_reason = ""
 
-        # Check for ASan or fatal crashes
+        # Check for ASan/UBSan/MSan/TSan or non-zero exit crashes (never skip just because "Done" appeared).
         crash_match = CRASH_PATTERN.search(raw_output)
-        if crash_match or exit_code != 0:
-            # Check if exit code is 0 and Done runs appeared (clean exit)
-            if "Done" not in raw_output and exit_code != 0:
-                crash_detected = True
-                crash_reason = crash_match.group(0) if crash_match else f"Non-zero exit code: {exit_code}"
+        if crash_match:
+            crash_detected = True
+            crash_reason = crash_match.group(0)
+        elif exit_code != 0:
+            crash_detected = True
+            crash_reason = f"Non-zero exit code: {exit_code}"
 
         for m in COV_PATTERN.finditer(raw_output):
             cov = int(m.group('cov'))
@@ -143,7 +172,7 @@ class HarnessViabilityVerifier:
             "crash_reason": crash_reason,
             "verdict": verdict,
             "viability_score": score,
-            "raw_output_snippet": raw_output[:500]
+            "raw_output_snippet": _truncate_text(raw_output, 500)
         }
 
 def main():

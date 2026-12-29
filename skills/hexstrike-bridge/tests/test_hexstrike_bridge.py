@@ -10,9 +10,33 @@ import hexstrike_bridge
 
 
 class _MockHexStrikeHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"healthy"}')
+            return
+        self.send_response(404)
+        self.end_headers()
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0") or 0)
         body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        if self.path == "/api/tools/subfinder" and body.get("raw_len"):
+            n = int(body["raw_len"])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(("A" * n).encode("utf-8"))
+            return
+        if self.path == "/api/tools/subfinder" and body.get("err_len"):
+            n = int(body["err_len"])
+            self.send_response(500)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(("E" * n).encode("utf-8"))
+            return
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -79,6 +103,72 @@ class TestHexStrikeBridge(unittest.TestCase):
         )
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["result"]["echo_target"], "https://example.com/api")
+
+    def test_blocks_extended_target_fields_and_dry_run_active_routes(self):
+        for field in ("rhost", "webhook_url", "oob_url"):
+            with self.assertRaises(ValueError, msg=f"expected SSRF block for {field}"):
+                hexstrike_bridge.call_hexstrike_bridge(
+                    "/api/tools/katana",
+                    {field: "http://169.254.169.254/latest/meta-data/"},
+                    server_url=f"http://127.0.0.1:{self.port}",
+                )
+        with self.assertRaises(ValueError):
+            hexstrike_bridge.call_hexstrike_bridge(
+                "/api/tools/katana",
+                {"cidr": "169.254.0.0/16"},
+                server_url=f"http://127.0.0.1:{self.port}",
+            )
+        prev_dry = os.environ.get("ARTEX_PROGRAM_DRY_RUN")
+        os.environ["ARTEX_PROGRAM_DRY_RUN"] = "1"
+        try:
+            with self.assertRaises(ValueError):
+                hexstrike_bridge.call_hexstrike_bridge(
+                    "/api/tools/nuclei",
+                    {"url": "https://example.com"},
+                    server_url=f"http://127.0.0.1:{self.port}",
+                )
+            hres = hexstrike_bridge.call_hexstrike_bridge(
+                "/health",
+                server_url=f"http://127.0.0.1:{self.port}",
+            )
+            self.assertEqual(hres["status"], "ok")
+            self.assertEqual(hres["result"]["status"], "healthy")
+        finally:
+            if prev_dry is None:
+                os.environ.pop("ARTEX_PROGRAM_DRY_RUN", None)
+            else:
+                os.environ["ARTEX_PROGRAM_DRY_RUN"] = prev_dry
+
+    def test_truncate_limit_zero_is_unlimited_and_positive_truncates(self):
+        prev_lim = os.environ.get("ARTEX_TRUNCATE_LIMIT")
+        try:
+            os.environ["ARTEX_TRUNCATE_LIMIT"] = "0"
+            res_raw = hexstrike_bridge.call_hexstrike_bridge(
+                "/api/tools/subfinder",
+                {"raw_len": 5000},
+                server_url=f"http://127.0.0.1:{self.port}",
+            )
+            self.assertEqual(len(res_raw["result"]["raw"]), 5000)
+
+            res_err = hexstrike_bridge.call_hexstrike_bridge(
+                "/api/tools/subfinder",
+                {"err_len": 3000},
+                server_url=f"http://127.0.0.1:{self.port}",
+            )
+            self.assertEqual(len(res_err["error"]), 3000)
+
+            os.environ["ARTEX_TRUNCATE_LIMIT"] = "64"
+            res_cap = hexstrike_bridge.call_hexstrike_bridge(
+                "/api/tools/subfinder",
+                {"raw_len": 500},
+                server_url=f"http://127.0.0.1:{self.port}",
+            )
+            self.assertEqual(len(res_cap["result"]["raw"]), 64)
+        finally:
+            if prev_lim is None:
+                os.environ.pop("ARTEX_TRUNCATE_LIMIT", None)
+            else:
+                os.environ["ARTEX_TRUNCATE_LIMIT"] = prev_lim
 
 
 if __name__ == "__main__":

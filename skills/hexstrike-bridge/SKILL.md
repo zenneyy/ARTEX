@@ -3,6 +3,8 @@ name: hexstrike-bridge
 description: Hardened HexStrike CLI adapter workflow inside ARTEX sandbox — exposes katana/gau/arjun/feroxbuster web discovery, dalfox/nikto/wpscan active scanning, enum4linux-ng/ldapsearch/smbmap/rpcclient AD & network auditing, trivy/checkov/prowler cloud & IaC posture scanning, and radare2/binwalk/checksec/Ghidra binary forensics with strict scope, proxy, and unavailable-fallback guarantees. Call when external CLI scanners or HexStrike-style multi-tool workflows are needed.
 mcps: hexstrike
 tags:
+  cwe: [CWE-200, CWE-119, CWE-89, CWE-79, CWE-284]
+  attack: [T1595, T1190, T1046]
   class: [hexstrike, recon, web, cloud, ad, binary-forensics]
 ---
 
@@ -18,7 +20,7 @@ ARTEX integrates net-new external security scanners from the HexStrike toolchain
 5. **Graceful Cross-OS Fallback**: If an external CLI binary is missing (`exec.LookPath` failure), tools record `FailMissingDep` and return `status: "unavailable"` with native ARTEX replacement tools so engagements never stall.
 
 ## ARTEX Tool Mapping
-- `hexstrike_status`: Inspect local availability of all ~70+ external CLI binaries across 9 domain groups and optionally probe loopback MCP (`127.0.0.1:8888`).
+- `hexstrike_status`: Inspect local availability of all ~70+ external CLI binaries across 9 domain groups and optionally probe configured bridge endpoint (`HEXSTRIKE_BRIDGE_URL`, e.g. `http://127.0.0.1:8888`).
 - `hexstrike_web_surface`: `katana`, `gau`, `arjun`, `feroxbuster`, `ffuf`, `httpx`, `gobuster`, `dirb`, `dirsearch`, `waybackurls`, `paramspider`, `x8`, `hakrawler`, `wafw00f`, `whatweb` -> feeds in-scope URLs into `CRSRuntime` & `AssetStore`.
 - `hexstrike_subdomain_osint`: `subfinder`, `amass`, `assetfinder`, `findomain`, `fierce`, `dnsenum`, `dnsrecon`, `theHarvester`, `sherlock`, `trufflehog`, `gitleaks`.
 - `hexstrike_pipeline_transform`: Pure-Go deterministic `anew`, `qsreplace`, `uro` URL/line stream transforms with zero subshell injection.
@@ -29,4 +31,4 @@ ARTEX integrates net-new external security scanners from the HexStrike toolchain
 - `hexstrike_cloud_iac_trivy`: `trivy`, `checkov`, `prowler`, `kubescape`, `scout`, `cloudmapper`, `kube-hunter`, `kube-bench`, `docker-bench-security`, `terrascan`, `clair`, `falco`, plus lab-gated `pacu`.
 - `hexstrike_binary_forensics`: `radare2`, `r2`, `binwalk`, `checksec`, `analyzeHeadless`, `gdb`/`gdb-peda`, `ROPgadget`, `ropper`, `one_gadget`, `libc-database`, `pwninit`, `xxd`, `strings`, `objdump`, `readelf`, `nm`, `volatility3`/`vol`, `foremost`, `steghide`, `zsteg`, `outguess`, `exiftool`, `tshark`, plus pure-Go `crypto_rsa_xor`.
 - `hexstrike_c2_msf`: Strictly `AllowPrivateLab && !DryRun` gated `msfconsole` & `msfvenom`.
-- `hexstrike_remote_bridge`: Scoped loopback firewall proxy (`127.0.0.1:8888`) blocking dangerous raw OS/file/python routes and simulated stubs.
+- `hexstrike_remote_bridge`: Scoped bridge proxy (`HEXSTRIKE_BRIDGE_URL`, default loopback) blocking dangerous raw OS/file/python routes and simulated stubs.

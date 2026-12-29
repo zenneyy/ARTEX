@@ -10,8 +10,11 @@ import os
 import sys
 import re
 import json
+import shlex
 import argparse
 from pathlib import Path
+
+_SKIP_DIRS = {".git", "node_modules", "vendor", "dist", "build", "__pycache__", ".venv", "venv"}
 
 # Function declaration pattern in headers
 FUNC_DECL_PATTERN = re.compile(
@@ -23,19 +26,87 @@ FUNC_DECL_PATTERN = re.compile(
     re.MULTILINE
 )
 
+
+def _strip_comments(text: str) -> str:
+    def _repl(m):
+        s = m.group(0)
+        return "\n" * s.count("\n") if s.startswith("/") else s
+    return re.sub(
+        r'//.*?$|/\*.*?\*/|\'(?:\\.|[^\\\'])*\'|"(?:\\.|[^\\"])*"',
+        _repl,
+        text,
+        flags=re.DOTALL | re.MULTILINE,
+    )
+
+
+def _split_top_level_params(args_str: str) -> list:
+    parts, cur, depth_p, depth_t, depth_b = [], [], 0, 0, 0
+    for ch in args_str:
+        if ch == '(':
+            depth_p += 1
+        elif ch == ')':
+            depth_p = max(0, depth_p - 1)
+        elif ch == '<':
+            depth_t += 1
+        elif ch == '>':
+            depth_t = max(0, depth_t - 1)
+        elif ch == '[':
+            depth_b += 1
+        elif ch == ']':
+            depth_b = max(0, depth_b - 1)
+        elif ch == ',' and depth_p == 0 and depth_t == 0 and depth_b == 0:
+            tok = "".join(cur).strip()
+            if tok:
+                parts.append(tok)
+            cur = []
+            continue
+        cur.append(ch)
+    if cur:
+        tok = "".join(cur).strip()
+        if tok:
+            parts.append(tok)
+    return parts
+
+
+def _split_cmd_tokens(cmd: str) -> list:
+    if not cmd:
+        return []
+    tokens = shlex.split(cmd, posix=(os.name != "nt"))
+    if os.name == "nt":
+        out = []
+        for t in tokens:
+            if len(t) >= 2 and ((t[0] == '"' and t[-1] == '"') or (t[0] == "'" and t[-1] == "'")):
+                t = t[1:-1]
+            out.append(t)
+        return out
+    return tokens
+
+
+_SIZE_WORD_RE = re.compile(r'(?:^|_)(?:len|size|sz|count|cnt|bytes|length|capacity|buflen|nbytes)(?:$|_)|(?:len|size|count|bytes|length|capacity)$')
+
+
+def _is_size_param_name(p_name_lower: str) -> bool:
+    if p_name_lower in ("n", "sz", "len", "size", "cnt", "count", "length", "bytes", "capacity", "buflen", "nbytes"):
+        return True
+    if p_name_lower.startswith("n_") or p_name_lower.endswith("_n"):
+        return True
+    return bool(_SIZE_WORD_RE.search(p_name_lower))
+
+
 def classify_parameter(p_name: str, p_type: str, all_param_names: list) -> str:
     """Classifies parameter into functional role for fuzzer harness generation."""
     p_name_lower = p_name.lower()
     p_type_lower = p_type.lower()
 
-    # Size parameter detection
-    size_hints = ["len", "size", "sz", "count", "bytes", "length", "capacity", "n"]
-    if any(h in p_name_lower for h in size_hints) or any(t in p_type_lower for t in ["size_t", "ssize_t"]):
+    # Size parameter detection (word-boundary / suffix safe; never match bare 'n' inside 'filename'/'token'/'json')
+    if ("*" not in p_type_lower and "&" not in p_type_lower) and (
+        _is_size_param_name(p_name_lower) or any(t in p_type_lower for t in ["size_t", "ssize_t"])
+    ):
         return "BUFFER_SIZE"
 
     # Raw buffer data detection
     if any(ptr in p_type_lower for ptr in ["uint8_t *", "char *", "void *", "unsigned char *", "byte *"]):
-        if any(h in p_name_lower for h in ["str", "string", "name", "path", "url"]) and not any(h in all_param_names for h in size_hints):
+        if any(h in p_name_lower for h in ["str", "string", "name", "path", "url", "text", "cmd", "query", "token", "host", "msg"]) and not any(_is_size_param_name(n) for n in all_param_names):
             return "STRING_PARAM"
         return "BUFFER_DATA"
 
@@ -118,7 +189,8 @@ class EntrypointAnalyzer:
     def _find_header_for_func(self, func_name: str) -> str:
         """Searches project headers for declaration of func_name."""
         header_candidates = []
-        for root, _, files in os.walk(self.project_dir):
+        for root, dirnames, files in os.walk(self.project_dir):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".artex_")]
             for file in files:
                 if file.endswith((".h", ".hpp", ".hxx", ".hh")):
                     header_candidates.append(os.path.join(root, file))
@@ -129,7 +201,7 @@ class EntrypointAnalyzer:
         for h_path in header_candidates:
             try:
                 with open(h_path, "r", encoding="utf-8", errors="replace") as f:
-                    content = f.read()
+                    content = _strip_comments(f.read())
                     if re.search(r'\b' + re.escape(func_name) + r'\b', content):
                         return h_path
             except Exception:
@@ -140,11 +212,12 @@ class EntrypointAnalyzer:
         """Parses target header to extract function signature."""
         try:
             with open(header_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
+                raw_content = f.read()
         except Exception:
             return None
 
-        is_cpp = header_path.endswith((".hpp", ".hxx", ".hh")) or "namespace" in content or "class " in content
+        content = _strip_comments(raw_content)
+        is_cpp = header_path.endswith((".hpp", ".hxx", ".hh")) or bool(re.search(r'\b(?:namespace|class|template)\b', content))
 
         for match in FUNC_DECL_PATTERN.finditer(content):
             name = match.group('name').strip()
@@ -163,7 +236,8 @@ class EntrypointAnalyzer:
 
     def _search_project_for_func(self, func_name: str) -> dict:
         """Searches all project files for function definition."""
-        for root, _, files in os.walk(self.project_dir):
+        for root, dirnames, files in os.walk(self.project_dir):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".artex_")]
             for file in files:
                 if file.endswith((".c", ".cpp", ".cc", ".cxx", ".h", ".hpp")):
                     file_path = os.path.join(root, file)
@@ -175,21 +249,26 @@ class EntrypointAnalyzer:
     def _parse_parameters(self, params_str: str) -> list:
         if not params_str or params_str == "void":
             return []
-        param_parts = [p.strip() for p in params_str.split(',') if p.strip()]
+        param_parts = _split_top_level_params(params_str)
         names_list = []
         parsed_raw = []
 
         for part in param_parts:
+            if part == "...":
+                continue
             tokens = part.split()
             if not tokens:
                 continue
             last_tok = tokens[-1]
-            p_name = last_tok.replace('*', '').replace('&', '').strip()
+            p_name = last_tok.replace('*', '').replace('&', '').split('[', 1)[0].strip()
             p_type = " ".join(tokens[:-1]) if len(tokens) > 1 else tokens[0]
-            if '*' in last_tok:
-                p_type += " *"
+            ptr_count = last_tok.count('*')
+            if ptr_count:
+                p_type += " " + ("*" * ptr_count)
             elif '&' in last_tok:
                 p_type += " &"
+            if '[' in last_tok:
+                p_type += " *"
             if not p_name or p_name == p_type.strip():
                 p_name = f"arg_{len(parsed_raw)}"
             names_list.append(p_name.lower())
@@ -214,6 +293,7 @@ class EntrypointAnalyzer:
             "struct_type": "",
             "init_func": "",
             "free_func": "",
+            "cleanup_func": "",
             "init_call": "",
             "free_call": ""
         }
@@ -238,13 +318,14 @@ class EntrypointAnalyzer:
         for s_dir in search_dirs:
             if not os.path.exists(s_dir):
                 continue
-            for root, _, files in os.walk(s_dir):
+            for root, dirnames, files in os.walk(s_dir):
+                dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".artex_")]
                 for f in files:
                     if f.endswith((".h", ".hpp", ".c")):
                         f_path = os.path.join(root, f)
                         try:
                             with open(f_path, "r", encoding="utf-8", errors="replace") as hf:
-                                content = hf.read()
+                                content = _strip_comments(hf.read())
                                 for match in FUNC_DECL_PATTERN.finditer(content):
                                     fname = match.group('name').strip().lower()
                                     raw_fname = match.group('name').strip()
@@ -276,6 +357,7 @@ class EntrypointAnalyzer:
         if free_candidates:
             fc = free_candidates[0]
             lifecycle["free_func"] = fc["name"]
+            lifecycle["cleanup_func"] = fc["name"]
             if len(fc["params"]) == 1 and "**" in fc["params"][0].get("type", ""):
                 lifecycle["free_call"] = f"{fc['name']}(&ctx)"
             elif len(fc["params"]) >= 1:
@@ -302,7 +384,7 @@ class EntrypointAnalyzer:
         for entry in self.comp_db:
             cmd = entry.get("command", "")
             cmd_args = entry.get("arguments", [])
-            tokens = cmd_args if cmd_args else cmd.split()
+            tokens = cmd_args if cmd_args else _split_cmd_tokens(cmd)
             if not tokens:
                 continue
 

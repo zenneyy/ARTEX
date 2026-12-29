@@ -1,6 +1,6 @@
 ---
 name: rea-binary-reversing
-description: 目标涉及原生二进制、固件或打包产物的二进制逆向时使用——ELF/PE/Mach-O/.so/.dylib、UEFI 固件与 ESP 镜像、Go/Rust/.NET NativeAOT 二进制、PyInstaller/Bun/Deno 打包可执行、内核模块、崩溃转储、PE 证书/导入表/覆盖层等格式感知解析。覆盖「先按格式路由、再静态拆解」的完整链路：样本固定、格式识别、加固检查、符号/字符串/元数据恢复、反汇编与伪代码还原，以及「静态结论 ≠ 运行事实」的证据纪律。移动端 APK/IPA 的 Java/资源层拆解走 binary-mobile-reversing 或 apk-reverse，本技能负责其中的原生（.so/Mach-O）部分与桌面/服务端二进制。
+description: "目标涉及原生二进制、固件或打包产物的二进制逆向时使用——ELF/PE/Mach-O/.so/.dylib、UEFI 固件与 ESP 镜像、Go/Rust/.NET NativeAOT 二进制、PyInstaller/Bun/Deno 打包可执行、内核模块、崩溃转储、PE 证书/导入表/覆盖层等格式感知解析。覆盖「先按格式路由、再静态拆解」的完整链路：样本固定、格式识别、加固检查、符号/字符串/元数据恢复、反汇编与伪代码还原，以及「静态结论 ≠ 运行事实」的证据纪律。移动端 APK/IPA 的 Java/资源层拆解走 binary-mobile-reversing 或 apk-reverse，本技能负责其中的原生（.so/Mach-O）部分与桌面/服务端二进制。"
 tags:
   cwe: [CWE-798, CWE-312, CWE-200, CWE-489, CWE-295]
   attack: [T1027, T1105, T1409, T1587.001]
@@ -107,7 +107,7 @@ strings -n8 target.bin | grep -iE 'https?://|api[_-]?key|secret|BEGIN |password'
 | `inspect_pe_imports/certificates/load_config` | `objdump -x` / pefile Python 一行脚本 | 直接映射 |
 | `inspect_native_exports` / `inspect_elf_*` | `readelf` / `objdump -T` | 直接映射 |
 | `inspect_go_binary` / `inspect_rust_binary` | `go version -m` / readelf 段解析 | 直接映射 |
-| `open_binary` + Ghidra/IDA/Cutter provider | 宿主工具（r2/ghidra headless/objdump），`hosttools` 按需装 | 复用宿主，不做 Go 封装（理由见 docs/rea技能集成.md） |
+| 原生反汇编与符号分析（r2/Ghidra/objdump） | 宿主工具（`r2`/`ghidra` headless/`objdump`）+ `save_evidence` / `record_fact` | 复用宿主工具链，不做独立 REA MCP Go 封装 |
 | `inspect_il2cpp_metadata` / `inspect_python_pyc` / 各打包格式 | Bash + 现成开源小工具（il2cppdumper/pycdc 等，宿主按需装） | 复用宿主 |
 | `extract_firmware`（binwalk/unblob） | Bash `binwalk -e` / `unblob` | 直接映射 |
 | `inspect_yara_matches` | Bash `yara`（宿主） | 直接映射 |
@@ -117,4 +117,4 @@ strings -n8 target.bin | grep -iE 'https?://|api[_-]?key|secret|BEGIN |password'
 - fact 必带：样本 sha256、来源文件、字节/符号证据原文、置信度（观察/推断/未知）；
 - finding 必带：checksec/readelf/objdump 原始输出（存 evidence）、影响面（对谁可利用）；
 - 不宣称静态分析看到了运行行为；不确定就写「未运行时确认，需动态观察」；
-- 收尾：`references/native-and-artifacts.zh.md` 有各格式的深挖速查，按需展开。
+- 收尾：[`references/native-and-artifacts.zh.md`](references/native-and-artifacts.zh.md) 有各格式的深挖速查，[`references/upstream/native-and-artifacts.md`](references/upstream/native-and-artifacts.md) 为上游对照镜像，按需展开。

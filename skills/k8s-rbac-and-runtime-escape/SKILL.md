@@ -1,10 +1,6 @@
 ---
 name: k8s-rbac-and-runtime-escape
-description: >
-  Deep Kubernetes & container security methodology: RBAC privilege escalation (impersonate,
-  bind, escalate, pods/exec, daemonsets, webhooks), Kubelet API (10250/10255), etcd & API
-  server exposure, container capabilities & socket breakout analysis, and non-destructive runtime
-  verification. Pairs with `k8s_surface_audit` and `hexstrike_cloud_iac_trivy`.
+description: "Deep Kubernetes & container security methodology: RBAC privilege escalation (impersonate, bind, escalate, pods/exec, daemonsets, webhooks), Kubelet API (10250/10255), etcd & API server exposure, container capabilities & socket breakout analysis, and non-destructive runtime verification. Pairs with k8s_surface_audit and hexstrike_cloud_iac_trivy."
 license: MIT
 tags:
   cwe: [CWE-269, CWE-250, CWE-284, CWE-306, CWE-732]

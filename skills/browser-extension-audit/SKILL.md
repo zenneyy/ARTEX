@@ -1,6 +1,10 @@
 ---
 name: browser-extension-audit
 description: "Multi-browser WebExtension security auditing (Chrome/Chromium MV2 & MV3, Edge, Firefox .xpi): CRX/XPI unpacking, manifest permission blast-radius, Tree-Sitter cross-context source-to-sink tainting, live Playwright persistent-context + CDP and Firefox GeckoDriver dynamic attacker harnesses, IPC fuzzing, and cross-plane chaining."
+tags:
+  cwe: [CWE-79, CWE-94, CWE-346, CWE-284, CWE-601, CWE-78]
+  attack: [T1176, T1185, T1059.007]
+  class: [browser-extension, webextension, uxss, ipc, playwright, firefox]
 ---
 
 # Browser Extension Security Auditing (Chrome / Chromium / Edge / Firefox)

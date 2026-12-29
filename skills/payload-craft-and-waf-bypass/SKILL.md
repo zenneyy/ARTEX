@@ -1,9 +1,6 @@
 ---
 name: payload-craft-and-waf-bypass
-description: >
-  Deep payload adaptation, WAF evasion, and parser-differential engineering across SQLi, XSS,
-  SSTI, CMDi, SSRF, XXE, and Deserialization. Use WHENEVER a WAF/gateway returns 403/406 or an
-  application filter strips/encodes standard payloads, BEFORE reporting a partial/blocked bug as final.
+description: "Deep payload adaptation, WAF evasion, and parser-differential engineering across SQLi, XSS, SSTI, CMDi, SSRF, XXE, and Deserialization. Use WHENEVER a WAF/gateway returns 403/406 or an application filter strips/encodes standard payloads, BEFORE reporting a partial/blocked bug as final."
 license: MIT
 tags:
   cwe: [CWE-79, CWE-89, CWE-94, CWE-1336, CWE-78, CWE-918, CWE-611, CWE-502, CWE-436, CWE-444]
@@ -34,6 +31,7 @@ When a sink is confirmed (for example, unescaped reflection or SQL syntax disrup
 
 ## Reference Playbooks
 
+- [chain-stitching-and-differential-bypass.md](references/chain-stitching-and-differential-bypass.md) — Closed-loop differential isolation (`bypass_probe_oracle` -> `payload_craft_adaptive`) and multi-hop `P4 -> P1` chaining via `forge_verify_chain_pov`.
 - [waf-evasion-parsers.md](references/waf-evasion-parsers.md) — Request smuggling, parser differentials, oversize inspection limits, JSON/XML/multipart bypasses, charset tricks.
 - [xss-sqli-ssti-cmdi-polyglots.md](references/xss-sqli-ssti-cmdi-polyglots.md) — Tag/event-handler alternatives without `script`/`onload`/`onerror`, SQL dialect bypasses, SSTI MRO/filterless chains, CMDi without spaces/slashes.
 - [deserialization-xxe-ssrf.md](references/deserialization-xxe-ssrf.md) — Java/PHP/.NET/Python deserialization families, XXE UTF-16/XInclude/SVG/XLSX, SSRF IP/DNS-rebind/parser-confusion chains.

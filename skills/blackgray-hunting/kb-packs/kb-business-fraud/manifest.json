@@ -2,7 +2,7 @@
   "id": "kb-business-fraud",
   "name": "业务欺诈与平台滥用测试条目",
   "version": "1.0.0",
-  "schema": 1,
+  "schema": 2,
   "license": "CC0-1.0（自写条目；参考来源仅链接）",
   "review_status": "approved",
   "sources": [
@@ -15,5 +15,5 @@
     "https://github.com/zhengpeitao/risk-hub"
   ],
   "entry_count": 22,
-  "sha256": "647282a310c40dd527af35ce617db6dac0e24f9cd953df2fa3857ce111fde2d3"
+  "sha256": "93e8525fee2eb8a30d266746c6f81bafcdf9eba47a0b915d01f60119c4b84bfc"
 }

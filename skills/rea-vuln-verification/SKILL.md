@@ -1,9 +1,9 @@
 ---
 name: rea-vuln-verification
-description: 逆向或分析拿到「结论」后，把它推进成「可复算/可复现的最小验证」时使用——签名算法复算、硬编码密钥实际调用、逆向出的接口实际打一遍、可疑路径（溢出/校验绕过/加密弱点）的最小 PoC、两个版本/两个样本的行为差异验证，以及证据链收口（观察/推断/未知三分、对照记录）。与 pentest-verification 分工：pentest-verification 是落库前的影响阶梯自检，本技能是逆向→验证的技术执行链；两者先后配合。
+description: "逆向或分析拿到「结论」后，把它推进成「可复算/可复现的最小验证」时使用——签名算法复算、硬编码密钥实际调用、逆向出的接口实际打一遍、可疑路径（溢出/校验绕过/加密弱点）的最小 PoC、两个版本/两个样本的行为差异验证，以及证据链收口（观察/推断/未知三分、对照记录）。与 pentest-verification 分工：pentest-verification 是落库前的影响阶梯自检，本技能是逆向→验证的技术执行链；两者先后配合。"
 tags:
   cwe: [CWE-321, CWE-327, CWE-798, CWE-489]
-  attack: [T1587.004, T1200, T1059]
+  attack: [T1587.004, T1059, T1203]
   class: [verification, reverse, poc, evidence]
 ---
 
@@ -33,14 +33,14 @@ tags:
 | 服务端验证 | 逆向出的接口 → `session_login`/`http_request`/`auth_request` 打真接口 |
 | 回连验证 | SSRF/盲打类用平台 `listener_start` 回连（禁公共 oast 域名） |
 | 证据固定 | 复算前后值、脚本、输出 → `save_evidence`；结论 → `record_fact` / `report_finding` |
-| 崩溃/溢出路径 | gdb/pwntools（宿主按需装），只对自有样本做 |
+| 崩溃/溢出路径 | `debugger_triage_binary` / `forge_*` / gdb / pwntools（宿主按需装），在 `task_scope` 授权范围内验证 |
 
 ## 核心纪律（rea 翻译）
 
 1. **验证 = 复算，不是复述**：逆向结论只有被独立复算/复现才算数。
    签名算法必须自己实现一遍并比对结果；密钥必须真调一次接口；「看起来像」不算验证。
-2. **最小证明优先**：先做成本最低的证明（能证明的层级见 pentest-verification 影响阶梯），
-   不为了「完整」把 PoC 写成完整利用链；利用只到证明影响为止。
+2. **先最小证明、再按需串联利用链**：先用低成本方式验证核心原语成立，
+   再依据 `task_scope` 与 `PostExPosture` 将可串联的高价值原语推进为完整可复现利用链（影响阶梯见 `pentest-verification`），同时遵守非破坏性红线。
 3. **每步留对照**：修改前值 / 请求 / 修改后值三件套；差异按「事实差异」记录，
    不推断动机；验证不了的就写「未验证 + 原因」，不糊。
 
@@ -72,10 +72,10 @@ tags:
 
 ### 4. 路径类（溢出/校验绕过/加密弱点的最小 PoC）
 
-- 崩溃/越界：gdb/pwntools 最小触发样本（自有样本/测试环境），记录崩溃点与栈；
-- 校验绕过（root/证书/签名）：只对自有测试包做，证明「可读到流量/可绕过」即可；
-- 加密弱点（弱算法/硬编码 IV/密钥调度）→ 证明到「可解密该通道流量」级别；
-- 一切只到**证明影响**为止，不写完整后门/持久化（红线与 pentest-verification 同源）。
+- 崩溃/越界：用 `debugger_triage_binary` / `forge_verify_chain_pov` / gdb / pwntools 构造可复现触发样本，记录崩溃点与栈；
+- 校验绕过（root/证书/签名）：在 `task_scope` 授权范围内验证绕过（如 `mobile_frida_hook`），证明可读到受保护流量或突破客户端校验；
+- 加密弱点（弱算法/硬编码 IV/密钥调度）→ 证明到可解密通道或伪造有效签名的可复现级别；
+- 遵循 `PostExPosture` 与任务授权边界：可串联完整 PoC 验证链以证明最高可达影响，但不植入持久化后门或执行非授权破坏性操作。
 
 ### 5. 差异对照类（版本/样本对比）
 
@@ -87,7 +87,7 @@ tags:
 
 - 每条待验证项收口为：**已验证（附复算脚本+输出）/ 部分验证（说明差哪步）/ 未验证（原因）**；
 - 已验证且达到影响阶梯 → `report_finding`（先过 `pentest-verification` 清单）；
-- 全部收口后写一条 fact 汇总台账，供后续意图/报告引用。
+- 收尾：[`references/evidence-workflows.zh.md`](references/evidence-workflows.zh.md) 与 [`references/upstream/evidence-workflows.md`](references/upstream/evidence-workflows.md) 提供证据对照与复算收口模板。
 
 ## 输出规范
 

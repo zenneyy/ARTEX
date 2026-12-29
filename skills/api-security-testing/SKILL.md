@@ -49,7 +49,7 @@ tags:
 
 - 每个验证请求确认被 MITM 代理记录（HTTP 请求都会留流量 ID）；
 - `report_finding` 绑定 baseline（正常请求）/proof（越权请求）两类流量；
-- 敏感数据只取最小样本（一条记录），不批量拉取。
+- 敏感数据取证范围遵循 `task_scope` 与 `ProgramProfile`：默认用最小样本证明越权存在；若进入影响证明/数据面最大化或 SRC 验收场景，按 `PostExPosture` 取证并在 `facts` / `save_evidence` 中保留明文，仅在面向第三方交付且 RoE 要求脱敏时打码。
 
 ## 与侦察的分工
 

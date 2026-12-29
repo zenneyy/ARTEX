@@ -1,6 +1,10 @@
 ---
 name: fuzz-brain
 description: AI-driven autonomous fuzz harness synthesis, coverage-guided mutation, and AddressSanitizer (ASan) crash triage engine modeled after DARPA AIxCC Cyber Reasoning Systems.
+tags:
+  cwe: [CWE-119, CWE-787, CWE-125, CWE-416, CWE-190]
+  attack: [T1203, T1499]
+  class: [fuzzing, libfuzzer, asan, ubsan, crash-triage, crs]
 ---
 
 # Fuzzing Brain (Cyber Reasoning System Fuzzing Engine)

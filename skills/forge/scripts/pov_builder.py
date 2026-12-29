@@ -20,10 +20,12 @@ _ALLOWED_AST_NODES = (
 _ALLOWED_NAMES = {"response", "response_bytes", "returncode", "len"}
 
 
-def validate_safe_check_expr(expr: str) -> str:
-    """Restrict assertion expressions to safe side-effect-free boolean predicates."""
+def _analyze_check_expr(expr: str) -> tuple:
+    """Validate assertion expression and infer whether response expects bytes."""
     cleaned = (expr or "").strip() or "len(response) > 0"
     tree = ast.parse(cleaned, mode="eval")
+    has_bytes_lit = False
+    has_str_lit = False
     for node in ast.walk(tree):
         if not isinstance(node, _ALLOWED_AST_NODES):
             raise ValueError(f"disallowed AST construct in PoV check: {type(node).__name__}")
@@ -32,6 +34,19 @@ def validate_safe_check_expr(expr: str) -> str:
         if isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Name) or node.func.id != "len":
                 raise ValueError("only len(...) calls are permitted in PoV check")
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (bytes, bytearray)):
+                has_bytes_lit = True
+            elif isinstance(node.value, str):
+                has_str_lit = True
+    prefer_bytes = has_bytes_lit and not has_str_lit
+    strict_crash_only = cleaned in ("len(response) > 0", "returncode != 0")
+    return cleaned, prefer_bytes, strict_crash_only
+
+
+def validate_safe_check_expr(expr: str) -> str:
+    """Restrict assertion expressions to safe side-effect-free boolean predicates."""
+    cleaned, _, _ = _analyze_check_expr(expr)
     return cleaned
 
 
@@ -41,6 +56,7 @@ POV_TEMPLATE = """#!/usr/bin/env python3
 # Objective: Prove controllable exploitation (Exit 0 on Success, Exit 1 on Failure)
 
 import base64
+import ipaddress
 import json
 import os
 import socket
@@ -48,21 +64,192 @@ import ssl
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 CONFIG_B64 = {config_b64!r}
 _CFG = json.loads(base64.b64decode(CONFIG_B64).decode("utf-8"))
 TARGET = _CFG["target"]
 PORT = int(_CFG["port"])
+VULN_CLASS = _CFG.get("vuln_class", "")
 PAYLOAD_BYTES = base64.b64decode(_CFG["payload_b64"])
 HTTP_METHOD = _CFG.get("method", "GET") or "GET"
 HTTP_HEADERS = _CFG.get("headers") or {{}}
 USE_TLS = bool(_CFG.get("use_tls", False))
 ALLOW_INSECURE_TLS = bool(_CFG.get("insecure_tls", False))
+PREFER_BYTES_RESPONSE = bool(_CFG.get("prefer_bytes_response", False))
+STRICT_CRASH_ONLY = bool(_CFG.get("strict_crash_only", False))
+COMMON_HINT_DIR = _CFG.get("common_dir", "")
+
+_TRUE_ENV = {{"1", "true", "yes", "on"}}
+_POSIX_CRASH_EXIT_CODES = {{132, 134, 135, 136, 137, 139, 159}}
+_CRASH_MARKERS = (
+    "error: addresssanitizer:",
+    "summary: addresssanitizer:",
+    "runtime error:",
+    "summary: undefinedbehaviorsanitizer:",
+    "error: memorysanitizer:",
+    "warning: memorysanitizer:",
+    "warning: threadsanitizer:",
+    "error: leaksanitizer:",
+    "error: libfuzzer:",
+    "*** stack smashing detected ***",
+    "segmentation fault",
+    "double free or corruption",
+    "free(): invalid pointer",
+    "malloc(): corrupted",
+)
+
+
+def _load_artex_guard():
+    candidates = []
+    if COMMON_HINT_DIR:
+        candidates.append(COMMON_HINT_DIR)
+    for env_key in ("ARTEX_SKILL_DIR", "ARTEX_SKILLS_PATH"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            candidates.append(os.path.join(val, "_common"))
+            candidates.append(os.path.abspath(os.path.join(val, "..", "_common")))
+    cur = os.path.dirname(os.path.abspath(__file__))
+    for _ in range(8):
+        candidates.append(os.path.join(cur, "_common"))
+        candidates.append(os.path.join(cur, "skills", "_common"))
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    for cand in candidates:
+        if cand and os.path.isfile(os.path.join(cand, "artex_guard.py")):
+            if cand not in sys.path:
+                sys.path.insert(0, cand)
+            import artex_guard
+            return artex_guard
+    return None
+
+
+_GUARD = None
+try:
+    _GUARD = _load_artex_guard()
+except Exception:
+    _GUARD = None
+
+
+def _allow_internal():
+    if _GUARD is not None:
+        return _GUARD.allow_internal_targets()
+    return (
+        (os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS") or "").strip().lower() in _TRUE_ENV
+        or (os.environ.get("ARTEX_ALLOW_PRIVATE_LAB") or "").strip().lower() in _TRUE_ENV
+    )
+
+
+def _scale_timeout(base_sec):
+    if _GUARD is not None:
+        return _GUARD.scale_timeout(base_sec)
+    raw = (os.environ.get("ARTEX_TIMEOUT_SCALE") or "").strip()
+    try:
+        scale = max(0.1, float(raw)) if raw else 1.0
+    except Exception:
+        scale = 1.0
+    return max(0.1, float(base_sec) * scale)
+
+
+def _read_limit(default_bytes=262144):
+    if _GUARD is not None:
+        return _GUARD.resolve_truncate_limit(default_bytes)
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    if not raw:
+        return max(0, int(default_bytes))
+    try:
+        return max(0, int(raw))
+    except Exception:
+        return max(0, int(default_bytes))
+
+
+def _default_ua():
+    if _GUARD is not None:
+        return _GUARD.default_user_agent()
+    return os.environ.get("ARTEX_OPSEC_USER_AGENT") or (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+
+
+def _fallback_ssrf_and_policy(target_url_or_host, method="GET"):
+    if (os.environ.get("ARTEX_PROGRAM_DRY_RUN") or "").strip() == "1" and method.upper() not in ("GET", "HEAD", "OPTIONS", "TRACE"):
+        raise ValueError(f"ProgramProfile dry_run blocks state-changing method {{method}}")
+    allow_int = _allow_internal()
+    parsed = urllib.parse.urlparse(target_url_or_host) if "://" in target_url_or_host else None
+    host = (parsed.hostname if parsed else target_url_or_host) or ""
+    host = host.strip().strip("[]").split("%")[0].lower().rstrip(".")
+    if not host:
+        raise ValueError("SSRF Guard: empty target host")
+    if host in ("metadata.google.internal", "metadata", "metadata.azure.internal"):
+        raise ValueError(f"SSRF Guard: blocked metadata host '{{host}}'")
+    if host in ("localhost", "ip6-localhost") and not allow_int:
+        raise ValueError(f"SSRF Guard: blocked internal host '{{host}}'")
+    meta_net = ipaddress.IPv4Network("169.254.0.0/16")
+    cgnat_net = ipaddress.IPv4Network("100.64.0.0/10")
+
+    def _check_ip(ip_obj):
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+            ip_obj = ip_obj.ipv4_mapped
+        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified or str(ip_obj).lower() == "fd00:ec2::254":
+            raise ValueError(f"SSRF Guard: blocked always-forbidden IP '{{ip_obj}}'")
+        if isinstance(ip_obj, ipaddress.IPv4Address) and (ip_obj in meta_net or str(ip_obj) == "100.100.100.200"):
+            raise ValueError(f"SSRF Guard: blocked metadata IP '{{ip_obj}}'")
+        if not allow_int and (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in cgnat_net)):
+            raise ValueError(f"SSRF Guard: blocked non-public IP '{{ip_obj}}'")
+
+    try:
+        _check_ip(ipaddress.ip_address(host))
+        return
+    except ValueError as exc:
+        if "SSRF Guard" in str(exc):
+            raise
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError as exc:
+        if (os.environ.get("ARTEX_STRICT_DNS") or "").strip().lower() in _TRUE_ENV:
+            raise ValueError(f"SSRF Guard: DNS resolution failed for '{{host}}': {{exc}}") from exc
+        return
+    for info in infos:
+        try:
+            rip = ipaddress.ip_address(info[4][0].split("%")[0])
+        except ValueError:
+            continue
+        _check_ip(rip)
+
+
+def _enforce_target_policy(target_url, method="GET", allowed_schemes=None):
+    if _GUARD is not None:
+        _GUARD.enforce_program_profile(target_url, method=method, allowed_schemes=allowed_schemes)
+    else:
+        _fallback_ssrf_and_policy(target_url, method=method)
 
 
 def _check_assert(response, response_bytes, returncode):
     return bool({safe_check})
+
+
+def _eval_check(response_text, response_bytes, returncode):
+    primary, secondary = (response_bytes, response_text) if PREFER_BYTES_RESPONSE else (response_text, response_bytes)
+    try:
+        return _check_assert(primary, response_bytes, returncode)
+    except TypeError:
+        try:
+            return _check_assert(secondary, response_bytes, returncode)
+        except TypeError:
+            return False
+
+
+def _is_fatal_crash(returncode, output_text):
+    if returncode < 0 or returncode in _POSIX_CRASH_EXIT_CODES:
+        return True
+    if returncode >= 0x80000000 or returncode <= -0x3FFFFFFF:
+        return True
+    low = (output_text or "").lower()
+    return any(marker in low for marker in _CRASH_MARKERS)
 
 
 def test_http_target():
@@ -72,49 +259,58 @@ def test_http_target():
     req = urllib.request.Request(url, data=data, method=method)
     for k, v in HTTP_HEADERS.items():
         req.add_header(str(k), str(v))
-    try:
-        _common_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
-        if os.path.isdir(_common_dir) and _common_dir not in sys.path:
-            sys.path.insert(0, _common_dir)
-        from artex_guard import guarded_urlopen as _open, default_user_agent as _ua
-    except Exception:
-        def _open(req_obj, timeout=8.0, context=None, **kw):
-            return urllib.request.urlopen(req_obj, timeout=timeout, context=context)
-        def _ua():
-            return os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     if not req.has_header("User-Agent"):
-        req.add_header("User-Agent", _ua())
-    ctx = ssl._create_unverified_context() if ALLOW_INSECURE_TLS else ssl.create_default_context()
+        req.add_header("User-Agent", _default_ua())
+    insecure = ALLOW_INSECURE_TLS or (_GUARD is not None and _GUARD.insecure_tls_enabled()) or (
+        (os.environ.get("ARTEX_INSECURE_TLS") or "").strip().lower() in _TRUE_ENV
+    )
+    ctx = ssl._create_unverified_context() if insecure else ssl.create_default_context()
+    timeout_s = _scale_timeout(8.0)
+    limit = _read_limit(262144)
+
+    def _open_http(req_obj):
+        if _GUARD is not None:
+            return _GUARD.guarded_urlopen(req_obj, timeout=timeout_s, context=ctx)
+        _fallback_ssrf_and_policy(url, method=method)
+        return urllib.request.urlopen(req_obj, timeout=timeout_s, context=ctx)
+
     try:
-        with _open(req, timeout=8.0, context=ctx) as resp:
-            response = resp.read(262144)
+        with _open_http(req) as resp:
+            response = resp.read() if limit <= 0 else resp.read(limit)
             rc = resp.status
     except urllib.error.HTTPError as e:
-        response = e.read(262144)
+        response = e.read() if limit <= 0 else e.read(limit)
         rc = e.code
     except Exception as e:
         print(f"[-] POV FAILED: HTTP error: {{e}}")
         sys.exit(1)
     response_text = response.decode("utf-8", errors="replace")
-    if _check_assert(response, response, rc) or _check_assert(response_text, response, rc):
-        print(f"[+] POV SUCCESS: HTTP target status={{rc}} triggered breach assertion!")
+    if _eval_check(response_text, response, rc):
+        print(f"[+] POV SUCCESS: HTTP target status={{rc}} triggered verification assertion!")
         sys.exit(0)
     print(f"[-] POV UNVERIFIED: HTTP status={{rc}} did not meet assertion")
     sys.exit(1)
 
 
 def test_network_target():
+    scheme = "tls" if (USE_TLS or PORT == 443) else "tcp"
     try:
-        raw_sock = socket.create_connection((TARGET, PORT), timeout=5.0)
+        _enforce_target_policy(f"{{scheme}}://{{TARGET}}:{{PORT}}", method="POST", allowed_schemes={{"tcp", "tls", "udp"}})
+        timeout_s = _scale_timeout(5.0)
+        limit = _read_limit(65536)
+        raw_sock = socket.create_connection((TARGET, PORT), timeout=timeout_s)
         if USE_TLS or PORT == 443:
-            ctx = ssl._create_unverified_context() if ALLOW_INSECURE_TLS else ssl.create_default_context()
+            insecure = ALLOW_INSECURE_TLS or (_GUARD is not None and _GUARD.insecure_tls_enabled()) or (
+                (os.environ.get("ARTEX_INSECURE_TLS") or "").strip().lower() in _TRUE_ENV
+            )
+            ctx = ssl._create_unverified_context() if insecure else ssl.create_default_context()
             raw_sock = ctx.wrap_socket(raw_sock, server_hostname=TARGET)
         with raw_sock as s:
             s.sendall(PAYLOAD_BYTES)
-            response = s.recv(65536)
+            response = s.recv(limit if limit > 0 else 65536)
         response_text = response.decode("utf-8", errors="replace")
-        if _check_assert(response, response, 0) or _check_assert(response_text, response, 0):
-            print("[+] POV SUCCESS: Target triggered expected exploitation state!")
+        if _eval_check(response_text, response, 0):
+            print("[+] POV SUCCESS: Target triggered expected verification state!")
             sys.exit(0)
         print("[-] POV UNVERIFIED: Response did not meet success assertion")
         sys.exit(1)
@@ -126,13 +322,18 @@ def test_network_target():
 def test_local_binary():
     try:
         target_bin = os.environ.get("ARTEX_VERIFY_TARGET") or TARGET
-        proc = subprocess.run([target_bin], input=PAYLOAD_BYTES, capture_output=True, timeout=5.0)
+        proc = subprocess.run([target_bin], input=PAYLOAD_BYTES, capture_output=True, timeout=_scale_timeout(5.0))
         response_bytes = (proc.stdout or b"") + (proc.stderr or b"")
         response = response_bytes.decode("utf-8", errors="replace")
-        if proc.returncode != 0 or _check_assert(response_bytes, response_bytes, proc.returncode) or _check_assert(response, response_bytes, proc.returncode):
-            print("[+] POV SUCCESS: Target crashed or executed controlled payload!")
+        crashed = _is_fatal_crash(proc.returncode, response)
+        if STRICT_CRASH_ONLY or "MEMORY_CORRUPTION" in VULN_CLASS.upper() or "CRASH" in VULN_CLASS.upper():
+            matched = crashed
+        else:
+            matched = crashed or _eval_check(response, response_bytes, proc.returncode)
+        if matched:
+            print(f"[+] POV SUCCESS: Target triggered verified condition (rc={{proc.returncode}})!")
             sys.exit(0)
-        print("[-] POV UNVERIFIED: Local execution did not crash or match assertion")
+        print(f"[-] POV UNVERIFIED: Local execution exited without fatal signal or sanitizer match (rc={{proc.returncode}})")
         sys.exit(1)
     except Exception as e:
         print(f"[-] POV FAILED: Execution error: {{e}}")
@@ -169,17 +370,19 @@ def build_pov_script(
     if os.path.commonpath([os.path.realpath(safe_dir), pov_file]) != os.path.realpath(safe_dir):
         raise ValueError("invalid pov output path")
 
-    safe_check = validate_safe_check_expr(success_check)
+    safe_check, prefer_bytes_response, strict_crash_only = _analyze_check_expr(success_check)
     if payload_bytes is not None:
         payload_raw = bytes(payload_bytes)
     elif isinstance(payload, (bytes, bytearray)):
         payload_raw = bytes(payload)
     elif isinstance(payload, str) and payload.startswith("b64:"):
-        payload_raw = base64.b64decode(payload[4:])
+        payload_raw = base64.b64decode(payload[4:], validate=True)
     elif isinstance(payload, str) and payload.startswith("hex:"):
-        payload_raw = bytes.fromhex(payload[4:])
+        payload_raw = bytes.fromhex(payload[4:].strip())
     else:
         payload_raw = (payload or "").encode("utf-8")
+
+    common_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
     cfg_bytes = json.dumps({
         "vuln_class": str(vuln_class),
         "target": str(target),
@@ -189,6 +392,9 @@ def build_pov_script(
         "headers": dict(headers or {}),
         "use_tls": bool(use_tls),
         "insecure_tls": bool(insecure_tls),
+        "prefer_bytes_response": bool(prefer_bytes_response),
+        "strict_crash_only": bool(strict_crash_only),
+        "common_dir": common_dir,
     }).encode("utf-8")
     target_comment = str(target).replace("\r", "").replace("\n", "")
 
@@ -220,22 +426,52 @@ def main():
     headers = {}
     if args.headers_json:
         try:
-            headers = json.loads(args.headers_json)
-        except Exception:
-            headers = {}
-    pov_path = build_pov_script(
-        out_dir=args.out_dir,
-        vuln_class=args.vuln_class,
-        target=args.target,
-        port=args.port,
-        payload=args.payload,
-        success_check=args.check,
-        method=args.method,
-        headers=headers,
-        use_tls=args.tls,
-        insecure_tls=args.insecure_tls,
-    )
-    print(json.dumps({"status": "success", "pov_file": pov_path}, indent=2))
+            parsed_headers = json.loads(args.headers_json)
+        except json.JSONDecodeError as exc:
+            print(json.dumps({
+                "status": "error",
+                "target": args.target,
+                "vuln_class": args.vuln_class,
+                "error": f"invalid --headers-json: {exc}",
+            }, indent=2))
+            sys.exit(2)
+        if not isinstance(parsed_headers, dict):
+            print(json.dumps({
+                "status": "error",
+                "target": args.target,
+                "vuln_class": args.vuln_class,
+                "error": "--headers-json must decode to a JSON object",
+            }, indent=2))
+            sys.exit(2)
+        headers = parsed_headers
+
+    try:
+        pov_path = build_pov_script(
+            out_dir=args.out_dir,
+            vuln_class=args.vuln_class,
+            target=args.target,
+            port=args.port,
+            payload=args.payload,
+            success_check=args.check,
+            method=args.method,
+            headers=headers,
+            use_tls=args.tls,
+            insecure_tls=args.insecure_tls,
+        )
+    except Exception as exc:
+        print(json.dumps({
+            "status": "error",
+            "target": args.target,
+            "vuln_class": args.vuln_class,
+            "error": str(exc),
+        }, indent=2))
+        sys.exit(1)
+    print(json.dumps({
+        "status": "success",
+        "pov_file": pov_path,
+        "target": args.target,
+        "vuln_class": args.vuln_class,
+    }, indent=2))
 
 
 if __name__ == "__main__":

@@ -42,13 +42,54 @@ quit
 LLDB_SCRIPT_CONTENT = """
 settings set target.run-args {args}
 process handle -s true -p true SIGSEGV SIGBUS SIGILL SIGABRT
-run
+{launch_cmd}
 thread backtrace
 register read
 disassemble --pc --count 5
 image list
 quit
 """
+
+
+def _scaled_timeout(base: float) -> float:
+    raw = (os.environ.get("ARTEX_TIMEOUT_SCALE") or "").strip()
+    try:
+        scale = float(raw) if raw else 1.0
+    except ValueError:
+        scale = 1.0
+    return max(0.2, base * max(0.1, scale))
+
+
+def _int_env(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _truncate_text(text: str, default_limit: int) -> str:
+    lim = _int_env("ARTEX_TRUNCATE_LIMIT", default_limit)
+    if lim <= 0:
+        return text
+    return text[:lim]
+
+
+def _split_cli_args(args_str: str) -> list:
+    if not args_str:
+        return []
+    tokens = shlex.split(args_str, posix=(os.name != "nt"))
+    if os.name == "nt":
+        cleaned = []
+        for tok in tokens:
+            if len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")):
+                tok = tok[1:-1]
+            cleaned.append(tok)
+        return cleaned
+    return tokens
+
 
 def _find_cyclic_offset(hex_val: str) -> int:
     """Match 4/8-byte fault PC against De Bruijn cyclic pattern (detects arbitrary IP control beyond 0x41414141)."""
@@ -59,16 +100,19 @@ def _find_cyclic_offset(hex_val: str) -> int:
         needle = val.to_bytes(8 if val > 0xFFFFFFFF else 4, "little", signed=False)
     except Exception:
         return -1
+    max_len = _int_env("ARTEX_CYCLIC_MAX", 20280)
+    if max_len <= 0:
+        max_len = 20280
     buf = bytearray()
     for a in range(ord("A"), ord("Z") + 1):
         for b in range(ord("a"), ord("z") + 1):
             for c in range(ord("0"), ord("9") + 1):
-                if len(buf) >= 4096:
+                if len(buf) >= max_len:
                     break
                 buf.extend([a, b, c])
-            if len(buf) >= 4096:
+            if len(buf) >= max_len:
                 break
-        if len(buf) >= 4096:
+        if len(buf) >= max_len:
             break
     return buf.find(needle)
 
@@ -122,18 +166,26 @@ def _strip_disasm_prefix(insn: str) -> str:
     return s.strip().lower()
 
 
+_X86_RMW_WRITE_MNEMONICS = {
+    "push", "xchg", "xadd", "cmpxchg", "cmpxchg8b", "cmpxchg16b",
+    "add", "sub", "adc", "sbb", "inc", "dec", "neg", "not",
+    "and", "or", "xor", "shl", "shr", "sal", "sar", "rol", "ror", "rcl", "rcr",
+    "bts", "btr", "btc",
+}
+
+
 def _is_memory_write_insn(insn: str) -> bool:
     s = _strip_disasm_prefix(insn)
     if not s:
         return False
     # ARM/ARM64 stores: str / stp / strb / strh / stxr; x86 string stores: stos* / movs*
-    if s.startswith(("str", "stp", "stxr", "stlr", "stos")):
+    if s.startswith(("str", "stp", "stxr", "stlr", "stos", "movs")):
         return True
     parts = s.split(None, 1)
     if len(parts) < 2:
         return False
     mnemonic, ops = parts[0], parts[1]
-    if mnemonic in ("push", "xchg") or mnemonic.startswith("mov"):
+    if mnemonic in _X86_RMW_WRITE_MNEMONICS or mnemonic.startswith("mov"):
         # Destination operand is first operand (Intel syntax) unless AT&T; in gdb/lldb Intel syntax dst has [...] before comma
         first_op = ops.split(",", 1)[0]
         if "[" in first_op or ("(" in first_op and not ops.startswith("$")):
@@ -188,7 +240,7 @@ def parse_lldb_output(output: str) -> dict:
         info["instructions"].append(insn_m.group(1).strip())
 
     if not info["crashed"] and not info["registers"]:
-        info["raw_output"] = output[:1000]
+        info["raw_output"] = _truncate_text(output, 1000)
         return info
     return _score_controllability(info)
 
@@ -215,7 +267,7 @@ def parse_gdb_output(output):
         # Check LLDB formatted or batch trace output before returning non-crash
         if "stop reason" in output or "General Purpose Registers:" in output or "---LLDB_REGISTERS_START---" in output or "frame #0:" in output:
             return parse_lldb_output(output)
-        sig_generic = re.search(r"received signal (SIG[\w]+)", output)
+        sig_generic = re.search(r"(?:received signal|Program terminated with signal)\s+(SIG[\w]+|[\w]+)", output, re.IGNORECASE)
         if sig_generic:
             info["crashed"] = True
             info["signal"] = sig_generic.group(1).upper()
@@ -226,17 +278,26 @@ def parse_gdb_output(output):
                     if m.group(1) in ("rip", "eip", "pc"):
                         info["fault_pc"] = m.group(2)
             return _score_controllability(info)
-        if "exited with code" in output or "exited normally" in output:
+        if re.search(r"(?:exited with code|exited normally)", output, re.IGNORECASE):
             return info
-        info["raw_output"] = output[:1000]
+        info["raw_output"] = _truncate_text(output, 1000)
         return info
 
-    info["crashed"] = True
-
-    # Parse signal
-    sig_match = re.search(r"received signal ([\w]+),", output)
+    # Parse signal strictly; GDB emits ---GDB_CRASH_INFO_START--- even on normal exits.
+    sig_match = re.search(r"(?:received signal|Program terminated with signal)\s+([\w]+)", output, re.IGNORECASE)
+    normal_exit = bool(re.search(
+        r"(?:exited normally|exited with code\s+\d+|The program being debugged is not being run)",
+        output,
+        re.IGNORECASE,
+    ))
     if sig_match:
-        info["signal"] = sig_match.group(1)
+        info["crashed"] = True
+        info["signal"] = sig_match.group(1).upper()
+    elif normal_exit:
+        return info
+    else:
+        info["raw_output"] = _truncate_text(output, 1000)
+        return info
 
     # Parse registers
     reg_section = re.search(r"---GDB_REGISTERS_START---\s*(.*?)\s*---GDB_DISASM_START---", output, re.DOTALL)
@@ -365,7 +426,7 @@ def parse_cdb_output(output: str) -> dict:
     for line in (output or "").splitlines():
         ls = line.strip()
         if re.match(r"^(?:[0-9a-fA-F]{2}|[0-9a-fA-F`]+)\s+[0-9a-fA-F`]+\s+", ls) and ("!" in ls or ":" in ls):
-            info["backtrace"].append(ls[:160])
+            info["backtrace"].append(_truncate_text(ls, 160))
 
     if not info["crashed"]:
         return info
@@ -431,17 +492,17 @@ def run_headless_gdb(binary, payload_file="", extra_args=""):
     if any(c in (extra_args or "") for c in ("\r", "\n", "\x00")) or any(c in (payload_file or "") for c in ("\r", "\n", "\x00")):
         raise ValueError("invalid control characters in GDB arguments or payload path")
 
-    args_str = extra_args
+    args_str = extra_args or ""
     if payload_file:
         args_str += f" < {shlex.quote(payload_file)}"
 
     import shutil
-    # On Windows hosts, dispatch Linux ELF targets to WSL2 GDB before MinGW gdb.exe shadows them
+    # On Windows hosts, dispatch Linux ELF targets to WSL2 GDB/LLDB before MinGW gdb.exe shadows them
     if os.name == "nt" and _is_elf_binary(binary) and shutil.which("wsl"):
-        wsl_args = extra_args
+        wsl_args = extra_args or ""
         if payload_file:
             wsl_args += f" < {shlex.quote(_win_to_wsl_path(payload_file))}"
-        script = GDB_SCRIPT_CONTENT.format(args=wsl_args)
+        script = GDB_SCRIPT_CONTENT.replace("{args}", wsl_args)
         with tempfile.NamedTemporaryFile(mode="w", suffix=".gdb", encoding="utf-8", delete=False) as wf:
             wsl_script_path = wf.name
             wf.write(script)
@@ -451,26 +512,75 @@ def run_headless_gdb(binary, payload_file="", extra_args=""):
                 "-x", _win_to_wsl_path(wsl_script_path),
                 "--args", _win_to_wsl_path(binary),
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_scaled_timeout(20.0),
+            )
             out_combined = (res.stdout or "") + "\n" + (res.stderr or "")
-            if out_combined.strip():
+            if out_combined.strip() and "---GDB_CRASH_INFO_START---" in out_combined:
                 return out_combined
+        except subprocess.TimeoutExpired:
+            return "DEBUGGER_TIMEOUT"
         except Exception:
             pass
         finally:
             if os.path.exists(wsl_script_path):
                 os.remove(wsl_script_path)
 
+        # WSL fallback to lldb when gdb is unavailable in WSL
+        wsl_payload = _win_to_wsl_path(payload_file) if payload_file and os.path.isfile(payload_file) else ""
+        launch_cmd = f'process launch -i "{wsl_payload.replace(chr(34), chr(92) + chr(34))}"' if wsl_payload else "run"
+        lscript = LLDB_SCRIPT_CONTENT.replace("{args}", extra_args or "").replace("{launch_cmd}", launch_cmd)
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".lldb", encoding="utf-8", delete=False) as lwf:
+            wsl_lldb_path = lwf.name
+            lwf.write(lscript)
+        try:
+            cmd = [
+                "wsl", "-e", "lldb", "--batch",
+                "-s", _win_to_wsl_path(wsl_lldb_path),
+                _win_to_wsl_path(binary),
+            ]
+            res = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_scaled_timeout(20.0),
+            )
+            out_combined = (res.stdout or "") + "\n" + (res.stderr or "")
+            if out_combined.strip() and ("stop reason" in out_combined or "frame #0:" in out_combined or "Process " in out_combined):
+                return out_combined
+        except subprocess.TimeoutExpired:
+            return "DEBUGGER_TIMEOUT"
+        except Exception:
+            pass
+        finally:
+            if os.path.exists(wsl_lldb_path):
+                os.remove(wsl_lldb_path)
+
     gdb_bin = find_gdb_binary()
     if shutil.which(gdb_bin) or os.path.isfile(gdb_bin):
-        script = GDB_SCRIPT_CONTENT.format(args=args_str)
+        script = GDB_SCRIPT_CONTENT.replace("{args}", args_str)
         with tempfile.NamedTemporaryFile(mode="w", suffix=".gdb", encoding="utf-8", delete=False) as f:
             gdb_script_path = f.name
             f.write(script)
         cmd = [gdb_bin, "--nx", "--batch", "-x", gdb_script_path, "--args", binary]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-            return res.stdout + "\n" + res.stderr
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_scaled_timeout(15.0),
+            )
+            return (res.stdout or "") + "\n" + (res.stderr or "")
         except subprocess.TimeoutExpired:
             return "DEBUGGER_TIMEOUT"
         except FileNotFoundError:
@@ -481,19 +591,28 @@ def run_headless_gdb(binary, payload_file="", extra_args=""):
 
     lldb_bin = find_lldb_binary()
     if lldb_bin:
-        lscript = LLDB_SCRIPT_CONTENT.format(args=extra_args)
+        escaped_payload = payload_file.replace("\\", "\\\\").replace('"', '\\"') if payload_file else ""
+        launch_cmd = f'process launch -i "{escaped_payload}"' if payload_file and os.path.isfile(payload_file) else "run"
+        lscript = LLDB_SCRIPT_CONTENT.replace("{args}", extra_args or "").replace("{launch_cmd}", launch_cmd)
         with tempfile.NamedTemporaryFile(mode="w", suffix=".lldb", encoding="utf-8", delete=False) as lf:
             lldb_script_path = lf.name
             lf.write(lscript)
-        stdin_f = open(payload_file, "rb") if payload_file and os.path.isfile(payload_file) else None
         try:
-            res = subprocess.run([lldb_bin, "--batch", "-s", lldb_script_path, binary], stdin=stdin_f, capture_output=True, text=True, timeout=15)
-            return res.stdout + "\n" + res.stderr
+            res = subprocess.run(
+                [lldb_bin, "--batch", "-s", lldb_script_path, binary],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_scaled_timeout(15.0),
+            )
+            return (res.stdout or "") + "\n" + (res.stderr or "")
+        except subprocess.TimeoutExpired:
+            return "DEBUGGER_TIMEOUT"
         except Exception:
             pass
         finally:
-            if stdin_f:
-                stdin_f.close()
             if os.path.exists(lldb_script_path):
                 os.remove(lldb_script_path)
 
@@ -505,9 +624,19 @@ def run_headless_gdb(binary, payload_file="", extra_args=""):
                 pc_reg = "@eip" if _is_pe_32bit(binary) else "@rip"
                 cmd = [cdb_bin, "-g", "-c", f"r;u {pc_reg} L5;k;!analyze -v;q", binary]
                 if extra_args:
-                    cmd.extend(shlex.split(extra_args))
-                res = subprocess.run(cmd, stdin=stdin_f, capture_output=True, text=True, timeout=15)
-                return "---CDB_OUTPUT---\n" + res.stdout + "\n" + res.stderr
+                    cmd.extend(_split_cli_args(extra_args))
+                res = subprocess.run(
+                    cmd,
+                    stdin=stdin_f,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=_scaled_timeout(15.0),
+                )
+                return "---CDB_OUTPUT---\n" + (res.stdout or "") + "\n" + (res.stderr or "")
+            except subprocess.TimeoutExpired:
+                return "DEBUGGER_TIMEOUT"
             except Exception:
                 pass
             finally:

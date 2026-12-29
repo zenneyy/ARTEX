@@ -9,7 +9,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KALI_BOOTSTRAP="$(cd "$SCRIPT_DIR/../../../kali/scripts" 2>/dev/null && pwd)/bootstrap-reverse.sh"
+KALI_BOOTSTRAP=""
+if [[ -d "$SCRIPT_DIR/../../../kali/scripts" ]]; then
+    KALI_BOOTSTRAP="$(cd "$SCRIPT_DIR/../../../kali/scripts" && pwd)/bootstrap-reverse.sh"
+fi
 
 # ─── 参数解析 ──────────────────────────────────────────────────────────────────────
 
@@ -20,14 +23,21 @@ SKIP_JADX=false
 SKIP_APKTOOL=false
 CLEAN=false
 
+need_val() {
+    if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "ERR: 选项 $1 需要参数" >&2
+        exit 2
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --name) TASK_NAME="$2"; shift 2 ;;
-        --out) OUT_ROOT="$2"; shift 2 ;;
+        --name) need_val "$@"; TASK_NAME="$2"; shift 2 ;;
+        --out) need_val "$@"; OUT_ROOT="$2"; shift 2 ;;
         --skip-jadx) SKIP_JADX=true; shift ;;
         --skip-apktool) SKIP_APKTOOL=true; shift ;;
         --clean) CLEAN=true; shift ;;
-        -*) echo "未知选项: $1"; exit 1 ;;
+        -*) echo "未知选项: $1" >&2; exit 1 ;;
         *) APK_PATH="$1"; shift ;;
     esac
 done
@@ -66,13 +76,19 @@ ensure_tool() {
 # ─── 路径计算 ──────────────────────────────────────────────────────────────────────
 
 APK_BASENAME=$(basename "$APK_PATH" .apk | sed 's/[^A-Za-z0-9._-]/_/g')
+if [[ -n "$TASK_NAME" ]]; then
+    TASK_NAME=$(printf '%s' "$TASK_NAME" | sed 's/[^A-Za-z0-9._-]/_/g')
+fi
 TASK_NAME="${TASK_NAME:-$APK_BASENAME}"
+if [[ -z "$TASK_NAME" || "$TASK_NAME" == "." || "$TASK_NAME" == ".." ]]; then
+    TASK_NAME="apk_task"
+fi
 OUT_ROOT="${OUT_ROOT:-$(dirname "$APK_PATH")}"
 TASK_ROOT="$OUT_ROOT/$TASK_NAME"
 JADX_OUT="$TASK_ROOT/jadx"
 APKTOOL_OUT="$TASK_ROOT/apktool"
 
-if [[ "$CLEAN" == "true" && -d "$TASK_ROOT" ]]; then
+if [[ "$CLEAN" == "true" && -d "$TASK_ROOT" && "$TASK_ROOT" != "/" ]]; then
     rm -rf "$TASK_ROOT"
 fi
 
@@ -100,7 +116,7 @@ fi
 
 PACKAGE=""
 if [[ -f "$APKTOOL_OUT/AndroidManifest.xml" ]]; then
-    PACKAGE=$(grep -oP 'package="[^"]*"' "$APKTOOL_OUT/AndroidManifest.xml" 2>/dev/null | head -1 | sed 's/package="//;s/"//')
+    PACKAGE=$(sed -n 's/.*package="\([^"]*\)".*/\1/p' "$APKTOOL_OUT/AndroidManifest.xml" 2>/dev/null | head -n 1 || true)
 fi
 
 JAVA_COUNT=0

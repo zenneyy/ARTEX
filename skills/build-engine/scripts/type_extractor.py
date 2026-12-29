@@ -12,12 +12,13 @@ import json
 import argparse
 from pathlib import Path
 
-# Regex patterns to parse C/C++ function declarations
-# Handles storage class specifiers, pointers, qualifiers, and arg lists
+_SKIP_DIRS = {".git", "node_modules", "vendor", "dist", "build", "__pycache__", ".venv", "venv"}
+
+# Regex patterns to parse C/C++ function declarations and inline definitions
 FUNC_DECL_REGEX = re.compile(
-    r'(?P<return_type>(?:(?:extern\s+|static\s+|inline\s+|const\s+|unsigned\s+|signed\s+|struct\s+|enum\s+)*[a-zA-Z_][a-zA-Z0-9_]*\s*(?:\*+\s*|\s+)))\s*'
+    r'(?P<return_type>(?:(?:extern\s+|static\s+|inline\s+|__inline__\s+|const\s+|unsigned\s+|signed\s+|struct\s+|enum\s+)*[a-zA-Z_][a-zA-Z0-9_]*\s*(?:\*+\s*|\s+)))\s*'
     r'(?P<func_name>[a-zA-Z_][a-zA-Z0-9_]*)\s*'
-    r'\((?P<args>[^)]*)\)\s*;',
+    r'\((?P<args>[^)]*)\)\s*(?:;|(?=\{))',
     re.MULTILINE
 )
 
@@ -48,10 +49,14 @@ def classify_param(param_type: str, param_name: str) -> str:
         if any(lt in p_type for lt in LENGTH_TYPES):
             return "BUFFER_SIZE"
 
-    # Check for raw byte buffer data
-    is_ptr = "*" in p_type
-    base_no_ptr = p_type.replace("*", "").replace("const", "").strip()
-    
+    # Check for raw byte buffer data / double pointers / arrays
+    ptr_depth = p_type.count("*") + (1 if "[" in p_type else 0)
+    if ptr_depth >= 2:
+        return "OUTPUT_POINTER"
+
+    is_ptr = ptr_depth == 1
+    base_no_ptr = p_type.replace("*", "").replace("const", "").replace("[]", "").strip()
+
     if is_ptr:
         if base_no_ptr in ["uint8_t", "unsigned char", "void"]:
             return "BUFFER_DATA"
@@ -60,6 +65,12 @@ def classify_param(param_type: str, param_name: str) -> str:
             if any(h in p_name for h in ["buf", "data", "bytes", "payload", "stream", "packet", "chunk"]):
                 return "BUFFER_DATA"
             return "STRING_PARAM"
+        if base_no_ptr in [
+            "int", "unsigned int", "long", "unsigned long", "short", "unsigned short",
+            "uint32_t", "int32_t", "uint16_t", "int16_t", "uint64_t", "int64_t",
+            "size_t", "ssize_t", "float", "double", "bool",
+        ]:
+            return "SCALAR_POINTER"
         # Pointer to struct / typedef
         return "CONTEXT_HANDLE"
 
@@ -123,9 +134,14 @@ def parse_parameters(args_str: str) -> list:
         last_tok = tokens[-1]
         name = ""
         type_parts = tokens[:]
+        array_suffix = ""
+        if "[" in last_tok and "]" in last_tok:
+            base_part, brk = last_tok.split("[", 1)
+            last_tok = base_part
+            array_suffix = " *"
 
         if "*" in last_tok:
-            # Pointer stars attached to name: e.g. "char *name" or "char * name"
+            # Pointer stars attached to name: e.g. "char *name", "uint8_t **out"
             stars = last_tok.count("*")
             clean_name = last_tok.replace("*", "").strip()
             if clean_name:
@@ -135,15 +151,15 @@ def parse_parameters(args_str: str) -> list:
                 name = f"arg_{len(params)}"
         else:
             if len(tokens) > 1 and not last_tok.startswith("*"):
-                name = last_tok
+                name = last_tok or f"arg_{len(params)}"
                 type_parts = tokens[:-1]
             else:
                 name = f"arg_{len(params)}"
 
-        param_type = clean_type(" ".join(type_parts))
-        # Ensure stars attached properly to type
-        param_type = re.sub(r'\s*\*\s*', '*', param_type)
-        param_type = re.sub(r'\*', ' *', param_type)
+        param_type = clean_type(" ".join(type_parts)) + array_suffix
+        # Preserve multi-star pointer groupings (e.g. uint8_t **, char *const *)
+        param_type = re.sub(r'\s*(\*+)', lambda m: " " + m.group(1), param_type)
+        param_type = clean_type(param_type)
 
         role = classify_param(param_type, name)
 
@@ -195,32 +211,35 @@ def calculate_fuzzability(func_info: dict) -> int:
 
     return max(0, min(100, score))
 
+def _strip_lifecycle_verb(name_low: str, verbs: list) -> str:
+    verb_pat = "|".join(verbs)
+    out = re.sub(rf'^(?:{verb_pat})(?:_|$)', '', name_low)
+    out = re.sub(rf'(?:^|_)(?:{verb_pat})$', '', out)
+    return out.strip("_")
+
+
 def find_lifecycle_pairs(functions: list) -> list:
-    """Finds associated constructor / destructor lifecycle pairs."""
+    """Finds associated constructor / destructor lifecycle pairs (prefix or suffix forms)."""
     cleanups = {}
     inits = {}
 
     for f in functions:
         fname = f["name"].lower()
-        for c in CLEANUP_PATTERNS:
-            if c in fname:
-                # Store candidate cleanup
-                cleanups[f["name"]] = f
-                break
-        for i in INIT_PATTERNS:
-            if i in fname:
-                inits[f["name"]] = f
-                break
+        if any(re.search(rf'(?:^|_){c}(?:_|$)', fname) for c in CLEANUP_PATTERNS):
+            cleanups[f["name"]] = f
+        if any(re.search(rf'(?:^|_){i}(?:_|$)', fname) for i in INIT_PATTERNS):
+            inits[f["name"]] = f
 
     pairs = []
-    # Match by common token / prefix
-    for ifname, ifunc in inits.items():
-        base = re.sub(r'_(init|create|new|alloc|open|start)', '', ifname.lower())
-        for cfname, cfunc in cleanups.items():
-            cbase = re.sub(r'_(free|destroy|close|cleanup|release|delete|end)', '', cfname.lower())
+    # Match by common token / prefix regardless of init_ctx vs ctx_init ordering
+    for ifname, _ifunc in inits.items():
+        base = _strip_lifecycle_verb(ifname.lower(), INIT_PATTERNS)
+        for cfname, _cfunc in cleanups.items():
+            cbase = _strip_lifecycle_verb(cfname.lower(), CLEANUP_PATTERNS)
             if base == cbase and base:
                 pairs.append({
                     "init_func": ifname,
+                    "free_func": cfname,
                     "cleanup_func": cfname,
                     "prefix": base
                 })
@@ -232,7 +251,7 @@ def extract_signatures_from_header(header_path: str) -> list:
     if not os.path.exists(header_path):
         return []
 
-    with open(header_path, "r", encoding="utf-8", errors="ignore") as f:
+    with open(header_path, "r", encoding="utf-8", errors="replace") as f:
         content = f.read()
 
     # Strip comments to prevent false matches inside comments
@@ -282,6 +301,8 @@ def main():
         p = Path(args.project_dir).resolve()
         for ext in ["*.h", "*.hpp", "*.hxx"]:
             for h in p.rglob(ext):
+                if any(part in _SKIP_DIRS or part.startswith(".artex_") for part in h.parts):
+                    continue
                 header_files.append(str(h))
 
     all_functions = []

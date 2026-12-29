@@ -453,9 +453,9 @@ Path case / slash variants
 
 - For GraphQL batching and hidden parameters: [graphql and hidden parameters](graphql-test.md)
 - For default credential and brute-force planning: [authentication bypass](authbypass-test.md)
-- For full JWT and OAuth depth: [jwt oauth token attacks](oauth-jwt-test.md)
-- For OAuth or OIDC configuration flaws in browser and SSO flows: [oauth oidc misconfiguration](oauth-jwt-test.md)
-- 跨域读 token：SRC 不挖 CORS，**勿开** `cors-test.md`。有跨站写走 `csrf-test.md`，有越权读走 `idor-test.md`
+- For full JWT and OAuth depth: [jwt oauth token attacks](#补充jwt-oauth-token-attacks)
+- For OAuth or OIDC configuration flaws in browser and SSO flows: [oauth oidc misconfiguration](#补充oauth-oidc-misconfiguration)
+- 跨域读 token：支持凭据的 CORS 信任绕过优先链式利用，见 [cors-test.md](cors-test.md)；跨站写走 [csrf-test.md](csrf-test.md)；越权读走 [idor-test.md](idor-test.md)
 
 ---
 
@@ -555,14 +555,14 @@ HMAC-based JWTs (HS256/HS384/HS512) with weak secret:
 
 ```bash
 ### hashcat (fast):
-hashcat -a 0 -m 16500 "JWT_TOKEN_HERE" /usr/share/wordlists/rockyou.txt
+hashcat -a 0 -m 16500 "JWT_TOKEN_HERE" "${ARTEX_WORDLIST_DIR}/rockyou.txt"
 
 ### john:
 echo "JWT_TOKEN_HERE" > jwt.txt
-john --format=HMAC-SHA256 --wordlist=/usr/share/wordlists/rockyou.txt jwt.txt
+john --format=HMAC-SHA256 --wordlist="${ARTEX_WORDLIST_DIR}/rockyou.txt" jwt.txt
 
-### jwt_tool:
-python3 jwt_tool.py JWT_TOKEN -C -d /path/to/wordlist.txt
+### jwt_tool (or ARTEX `payload_corpus_wordlists` / `api_protocol_suite`):
+python3 jwt_tool.py JWT_TOKEN -C -d "${ARTEX_WORDLIST_DIR}/jwt-secrets.txt"
 ```
 
 **Common weak secrets to test manually**:
@@ -752,11 +752,9 @@ CDN logs
 
 ## 补充：oauth-oidc-misconfiguration
 
-### oauth-oidc-misconfiguration
-
 ### OAuth and OIDC Misconfiguration — Redirects, PKCE, Scopes, and Token Binding
 
-## 1. WHEN TO LOAD THIS SKILL
+#### 1. WHEN TO LOAD OAUTH/OIDC CHECKS
 
 Load when:
 
@@ -766,9 +764,9 @@ Load when:
 
 For token cryptography and JWT header abuse, also load:
 
-- [jwt oauth token attacks](oauth-jwt-test.md)
+- [jwt oauth token attacks](#补充jwt-oauth-token-attacks)
 
-## 2. HIGH-VALUE MISCONFIGURATION CHECKS
+#### 2. HIGH-VALUE OAUTH/OIDC MISCONFIGURATION CHECKS
 
 | Theme | What to Check |
 |---|---|
@@ -780,28 +778,26 @@ For token cryptography and JWT header abuse, also load:
 | account binding | callback binds attacker identity to victim session |
 | scope handling | broader scopes granted than the user or client should receive |
 
-## 3. QUICK TRIAGE
+#### 3. OAUTH/OIDC QUICK TRIAGE
 
-1. Map the full flow: authorize, callback, token exchange。用户给的会话不要测登出。
+1. Map the full flow: authorize, callback, token exchange（对用户提供的真实业务会话避免无故调用 logout，自建测试号可测登出失效）。
 2. Replay callback flows with altered `state`, `nonce`, and `redirect_uri`.
 3. Compare SPA, mobile, and web clients for weaker validation.
 4. Check whether one provider account can be rebound to another local account.
 
-## 4. RELATED ROUTES
+#### 4. OAUTH/OIDC RELATED ROUTES
 
-- 跨域读 token：SRC 不挖 CORS，**勿开** `cors-test.md`。有跨站写走 `csrf-test.md`，有越权读走 `idor-test.md`
-- XML federation or enterprise SSO: [saml sso assertion attacks](oauth-jwt-test.md)
+- 跨域读 token：存在凭据共享的 CORS 缺陷优先链式读取，见 [cors-test.md](cors-test.md)；跨站写走 [csrf-test.md](csrf-test.md)；越权读走 [idor-test.md](idor-test.md)
+- XML federation or enterprise SSO: [saml sso assertion attacks](#补充saml-sso-assertion-attacks)
 - CSRF-heavy login or binding bugs: [csrf cross site request forgery](csrf-test.md)
 
 ---
 
 ## 补充：saml-sso-assertion-attacks
 
-### saml-sso-assertion-attacks
-
 ### SAML SSO and Assertion Attacks — Signature Validation, Binding, and Trust Confusion
 
-## 1. WHEN TO LOAD THIS SKILL
+#### 1. WHEN TO LOAD SAML SSO CHECKS
 
 Load when:
 
@@ -809,7 +805,7 @@ Load when:
 - You see `SAMLRequest`, `SAMLResponse`, XML assertions, or ACS endpoints
 - Login flows involve an external IdP and browser POST/redirect binding
 
-## 2. HIGH-VALUE MISCONFIGURATION CHECKS
+#### 2. HIGH-VALUE SAML MISCONFIGURATION CHECKS
 
 | Theme | What to Check |
 |---|---|
@@ -820,15 +816,15 @@ Load when:
 | account mapping | email-only binding, case folding, unverified attributes |
 | XML parser behavior | XXE-like parser issues or unsafe transforms around SAML documents |
 
-## 3. QUICK TRIAGE
+#### 3. SAML QUICK TRIAGE
 
 1. Capture one full login round trip.
 2. Inspect which XML nodes are signed and which attributes drive account binding.
 3. Compare SP-initiated and IdP-initiated flows.
 4. Test replay, altered attributes, and assertion placement confusion.
 
-## 4. RELATED ROUTES
+#### 4. SAML RELATED ROUTES
 
 - XML parser attack depth: [xxe xml external entity](xxe-test.md)
-- OAuth or OIDC SSO alternatives: [oauth oidc misconfiguration](oauth-jwt-test.md)
+- OAuth or OIDC SSO alternatives: [oauth oidc misconfiguration](#补充oauth-oidc-misconfiguration)
 - Auth boundary issues after SSO: [authbypass authentication flaws](authbypass-test.md)

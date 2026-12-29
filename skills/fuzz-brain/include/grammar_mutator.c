@@ -52,7 +52,8 @@ static size_t mutate_number_token(uint8_t *Data, size_t Size, size_t MaxSize, un
 
 // Strategy 2: Duplicate bracket or nesting element
 static size_t mutate_duplicate_nesting(uint8_t *Data, size_t Size, size_t MaxSize, unsigned int *seed) {
-    if (Size < 4 || Size + 8 > MaxSize) return Size;
+    (void)seed;
+    if (Size < 4 || Size + 1 > MaxSize) return Size;
 
     // Look for '{', '[', or '<'
     for (size_t i = 0; i < Size - 1; i++) {
@@ -67,6 +68,7 @@ static size_t mutate_duplicate_nesting(uint8_t *Data, size_t Size, size_t MaxSiz
 
 // Strategy 3: In-place byte or integer swap
 static size_t mutate_binary_field(uint8_t *Data, size_t Size, size_t MaxSize, unsigned int *seed) {
+    (void)MaxSize;
     if (Size < 4) return Size;
     size_t pos = fast_rand(seed) % (Size - 3);
     
@@ -84,7 +86,16 @@ static size_t mutate_http_frame(uint8_t *Data, size_t Size, size_t MaxSize, unsi
         "\r\nContent-Length: 0"
     };
     const char *needle = "\r\n\r\n";
-    for (size_t i = 0; i + 4 <= Size; i++) {
+    /* Locate end of the request/status line so headers are always inserted inside the header block, before \r\n\r\n. */
+    size_t hdr_start = 0;
+    for (size_t k = 0; k + 2 <= Size; k++) {
+        if (Data[k] == '\r' && Data[k + 1] == '\n') {
+            hdr_start = k;
+            break;
+        }
+    }
+    if (hdr_start == 0) return Size;
+    for (size_t i = hdr_start; i + 4 <= Size; i++) {
         if (memcmp(Data + i, needle, 4) == 0) {
             const char *ins = HDR_INJECTS[fast_rand(seed) % 3];
             size_t ilen = strlen(ins);
@@ -115,6 +126,7 @@ static size_t mutate_tlv_frame(uint8_t *Data, size_t Size, size_t MaxSize, unsig
 
 // Strategy 6: AST-aware balanced JSON/XML subtree duplication or splice
 static size_t mutate_ast_subtree(uint8_t *Data, size_t Size, size_t MaxSize, unsigned int *seed) {
+    (void)seed;
     for (size_t i = 0; i < Size; i++) {
         if (Data[i] == '{' || Data[i] == '[') {
             char open = (char)Data[i];
@@ -143,7 +155,7 @@ static size_t mutate_ast_subtree(uint8_t *Data, size_t Size, size_t MaxSize, uns
 }
 
 size_t LLVMFuzzerCustomMutator(uint8_t *Data, size_t Size, size_t MaxSize, unsigned int Seed) {
-    if (Size == 0) return 0;
+    if (!Data || Size == 0 || MaxSize == 0 || Size > MaxSize) return 0;
     unsigned int current_seed = Seed;
 
     int strategy = fast_rand(&current_seed) % 6;

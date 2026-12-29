@@ -36,18 +36,33 @@ def clean_token_for_dict(token: str) -> str:
     return f'"{escaped}"'
 
 def hex_to_byte_strings(hex_str: str) -> list:
-    """Converts a hex number into both big-endian and little-endian escaped byte strings."""
+    """Converts a hex number into both big-endian and little-endian AFL/libFuzzer escaped byte strings."""
     if len(hex_str) % 2 != 0:
         hex_str = '0' + hex_str
     try:
         be_vals = bytes.fromhex(hex_str)
         le_vals = be_vals[::-1]
-        out = [f'"{"".join(f"\\\\x{b:02x}" for b in be_vals)}"']
+        out = [f'"{"".join(f"\\x{b:02x}" for b in be_vals)}"']
         if le_vals != be_vals:
-            out.append(f'"{"".join(f"\\\\x{b:02x}" for b in le_vals)}"')
+            out.append(f'"{"".join(f"\\x{b:02x}" for b in le_vals)}"')
         return out
     except Exception:
         return []
+
+
+_C_COMMENT_OR_STR_RE = re.compile(
+    r'"(?:\\.|[^\\"])*"|\'(?:\\.|[^\\\'])*\'|/\*.*?\*/|//[^\r\n]*',
+    re.DOTALL,
+)
+_PY_COMMENT_OR_STR_RE = re.compile(
+    r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^\\"])*"|\'(?:\\.|[^\\\'])*\'|#[^\r\n]*'
+)
+
+
+def _strip_comments_preserving_strings(content: str, is_python: bool) -> str:
+    pat = _PY_COMMENT_OR_STR_RE if is_python else _C_COMMENT_OR_STR_RE
+    return pat.sub(lambda m: "" if m.group(0).startswith(("/", "#")) else m.group(0), content)
+
 
 def extract_tokens_from_file(file_path: str) -> tuple:
     """Extracts comparison strings, general strings, and hex magics from a file."""
@@ -57,12 +72,8 @@ def extract_tokens_from_file(file_path: str) -> tuple:
     except Exception:
         return set(), set(), set()
 
-    # Strip comments (supports C/C++/Go/Rust/Java + Python #)
-    if str(file_path).endswith(".py"):
-        content = re.sub(r'#.*', '', content)
-    else:
-        content = re.sub(r'/\*.*?\*/', '', content, flags=re.DOTALL)
-        content = re.sub(r'//.*', '', content)
+    # Strip comments while preserving string literals (including "https://..." URLs)
+    content = _strip_comments_preserving_strings(content, str(file_path).endswith(".py"))
 
     cmp_tokens = set()
     for m in CMP_STRING_REGEX.finditer(content):
@@ -89,38 +100,42 @@ def extract_tokens_from_file(file_path: str) -> tuple:
 
 
 def extract_tokens_from_binary(bin_path: str) -> set:
-    """Scan ELF/PE .rodata/.data sections via elftools/pefile (with printable strings fallback)."""
+    """Scan ELF/PE .rodata/.data sections via elftools/pefile (or streamed printable strings fallback)."""
     tokens = set()
     try:
-        raw = Path(bin_path).read_bytes()
+        fsize = os.path.getsize(bin_path)
+        with open(bin_path, "rb") as bf:
+            head = bf.read(4)
     except Exception:
         return tokens
     sections = []
-    if raw[:4] == b"\x7fELF":
+    if head == b"\x7fELF" and fsize <= 64 * 1024 * 1024:
         try:
             from elftools.elf.elffile import ELFFile
-            import io
-            elf = ELFFile(io.BytesIO(raw))
-            for sec in elf.iter_sections():
-                if sec.name in (".rodata", ".data", ".rodata.str1.1", "__cstring"):
-                    sections.append(sec.data())
+            with open(bin_path, "rb") as bf:
+                elf = ELFFile(bf)
+                for sec in elf.iter_sections():
+                    if sec.name in (".rodata", ".data", ".rodata.str1.1", "__cstring"):
+                        sections.append(sec.data())
         except Exception:
             pass
-    elif raw[:2] == b"MZ":
+    elif head[:2] == b"MZ" and fsize <= 64 * 1024 * 1024:
         parsed_pe = False
         try:
             import pefile
-            pe = pefile.PE(data=raw)
+            pe = pefile.PE(bin_path, fast_load=False)
             for sec in pe.sections:
                 sname = sec.Name.decode("ascii", "ignore").strip("\x00")
                 if any(k in sname for k in (".rdata", ".data")):
                     sections.append(sec.get_data())
+            pe.close()
             parsed_pe = len(sections) > 0
         except Exception:
             pass
-        if not parsed_pe and len(raw) >= 0x40:
+        if not parsed_pe and fsize >= 0x40:
             try:
                 import struct
+                raw = Path(bin_path).read_bytes()
                 pe_off = struct.unpack_from("<I", raw, 0x3C)[0]
                 if pe_off + 24 < len(raw) and raw[pe_off:pe_off + 4] == b"PE\x00\x00":
                     _, nsec, _, _, _, opt_sz, _ = struct.unpack_from("<HHIIIHH", raw, pe_off + 4)
@@ -135,40 +150,77 @@ def extract_tokens_from_binary(bin_path: str) -> set:
                             sections.append(raw[rptr:rptr + rsz])
             except Exception:
                 pass
-    if not sections:
-        sections = [raw[:1024 * 1024]]
-    for sec in sections:
-        for m in re.finditer(rb"[ -~]{4,48}", sec):
-            s = m.group(0).decode("ascii", "ignore").strip()
-            if s and not s.isspace():
-                tokens.add(s)
+    if sections:
+        for sec in sections:
+            for m in re.finditer(rb"[ -~]{4,48}", sec):
+                s = m.group(0).decode("ascii", "ignore").strip()
+                if s and not s.isspace():
+                    tokens.add(s)
+    else:
+        # Stream binary in bounded 1 MiB chunks without loading large binaries into RAM
+        chunk_size = 1024 * 1024
+        max_scan = 8 * 1024 * 1024
+        scanned = 0
+        tail = b""
+        try:
+            with open(bin_path, "rb") as bf:
+                while scanned < max_scan:
+                    blk = bf.read(chunk_size)
+                    if not blk:
+                        break
+                    scanned += len(blk)
+                    buf = tail + blk
+                    for m in re.finditer(rb"[ -~]{4,48}", buf):
+                        s = m.group(0).decode("ascii", "ignore").strip()
+                        if s and not s.isspace():
+                            tokens.add(s)
+                    tail = buf[-48:] if len(buf) >= 48 else buf
+        except Exception:
+            pass
     return tokens
 
 
-def extract_project_dictionary(project_dir: str, out_dict_path: str, max_general: int = 1000) -> dict:
+_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv"})
+
+
+def _resolve_default_max_general() -> int:
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    if not raw:
+        return 1000
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 1000
+
+
+def extract_project_dictionary(project_dir: str, out_dict_path: str, max_general: int | None = None) -> dict:
     """Recursively scans multi-language sources and ELF/PE binaries and emits .dict file."""
+    if max_general is None:
+        max_general = _resolve_default_max_general()
     p = Path(project_dir).resolve()
 
     all_cmp = set()
     all_general = set()
     all_hex = set()
 
-    for ext in ["*.c", "*.cpp", "*.cc", "*.h", "*.hpp", "*.go", "*.rs", "*.java", "*.py"]:
-        for sf in p.rglob(ext):
-            cmps, gens, hexes = extract_tokens_from_file(str(sf))
-            all_cmp.update(cmps)
-            all_general.update(gens)
-            all_hex.update(hexes)
-
-    # Scan compiled ELF/PE binaries in project_dir if present
-    for bf in p.rglob("*"):
-        if bf.is_file() and (bf.suffix in ("", ".so", ".dll", ".exe", ".bin") or "fuzz" in bf.name):
-            try:
-                head = bf.read_bytes()[:4]
-                if head == b"\x7fELF" or head[:2] == b"MZ":
-                    all_general.update(extract_tokens_from_binary(str(bf)))
-            except Exception:
-                pass
+    src_exts = {".c", ".cpp", ".cc", ".h", ".hpp", ".go", ".rs", ".java", ".py"}
+    for root, dirs, files in os.walk(p):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+        for fname in files:
+            fpath = Path(root) / fname
+            if fpath.suffix.lower() in src_exts:
+                cmps, gens, hexes = extract_tokens_from_file(str(fpath))
+                all_cmp.update(cmps)
+                all_general.update(gens)
+                all_hex.update(hexes)
+            elif fpath.suffix in ("", ".so", ".dll", ".exe", ".bin") or "fuzz" in fname:
+                try:
+                    with open(fpath, "rb") as bf:
+                        head = bf.read(4)
+                    if head == b"\x7fELF" or head[:2] == b"MZ":
+                        all_general.update(extract_tokens_from_binary(str(fpath)))
+                except Exception:
+                    pass
 
     dict_lines = [
         "# ARTEX Autonomous Fuzzing Dictionary",
@@ -215,7 +267,7 @@ def main():
     parser = argparse.ArgumentParser(description="Automated Fuzzing Dictionary Extractor")
     parser.add_argument("--project-dir", required=True, help="Path to project directory")
     parser.add_argument("--out-dict", default="./fuzz_dict.dict", help="Output path for .dict file")
-    parser.add_argument("--max-general", type=int, default=1000, help="Cap general tokens (0=unlimited)")
+    parser.add_argument("--max-general", type=int, default=None, help="Cap general tokens (0=unlimited)")
 
     args = parser.parse_args()
     res = extract_project_dictionary(args.project_dir, args.out_dict, max_general=args.max_general)

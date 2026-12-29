@@ -80,7 +80,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     zip_bytes = buf.getvalue()
     if as_crx3:
-        fake_hdr = b"\x0a\x02\x01\x02"
+        # Build CRX3 SignedData (field 10000 -> field 1 = 16-byte crx_id) so deterministic ID is extracted
+        crx_id_raw = bytes(range(16))
+        signed_data = b"\x0a\x10" + crx_id_raw
+        # tag (10000 << 3) | 2 = 80002 -> varint: 0x82 0xf1 0x04
+        fake_hdr = b"\x82\xf1\x04" + bytes([len(signed_data)]) + signed_data
         payload = b"Cr24" + struct.pack("<II", 3, len(fake_hdr)) + fake_hdr + zip_bytes
         out_path.write_bytes(payload)
     else:
@@ -97,6 +101,7 @@ class TestBrowserExtensionAudit(unittest.TestCase):
 
             self.assertEqual(res["status"], "ok")
             self.assertEqual(res["acquisition"]["package_format"], "crx3")
+            self.assertEqual(len(res["acquisition"]["derived_extension_id"]), 32)
             self.assertEqual(res["manifest"]["manifest_version"], 3)
             self.assertEqual(res["manifest"]["version"], "1.4.2")
             self.assertTrue(res["manifest"]["has_native_messaging"])
@@ -112,7 +117,7 @@ class TestBrowserExtensionAudit(unittest.TestCase):
             self.assertIn("native_messaging_send", sinks)
             self.assertTrue(any(f["weak_origin_check"] for f in res["ast_findings"]))
 
-    def test_zip_slip_rejected(self):
+    def test_zip_slip_and_symlink_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             evil_zip = td_p / "evil.xpi"
@@ -120,6 +125,86 @@ class TestBrowserExtensionAudit(unittest.TestCase):
                 zf.writestr("../../escaped.txt", "boom")
             with self.assertRaises(ValueError):
                 st.safe_extract_archive(evil_zip, td_p / "extract")
+
+            sym_zip = td_p / "sym.zip"
+            with zipfile.ZipFile(sym_zip, "w") as zf:
+                zi = zipfile.ZipInfo("link.txt")
+                zi.create_system = 3
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, "/etc/passwd")
+            with self.assertRaises(ValueError):
+                st.safe_extract_archive(sym_zip, td_p / "extract_sym")
+
+    def test_bundled_origin_word_does_not_suppress_missing_origin_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ext_dir = td_p / "ext"
+            ext_dir.mkdir()
+            (ext_dir / "manifest.json").write_text(json.dumps({
+                "manifest_version": 3,
+                "name": "BundleTest",
+                "version": "1.0",
+                "content_scripts": [{"matches": ["<all_urls>"], "js": ["bundle.js"]}],
+            }), encoding="utf-8")
+            (ext_dir / "bundle.js").write_text(
+                "function helper() { return window.location.origin; }\n"
+                + ("// pad\n" * 60)
+                + "window.addEventListener('message', function(ev) { document.body.innerHTML = ev.data; });\n",
+                encoding="utf-8",
+            )
+            res = st.acquire_and_audit(str(ext_dir), "", str(td_p / "out"), allow_internal=True)
+            self.assertTrue(any(f["missing_origin_check"] for f in res["ast_findings"]))
+
+    def test_loopback_proxy_bypass_in_chromium_and_firefox(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            ext_dir = Path(td) / "ext"
+            ext_dir.mkdir()
+            (ext_dir / "manifest.json").write_text(json.dumps({
+                "manifest_version": 3,
+                "name": "ProxyBypassExt",
+                "version": "1.0",
+                "web_accessible_resources": [{"resources": ["war.html"], "matches": ["<all_urls>"]}],
+            }), encoding="utf-8")
+
+            captured_ctx = {}
+
+            class FakeCtx:
+                service_workers = []
+                background_pages = []
+                pages = []
+                def new_page(self): raise RuntimeError("stop_after_capture")
+                def close(self): pass
+
+            class FakePW:
+                class chromium:
+                    @staticmethod
+                    def launch_persistent_context(pdir, **kw):
+                        captured_ctx.update(kw)
+                        return FakeCtx()
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+
+            with patch.object(dyn, "_PW_OK", True), \
+                 patch.object(dyn, "sync_playwright", FakePW), \
+                 patch.object(dyn, "_find_full_chromium", return_value="/usr/bin/chromium"):
+                dyn.run_chromium_family("chromium", ext_dir, "probe_surfaces", "", "", "", [], "http://127.0.0.1:8788", 5, True)
+            self.assertEqual(captured_ctx["proxy"]["bypass"], "127.0.0.1,localhost,::1")
+
+            prefs_set = {}
+            class FakeFFOpts:
+                binary_location = ""
+                def add_argument(self, a): pass
+                def set_preference(self, k, v): prefs_set[k] = v
+
+            with patch.object(dyn, "_SEL_OK", True), \
+                 patch.object(dyn, "_sel_webdriver", object()), \
+                 patch.object(dyn, "_FFOptions", FakeFFOpts), \
+                 patch.object(dyn, "_FFService", side_effect=RuntimeError("stop_after_prefs")), \
+                 patch.object(dyn, "_find_firefox_and_driver", return_value=("/usr/bin/firefox", "/usr/bin/geckodriver")):
+                dyn.run_firefox_driver(ext_dir, "probe_surfaces", "", "", "", [], "http://127.0.0.1:8788", True)
+            self.assertEqual(prefs_set.get("network.proxy.no_proxies_on"), "127.0.0.1, localhost, ::1")
+            self.assertIs(prefs_set.get("network.proxy.allow_hijacking_localhost"), False)
 
     def test_store_url_resolution_and_custom_resolver(self):
         dl, fmt, eid = st.resolve_store_download_url(
@@ -181,10 +266,10 @@ window.postMessage({type: 'ARTEX_RENDER', html: '<span id="pwn">UXSS_PROOF</span
                 )
                 self.assertEqual(out["status"], "ok")
                 r0 = out["results"][0]
-                if r0.get("status") == "ok":
-                    self.assertTrue(r0.get("extension_id"))
-                    ev = (r0.get("harness") or {}).get("eval_state") or {}
-                    self.assertIn("UXSS_PROOF", ev.get("dom_html", ""))
+                self.assertEqual(r0.get("status"), "ok", f"Chromium probe failed: {r0}")
+                self.assertTrue(r0.get("extension_id"))
+                ev = (r0.get("harness") or {}).get("eval_state") or {}
+                self.assertIn("UXSS_PROOF", ev.get("dom_html", ""))
 
 
 if __name__ == "__main__":

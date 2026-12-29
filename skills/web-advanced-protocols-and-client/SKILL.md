@@ -1,10 +1,6 @@
 ---
 name: web-advanced-protocols-and-client
-description: >
-  Advanced Web protocol, client-side, and architectural attack methodology: Prototype Pollution
-  (client + Node gadgets), DOM Clobbering, mXSS/sanitizer bypasses, Web Cache Poisoning & Deception,
-  HTTP Request Smuggling (H1/H2/H2C), HTTP/2 Single-Packet Race Conditions, and OAuth2/OIDC/SAML flaws.
-  Use for high-impact P1/P2 Web findings beyond surface CRUD probes.
+description: "Advanced Web protocol, client-side, and architectural attack methodology: Prototype Pollution (client + Node gadgets), DOM Clobbering, mXSS/sanitizer bypasses, Web Cache Poisoning & Deception, HTTP Request Smuggling (H1/H2/H2C), HTTP/2 Single-Packet Race Conditions, and OAuth2/OIDC/SAML flaws. Use for high-impact P1/P2 Web findings beyond surface CRUD probes."
 license: MIT
 tags:
   cwe: [CWE-1321, CWE-79, CWE-444, CWE-441, CWE-362, CWE-525, CWE-601, CWE-287, CWE-347]

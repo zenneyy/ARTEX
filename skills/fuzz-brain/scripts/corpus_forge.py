@@ -49,17 +49,57 @@ def generate_corpus(out_dir, proto_type="binary", extra_seeds=None):
         created.append(fname)
     return created
 
-def generate_dict(out_dir, tokens=None):
-    dict_file = os.path.join(out_dir, "tokens.dict")
-    default_tokens = [
+DEFAULT_DICT_TOKENS = {
+    "binary": [
         '"\\x00"', '"\\xff"', '"\\x7f"', '"\\x80"',
-        '"HTTP"', '"POST"', '"GET"', '"JSON"', '"admin"', '"token"',
-        '"\\xde\\xad\\xbe\\xef"', '"%s"', '"%n"', '"%x"'
-    ]
+        '"\\xde\\xad\\xbe\\xef"', '"%s"', '"%n"', '"%x"',
+    ],
+    "json": [
+        '"true"', '"false"', '"null"', '"[]"', '"{}"',
+        '"admin"', '"token"', '"id"', '"\\u0000"', '"%s"',
+    ],
+    "http": [
+        '"HTTP"', '"HTTP/1.1"', '"POST"', '"GET"', '"HEAD"', '"PUT"',
+        '"Transfer-Encoding"', '"Content-Length"', '"Host"', '"Cookie"', '"Authorization"',
+    ],
+}
+
+
+def _escape_dict_token(tok: str) -> str:
+    s = str(tok)
+    if len(s) >= 2 and s.startswith('"') and s.endswith('"'):
+        inner = s[1:-1]
+    else:
+        inner = s
+    # Preserve valid \xHH escapes while escaping stray backslashes and quotes
+    escaped = []
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == "\\" and i + 3 < len(inner) and inner[i + 1] == "x" and all(c in "0123456789abcdefABCDEF" for c in inner[i + 2:i + 4]):
+            escaped.append(inner[i:i + 4])
+            i += 4
+            continue
+        if ch == "\\":
+            escaped.append("\\\\")
+        elif ch == '"':
+            escaped.append('\\"')
+        elif ch == "\n":
+            escaped.append("\\n")
+        elif ch == "\r":
+            escaped.append("\\r")
+        else:
+            escaped.append(ch)
+        i += 1
+    return f'"{"".join(escaped)}"'
+
+
+def generate_dict(out_dir, tokens=None, proto_type="binary"):
+    dict_file = os.path.join(out_dir, "tokens.dict")
+    default_tokens = list(DEFAULT_DICT_TOKENS.get(proto_type, DEFAULT_DICT_TOKENS["binary"]))
     if tokens:
         for t in tokens:
-            quoted = f'"{t}"' if not (t.startswith('"') and t.endswith('"')) else t
-            default_tokens.append(quoted)
+            default_tokens.append(_escape_dict_token(t))
 
     with open(dict_file, "w", encoding="utf-8") as f:
         for t in sorted(set(default_tokens)):
@@ -76,7 +116,7 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
 
     seeds = generate_corpus(args.out_dir, proto_type=args.proto)
-    dict_file = generate_dict(args.out_dir, tokens=args.tokens)
+    dict_file = generate_dict(args.out_dir, tokens=args.tokens, proto_type=args.proto)
 
     result = {
         "status": "success",

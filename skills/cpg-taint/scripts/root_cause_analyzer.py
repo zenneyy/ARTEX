@@ -53,39 +53,56 @@ class RootCauseAnalyzer:
 
         target_line_text = self.lines[fault_line - 1].strip()
 
-        # 1. Extract memory sink variables if not explicitly provided
+        # 1. Extract memory sink variables if not explicitly provided (deterministic order)
+        ordered_vars: List[str] = []
         tainted_vars: Set[str] = set()
-        if fault_var:
-            tainted_vars.add(fault_var)
 
-        # Detect buffer indexing: arr[idx]
+        def _add_var(v: str):
+            v = v.strip()
+            if v and v not in tainted_vars:
+                tainted_vars.add(v)
+                ordered_vars.append(v)
+
+        if fault_var:
+            _add_var(fault_var)
+
+        # Detect buffer indexing: arr[idx] (prioritize index expression over base buffer)
         arr_match = re.search(r"([a-zA-Z0-9_]+)\s*\[\s*([^\]]+)\s*\]", target_line_text)
         if arr_match:
-            tainted_vars.add(arr_match.group(1).strip())
-            tainted_vars.update(extract_identifiers(arr_match.group(2)))
+            for iv in sorted(extract_identifiers(arr_match.group(2))):
+                _add_var(iv)
+            _add_var(arr_match.group(1))
 
-        # Detect memory functions: memcpy(dst, src, len)
+        # Detect memory functions: memcpy(dst, src, len) (prioritize len/src args over dst)
         call_match = re.search(r"(memcpy|memmove|strncpy|strcpy|sprintf|snprintf)\s*\(([^)]+)\)", target_line_text)
         if call_match:
             args = [a.strip() for a in call_match.group(2).split(",")]
-            for a in args:
-                tainted_vars.update(extract_identifiers(a))
+            for a in reversed(args):
+                for av in sorted(extract_identifiers(a)):
+                    _add_var(av)
 
         # Detect pointer dereference: ptr->field or *ptr
         ptr_match = re.search(r"([a-zA-Z0-9_]+)\s*->", target_line_text)
         if ptr_match:
-            tainted_vars.add(ptr_match.group(1).strip())
+            _add_var(ptr_match.group(1))
 
         free_match = re.search(r"free\s*\(\s*([a-zA-Z0-9_]+)\s*\)", target_line_text)
         if free_match:
-            tainted_vars.add(free_match.group(1).strip())
+            _add_var(free_match.group(1))
 
-        # 2. Compute backward slice from fault line
-        primary_var = next(iter(tainted_vars)) if tainted_vars else None
+        # Locate enclosing function bounds so backward scans never bleed into prior functions
+        func_start = 1
+        for fn in self.ast_data.get("functions", []):
+            if fn.get("start_line", 0) <= fault_line <= fn.get("end_line", 0):
+                func_start = max(1, int(fn["start_line"]))
+                break
+
+        # 2. Compute backward slice from fault line using deterministic primary variable
+        primary_var = ordered_vars[0] if ordered_vars else None
         slice_result = self.slicer.slice(fault_line, target_var=primary_var, direction="backward")
         slice_lines = slice_result.get("slice_lines", [])
 
-        # 3. Locate Root Cause Introducing Site
+        # 3. Locate Root Cause Introducing Site within enclosing function
         root_cause_line = fault_line
         remediation_recipe = "BOUNDS_CLAMP"
         vuln_lower = vuln_class.lower()
@@ -93,10 +110,9 @@ class RootCauseAnalyzer:
         # UAF / Double Free: root cause is where the pointer was previously freed
         if "use-after-free" in vuln_lower or "uaf" in vuln_lower or "double-free" in vuln_lower:
             remediation_recipe = "POINTER_NULLING"
-            # Scan backward for free(var)
-            for l_num in reversed(range(1, fault_line)):
+            for l_num in reversed(range(func_start, fault_line)):
                 line_str = self.lines[l_num - 1]
-                for v in tainted_vars:
+                for v in ordered_vars:
                     if re.search(rf"\bfree\s*\(\s*{re.escape(v)}\s*\)", line_str):
                         root_cause_line = l_num
                         break
@@ -106,9 +122,9 @@ class RootCauseAnalyzer:
         # Null Pointer Dereference: root cause is where pointer was allocated/assigned
         elif "null" in vuln_lower or "segv" in vuln_lower:
             remediation_recipe = "NULL_GUARD"
-            for l_num in reversed(range(1, fault_line)):
+            for l_num in reversed(range(func_start, fault_line)):
                 line_str = self.lines[l_num - 1]
-                for v in tainted_vars:
+                for v in ordered_vars:
                     if re.search(rf"\b{re.escape(v)}\s*=", line_str):
                         root_cause_line = l_num
                         break
@@ -122,13 +138,10 @@ class RootCauseAnalyzer:
             else:
                 remediation_recipe = "BOUNDS_CLAMP"
 
-            # Search backward for unchecked length assignment or calculation
-            for l_num in reversed(range(1, fault_line)):
+            for l_num in reversed(range(func_start, fault_line)):
                 line_str = self.lines[l_num - 1]
-                # Look for assignment to length or index variable
-                for v in tainted_vars:
+                for v in ordered_vars:
                     if re.search(rf"\b{re.escape(v)}\s*=", line_str):
-                        # If assignment is strlen, atoi, read, recv, or arithmetic, this is the root cause site
                         if any(k in line_str for k in ["strlen", "atoi", "read", "recv", "input", "+", "*", "-", "<<"]):
                             root_cause_line = l_num
                             break

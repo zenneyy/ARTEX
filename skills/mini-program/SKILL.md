@@ -1,8 +1,8 @@
 ---
 name: mini-program
-description: 微信小程序渗透：wxapkg 解密解包、接口/密钥/云环境提取、登录态与越权、云开发、支付与开放能力、证据与报告
+description: "微信小程序渗透：wxapkg 解密解包、接口/密钥/云环境提取、登录态与越权、云开发、支付与开放能力、证据与报告"
 license: MIT
-when_to_use: 用户上传 .wxapkg/.zip 或提到微信小程序/AppID/小程序码，要求做安全测试、代码审计、接口挖掘或越权验证
+when_to_use: "用户上传 .wxapkg/.zip 或提到微信小程序/AppID/小程序码，要求做安全测试、代码审计、接口挖掘或越权验证"
 tags:
   cwe: [CWE-306, CWE-639, CWE-798, CWE-862]
   attack: [T1190, T1552]
@@ -23,7 +23,16 @@ tags:
 
 ## 1. 解包（先跑这一条）
 
+平台侧默认由 `miniapp_unpack` 工具调用 `scripts/miniapp_unpack_deobf.py`（直接输出到 `<out>/raw` 与 `manifest.json`，并执行安全 AST 去混淆）；在宿主 Bash 下也可运行 `scripts/miniapp_unpack.sh` 串联第三方解包器：
+
 ```bash
+# 方式 A：平台工具 / Python（与 agent/tools_miniapp.go 对齐，产物在 <out>/raw）
+python3 "${SKILL_DIR}/scripts/miniapp_unpack_deobf.py" \
+  --in "<wxapkg 或 zip 或目录的绝对路径>" \
+  --out "<taskRoot>/miniapp/<appid>" \
+  --appid "<wx...>"
+
+# 方式 B：宿主完整解包脚本（产物在 <taskRoot>/miniapp/<appid>/raw 与 source 软链）
 bash "${SKILL_DIR}/scripts/miniapp_unpack.sh" \
   --in "<wxapkg 或 zip 或目录的绝对路径>" \
   --out "<taskRoot>/miniapp" \
@@ -103,7 +112,7 @@ PC 微信 3.4.5+ 的小程序由 `WeChatAppEx.exe`/WMPF 运行时承载，**不�
 
 - `session_login` 支持表单/JSON/Header/Cookie；小程序 token 常在 `Authorization`、`X-Token`、`token` 或 query。
 - 建两个测试账号的 session（A/B），对每个敏感接口跑 10 态矩阵（见 `references/03-auth-and-session.md`）。
-- 对象 ID 用 A/B 双账号对照，取最小样本。
+- 对象 ID 用 A/B 双账号对照，样本量依据 `ProgramProfile` / RoE 要求（常规最小验证 ≤5 条；全量核验遵循 `pentest-verification`）。
 - `diff_responses` 对比 A/B 响应结构差异（长度/字段/状态码）。
 
 ### 4.3 云开发/支付/开放能力
@@ -113,7 +122,7 @@ PC 微信 3.4.5+ 的小程序由 `WeChatAppEx.exe`/WMPF 运行时承载，**不�
 - 支付：服务端算价、回调验签、退款累计、幂等（只做测试商户/沙箱）。
 - 开放能力：小程序码 `scene/page`、URL Link `query`、订阅消息 `touser/page`、跨小程序跳转 `appId/path/extraData`。
 
-## 5. 参考文件（按需打开，禁止通读）
+## 5. 参考文件（按需打开，聚焦当前问题）
 
 | 文件 | 何时看 |
 |---|---|

@@ -8,6 +8,8 @@
 
 # JavaScript and Electron application artifacts
 
+> **ARTEX Tooling Note**: Upstream REA MCP tool names (`recover_javascript_sources`, `analyze_javascript_application`, `analyze_web_bundle`, `inspect_analysis_view`, `trace_application_feature`) are conceptual references only and are not registered in ARTEX. On ARTEX, use `js_audit_*`, `web_crawl_spa`, `web_crawl_state_graph`, `api_recon`, Node/ASAR host CLI, and `save_evidence` / `record_fact`.
+
 For captured or bundled JavaScript that needs readable source recovery, use
 `recover_javascript_sources` with an absolute `path` and absent
 `output_directory`. Supply related runtime/shared/lazy files in
@@ -31,12 +33,7 @@ question requires complete application analysis; `source_paths: []` is invalid,
 not an unfiltered request. `detail: "summary"` reduces delivery
 and does not by itself reduce analysis work.
 
-To locate member paths in a packaged `app.asar`, call `open_binary` and
-then `inspect_artifact` with `detail: "summary"`. Use
-`normalized_result.parent_evidence_id` with `inspect_analysis_view` to find
-member paths. Pass the selected paths as `source_paths` to
-`analyze_javascript_application`. Narrowing the source selection reduces
-analysis work. The inventory still examines the archive.
+To locate member paths in a packaged `app.asar`, inspect the archive with host `npx asar list` / Python `asar` extraction and `save_evidence` (upstream REA calls this `inspect_artifact` with `detail: "summary"`). Use the recorded inventory to select exact `source_paths` for `js_audit_*` / static review. Narrowing the source selection reduces analysis work while preserving the archive inventory.
 
 If unpacked companions differ from their declared digests after re-signing
 and you intend to preserve those contradictions, pass
@@ -69,7 +66,7 @@ When the connected schema advertises `max_heap_mb` and `analysis_timeout_ms`,
 these select the isolated source analyzer's old-space heap and per-source
 deadline. Defaults are 1024 MiB and 300000 ms. They do not change the MCP
 process heap or the client's tool deadline. For a host timeout without REA
-output, use the [deadline recovery guide](connection-and-recovery.md#distinguish-client-and-server-deadlines)
+output, use the [deadline recovery guide](https://github.com/morluto/rea/blob/main/.agents/skills/reverse-engineer-anything/references/connection-and-recovery.md#distinguish-client-and-server-deadlines)
 instead of raising the server budget. A Bun-hosted REA does not enforce the heap choice; on Windows it
 instead limits the analyzer's committed memory to that choice plus a 512 MiB
 runtime reserve.
@@ -272,7 +269,7 @@ retaining references and complete Unknown history on the same MCP connection.
 `reset_investigation` explicitly clears them; optional `save_path` checkpoints the
 complete bundle before clearing. Import that bundle in another connection to
 restore its original references. Retention is bounded, in-memory and never silently
-evicted; `binary_session.investigation` reports the budget. A missing reference
+evicted; the ARTEX task `save_evidence` / `record_fact` store retains exported artifacts across turns. A missing reference
 includes its ID and recovery guidance.
 
 For exact file/native metadata or processing gaps, use

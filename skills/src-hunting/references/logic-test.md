@@ -1,4 +1,4 @@
-> 写不写只认 `~/.grok/rules/vuln-report-format.md`。进站有会话时最低探针见 `dig-scope` §4.2.3（加字段、跳步、领取/库存/券并发一枪）。本篇是测法：支付/流程/验证码都测；发码/滑块没进号就转认证链，别停半截。
+> 写不写只认 [../rules/vuln-report-format.md](../rules/vuln-report-format.md)。进站有会话时最低探针见 [../rules/dig-scope-workflow.md](../rules/dig-scope-workflow.md) §4.2.3（加字段、跳步、领取/库存/券并发一枪）。本篇是测法：支付/流程/验证码都测；发码/滑块没进号就转认证链，别停半截。
 > 短表「商家促销绑定」在 §1.4。英文 business-logic / CHECKLIST / METHODOLOGY / SCENARIOS 附件已砍；支付/流程/验证码测法仍在上半。
 
 ---
@@ -112,7 +112,7 @@ for code in range(0, 10000):
 > 只证明能发码不算打穿。下面技术点防把轰炸接口当主洞。
 
 ```python
-# 测试是否有发送频率限制（仅测试1-2次，不实际轰炸）
+# 测试是否有发送频率/并发/IP/参数绕过限制（按 ProgramProfile / RoE 控制发送窗口与次数，避免造成真实短信轰炸或资金干扰）
 # 验证:
 # 1. 同号码连续发送间隔是否有限制
 # 2. IP 限制是否存在

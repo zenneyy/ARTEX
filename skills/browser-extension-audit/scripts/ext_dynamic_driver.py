@@ -32,17 +32,23 @@ _COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."
 if _COMMON_DIR not in sys.path:
     sys.path.insert(0, _COMMON_DIR)
 
-try:
-    from artex_guard import (
-        allow_internal_targets as _guard_allow_internal,
-        check_ssrf_url as _check_ssrf_url,
-    )
-except Exception:  # pragma: no cover
-    def _guard_allow_internal() -> bool:
-        return os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS") == "1"
+from artex_guard import (  # noqa: E402
+    allow_internal_targets as _guard_allow_internal,
+    check_ssrf_url as _check_ssrf_url,
+    scale_timeout as _scale_timeout,
+    truncate_text as _truncate_text,
+)
 
-    def _check_ssrf_url(url: str, allow_internal: bool = False, skip_dns: bool = False):
-        return url
+
+def _cap_list(items: list[Any], default_cap: int) -> list[Any]:
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    if raw:
+        try:
+            lim = max(0, int(raw))
+            return items if lim == 0 else items[:lim]
+        except Exception:
+            pass
+    return items if default_cap <= 0 else items[:default_cap]
 
 try:
     from playwright.sync_api import sync_playwright  # type: ignore
@@ -270,16 +276,23 @@ class _ControlledHarnessServer:
                 self.wfile.write(body.encode("utf-8"))
 
             def do_POST(self):  # noqa: N802
-                length = min(int(self.headers.get("Content-Length") or "0"), 128 * 1024)
+                try:
+                    raw_cl = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    raw_cl = 0
+                length = max(0, min(raw_cl, 128 * 1024))
                 raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
-                parent.hits.append({"method": "POST", "path": self.path, "body": raw[:4096], "headers": dict(self.headers)})
+                parent.hits.append({"method": "POST", "path": self.path, "body": _truncate_text(raw, 4096), "headers": dict(self.headers)})
                 self.send_response(200)
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 self.wfile.write(b"ACK")
 
-        socketserver.TCPServer.allow_reuse_address = True
-        self._httpd = socketserver.TCPServer(("127.0.0.1", 0), _Handler)
+        class _ThreadingTCPServer(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._httpd = _ThreadingTCPServer(("127.0.0.1", 0), _Handler)
         port = self._httpd.server_address[1]
         self.base_url = f"http://127.0.0.1:{port}"
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
@@ -314,10 +327,48 @@ def _resolve_ext_root(ext_dir: Path) -> Path:
     raise FileNotFoundError(f"manifest.json not found in {ext_dir}")
 
 
-def _build_harness_html(attacker_html: str, attacker_script: str, ipc_messages: list[Any], ext_id: str, beacon_url: str) -> str:
+def _collect_war_paths(manifest: dict[str, Any]) -> list[str]:
+    wars: list[str] = []
+    for war in manifest.get("web_accessible_resources") or []:
+        res_list = [war] if isinstance(war, str) else list((war or {}).get("resources") or [])
+        for r in res_list:
+            rs = str(r).strip().lstrip("/")
+            if rs and "*" not in rs and rs not in wars:
+                wars.append(rs)
+    return wars
+
+
+_STORAGE_SECRET_RE = re.compile(
+    r"(?i)(?:token|secret|password|apikey|api_key|bearer|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})"
+)
+
+
+def _scan_storage_indicators(storage_map: dict[str, Any]) -> list[dict[str, str]]:
+    hits: list[dict[str, str]] = []
+    try:
+        blob = json.dumps(storage_map, ensure_ascii=False)
+    except Exception:
+        return hits
+    if _STORAGE_SECRET_RE.search(blob):
+        for k, v in storage_map.items():
+            txt = json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else v
+            if _STORAGE_SECRET_RE.search(str(k) + ":" + txt):
+                hits.append({"key": str(k)[:120], "preview": _truncate_text(txt, 160)})
+    return hits
+
+
+def _build_harness_html(
+    attacker_html: str,
+    attacker_script: str,
+    ipc_messages: list[Any],
+    ext_id: str,
+    beacon_url: str,
+    war_urls: list[str] | None = None,
+) -> str:
     if attacker_html.strip():
         return attacker_html.replace("{{EXT_ID}}", ext_id).replace("{{BEACON_URL}}", beacon_url)
     ipc_json = json.dumps(ipc_messages or [])
+    war_json = json.dumps(war_urls or [])
     custom_js = (attacker_script or "").replace("{{EXT_ID}}", ext_id).replace("{{BEACON_URL}}", beacon_url)
     return f"""<!doctype html>
 <html>
@@ -328,6 +379,7 @@ def _build_harness_html(attacker_html: str, attacker_script: str, ipc_messages: 
 window.__artex_ext_events = [];
 window.__artex_ext_hit = null;
 window.__artex_ext_errors = [];
+window.__artex_war_probes = [];
 window.addEventListener("error", function(ev) {{
   window.__artex_ext_errors.push(String(ev.message || ev.error || "error"));
 }});
@@ -341,15 +393,35 @@ window.addEventListener("message", function(ev) {{
   const extId = {json.dumps(ext_id)};
   const beaconUrl = {json.dumps(beacon_url)};
   const messages = {ipc_json};
+  const warUrls = {war_json};
+  for (const wUrl of warUrls) {{
+    try {{
+      const resp = await fetch(wUrl);
+      const txt = await resp.text();
+      window.__artex_war_probes.push({{url: wUrl, ok: resp.ok, status: resp.status, len: txt.length}});
+    }} catch (e) {{
+      window.__artex_war_probes.push({{url: wUrl, ok: false, error: String(e)}});
+    }}
+  }}
+  const rtApi = (typeof chrome !== "undefined" && chrome.runtime) ? chrome.runtime : ((typeof browser !== "undefined" && browser.runtime) ? browser.runtime : null);
   for (const msg of messages) {{
     try {{ window.postMessage(msg, "*"); }} catch (e) {{ window.__artex_ext_errors.push(String(e)); }}
-    if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage && extId) {{
+    if (rtApi && rtApi.sendMessage && extId) {{
       try {{
-        chrome.runtime.sendMessage(extId, msg, function(resp) {{
-          const le = chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
+        rtApi.sendMessage(extId, msg, function(resp) {{
+          const le = rtApi.lastError ? rtApi.lastError.message : null;
           window.__artex_ext_events.push({{channel: "runtime.sendMessage", resp: resp, lastError: le}});
         }});
       }} catch (e) {{ window.__artex_ext_errors.push(String(e)); }}
+    }}
+    if (rtApi && rtApi.connect && extId) {{
+      try {{
+        const port = rtApi.connect(extId, {{name: "artex_probe"}});
+        port.onMessage.addListener(function(pmsg) {{
+          window.__artex_ext_events.push({{channel: "runtime.connect", resp: pmsg}});
+        }});
+        port.postMessage(msg);
+      }} catch (e) {{}}
     }}
   }}
   try {{
@@ -438,7 +510,7 @@ def run_chromium_family(
         "viewport": {"width": 1280, "height": 720},
     }
     if proxy:
-        ctx_kwargs["proxy"] = {"server": proxy}
+        ctx_kwargs["proxy"] = {"server": proxy, "bypass": "127.0.0.1,localhost,::1"}
 
     console_logs: list[str] = []
     page_errors: list[str] = []
@@ -446,14 +518,16 @@ def run_chromium_family(
     ext_id = ""
     surface_results: list[dict[str, Any]] = []
     storage_dump: dict[str, Any] = {}
+    war_probes: list[dict[str, Any]] = []
     harness_obs: dict[str, Any] = {}
+    ext_name_hint = str(manifest.get("name") or "")
 
     try:
         with sync_playwright() as pw:
             context = pw.chromium.launch_persistent_context(profile_dir, **ctx_kwargs)
             try:
                 # Wait briefly for MV3 Service Worker or MV2 Background Page to initialize
-                deadline = time.time() + min(max(timeout_sec, 4), 12)
+                deadline = time.time() + _scale_timeout(min(max(timeout_sec, 4), 12))
                 while time.time() < deadline:
                     for sw in context.service_workers:
                         if sw.url.startswith("chrome-extension://"):
@@ -468,8 +542,8 @@ def run_chromium_family(
                     time.sleep(0.25)
 
                 page = context.pages[0] if context.pages else context.new_page()
-                page.on("console", lambda msg: console_logs.append(f"[{msg.type}] {msg.text}"[:300]))
-                page.on("pageerror", lambda err: page_errors.append(str(err)[:300]))
+                page.on("console", lambda msg: console_logs.append(_truncate_text(f"[{msg.type}] {msg.text}", 300)))
+                page.on("pageerror", lambda err: page_errors.append(_truncate_text(str(err), 300)))
 
                 # Fallback extension ID discovery via chrome://extensions if extension has no background SW/page
                 if not ext_id:
@@ -486,19 +560,30 @@ def run_chromium_family(
                         pass
                 if not ext_id:
                     try:
-                        page.goto("chrome://extensions/", wait_until="domcontentloaded", timeout=6000)
-                        ext_id = str(page.evaluate("""() => {
+                        page.goto("chrome://extensions/", wait_until="domcontentloaded", timeout=_scale_timeout(6000))
+                        page.wait_for_timeout(300)
+                        ext_id = str(page.evaluate("""(hintName) => {
                             const mgr = document.querySelector('extensions-manager');
                             if (!mgr || !mgr.shadowRoot) return '';
                             const list = mgr.shadowRoot.querySelector('extensions-item-list');
                             if (!list || !list.shadowRoot) return '';
-                            const item = list.shadowRoot.querySelector('extensions-item');
-                            return item ? (item.getAttribute('id') || '') : '';
-                        }""") or "")
+                            const items = Array.from(list.shadowRoot.querySelectorAll('extensions-item'));
+                            for (const item of items) {
+                                const id = item.getAttribute('id') || '';
+                                const nm = (item.shadowRoot && item.shadowRoot.querySelector('#name')) ? item.shadowRoot.querySelector('#name').textContent.trim() : '';
+                                if (hintName && nm && nm.toLowerCase() === hintName.toLowerCase() && id) return id;
+                            }
+                            for (const item of items) {
+                                const id = item.getAttribute('id') || '';
+                                if (id) return id;
+                            }
+                            return '';
+                        }""", ext_name_hint) or "")
                     except Exception:
                         pass
 
                 ext_origin = f"chrome-extension://{ext_id}" if ext_id else ""
+                war_urls = [f"{ext_origin}/{r.lstrip('/')}" for r in _collect_war_paths(manifest)] if ext_origin else []
 
                 if mode in ("probe_surfaces", "inspect_storage", "inspect_background_sw"):
                     for kind, rel_view in _collect_manifest_views(manifest):
@@ -507,9 +592,9 @@ def run_chromium_family(
                         vurl = f"{ext_origin}/{rel_view.lstrip('/')}"
                         vpage = context.new_page()
                         v_errs: list[str] = []
-                        vpage.on("pageerror", lambda e, arr=v_errs: arr.append(str(e)[:250]))
+                        vpage.on("pageerror", lambda e, arr=v_errs: arr.append(_truncate_text(str(e), 250)))
                         try:
-                            resp = vpage.goto(vurl, wait_until="domcontentloaded", timeout=8000)
+                            resp = vpage.goto(vurl, wait_until="domcontentloaded", timeout=_scale_timeout(8000))
                             vpage.wait_for_timeout(350)
                             title = vpage.title()
                             html_len = len(vpage.content())
@@ -521,50 +606,99 @@ def run_chromium_family(
                                 "html_len": html_len,
                                 "errors": v_errs,
                             })
-                            if mode == "inspect_storage" and not storage_dump:
+                            if mode == "inspect_storage":
                                 try:
-                                    storage_dump = vpage.evaluate("""async () => {
-                                        const out = {localStorage: {}, chrome_local: {}, chrome_sync: {}};
+                                    s_eval = vpage.evaluate("""async () => {
+                                        const out = {localStorage: {}, sessionStorage: {}, chrome_local: {}, chrome_sync: {}, chrome_session: {}};
                                         for (let i = 0; i < localStorage.length; i++) {
                                             const k = localStorage.key(i);
                                             out.localStorage[k] = localStorage.getItem(k);
                                         }
-                                        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-                                            out.chrome_local = await chrome.storage.local.get(null);
+                                        for (let i = 0; i < sessionStorage.length; i++) {
+                                            const k = sessionStorage.key(i);
+                                            out.sessionStorage[k] = sessionStorage.getItem(k);
+                                        }
+                                        if (typeof chrome !== 'undefined' && chrome.storage) {
+                                            if (chrome.storage.local) out.chrome_local = await chrome.storage.local.get(null);
+                                            if (chrome.storage.sync) out.chrome_sync = await chrome.storage.sync.get(null);
+                                            if (chrome.storage.session) out.chrome_session = await chrome.storage.session.get(null);
                                         }
                                         return out;
                                     }""")
+                                    storage_dump.setdefault("surfaces", {})[vurl] = s_eval
+                                    storage_dump.setdefault("secret_indicators", []).extend(_scan_storage_indicators(s_eval))
                                 except Exception as se:
-                                    storage_dump = {"error": str(se)}
+                                    storage_dump.setdefault("surfaces", {})[vurl] = {"error": str(se)}
                         except Exception as ve:
                             surface_results.append({"kind": kind, "url": vurl, "error": str(ve)})
                         finally:
                             vpage.close()
 
+                    if mode == "inspect_storage" and context.service_workers:
+                        try:
+                            sw_stor = context.service_workers[0].evaluate("""async () => {
+                                const out = {chrome_local: {}, chrome_sync: {}, chrome_session: {}};
+                                if (typeof chrome !== 'undefined' && chrome.storage) {
+                                    if (chrome.storage.local) out.chrome_local = await chrome.storage.local.get(null);
+                                    if (chrome.storage.sync) out.chrome_sync = await chrome.storage.sync.get(null);
+                                    if (chrome.storage.session) out.chrome_session = await chrome.storage.session.get(null);
+                                }
+                                return out;
+                            }""")
+                            storage_dump["service_worker"] = sw_stor
+                            storage_dump.setdefault("secret_indicators", []).extend(_scan_storage_indicators(sw_stor))
+                        except Exception as swe:
+                            storage_dump["service_worker"] = {"error": str(swe)}
+
+                    if mode == "probe_surfaces" and war_urls:
+                        with _ControlledHarnessServer("<html><body>WAR probe</body></html>") as wsrv:
+                            wpage = context.new_page()
+                            try:
+                                wpage.goto(wsrv.base_url + "/", wait_until="domcontentloaded", timeout=_scale_timeout(8000))
+                                war_probes = wpage.evaluate("""async (urls) => {
+                                    const out = [];
+                                    for (const u of urls) {
+                                        try {
+                                            const r = await fetch(u);
+                                            const t = await r.text();
+                                            out.push({url: u, accessible_from_untrusted: r.ok, status: r.status, len: t.length});
+                                        } catch (e) {
+                                            out.push({url: u, accessible_from_untrusted: false, error: String(e)});
+                                        }
+                                    }
+                                    return out;
+                                }""", war_urls)
+                            except Exception as wpe:
+                                war_probes = [{"error": str(wpe)}]
+                            finally:
+                                wpage.close()
+
                 if mode == "run_attacker_harness":
                     with _ControlledHarnessServer("") as srv:
                         beacon_url = srv.base_url + "/beacon"
-                        srv.html_body = _build_harness_html(attacker_html, attacker_script, ipc_messages, ext_id, beacon_url)
+                        srv.html_body = _build_harness_html(attacker_html, attacker_script, ipc_messages, ext_id, beacon_url, war_urls=war_urls)
                         if target_url:
                             try:
-                                page.goto(target_url, wait_until="domcontentloaded", timeout=12000)
+                                page.goto(target_url, wait_until="domcontentloaded", timeout=_scale_timeout(12000))
                                 page.wait_for_timeout(400)
                             except Exception as te:
                                 page_errors.append(f"target_nav:{te}")
                         atk_page = context.new_page()
-                        atk_page.on("console", lambda msg: console_logs.append(f"[harness:{msg.type}] {msg.text}"[:300]))
-                        atk_page.on("pageerror", lambda err: page_errors.append(f"harness:{err}"[:300]))
-                        atk_page.goto(srv.base_url + "/", wait_until="domcontentloaded", timeout=10000)
+                        atk_page.on("console", lambda msg: console_logs.append(_truncate_text(f"[harness:{msg.type}] {msg.text}", 300)))
+                        atk_page.on("pageerror", lambda err: page_errors.append(_truncate_text(f"harness:{err}", 300)))
+                        atk_page.goto(srv.base_url + "/", wait_until="domcontentloaded", timeout=_scale_timeout(10000))
                         atk_page.wait_for_timeout(1200)
                         eval_state = atk_page.evaluate("""() => ({
                             url: location.href,
                             hit: window.__artex_ext_hit ?? null,
                             events: window.__artex_ext_events || [],
                             errors: window.__artex_ext_errors || [],
+                            war_probes: window.__artex_war_probes || [],
                             body_text: (document.body && document.body.innerText || '').slice(0, 600),
                             dom_html: (document.body && document.body.innerHTML || '').slice(0, 1200),
                         })""")
                         atk_page.close()
+                        war_probes = list(eval_state.get("war_probes") or [])
 
                         # Also inspect extension background SW/storage side effects if available
                         sw_eval = None
@@ -572,8 +706,10 @@ def run_chromium_family(
                             try:
                                 sw_eval = context.service_workers[0].evaluate("""async () => {
                                     const out = {href: self.location ? self.location.href : ''};
-                                    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-                                        out.storage_local = await chrome.storage.local.get(null);
+                                    if (typeof chrome !== 'undefined' && chrome.storage) {
+                                        if (chrome.storage.local) out.storage_local = await chrome.storage.local.get(null);
+                                        if (chrome.storage.sync) out.storage_sync = await chrome.storage.sync.get(null);
+                                        if (chrome.storage.session) out.storage_session = await chrome.storage.session.get(null);
                                     }
                                     return out;
                                 }""")
@@ -583,7 +719,7 @@ def run_chromium_family(
                         harness_obs = {
                             "attacker_origin": srv.base_url,
                             "eval_state": eval_state,
-                            "beacon_hits": srv.hits[:25],
+                            "beacon_hits": _cap_list(srv.hits, 25),
                             "service_worker_state": sw_eval,
                         }
             finally:
@@ -594,8 +730,8 @@ def run_chromium_family(
             "binary": binary,
             "status": "error",
             "error": str(exc),
-            "console_logs": console_logs[:40],
-            "page_errors": page_errors[:30],
+            "console_logs": _cap_list(console_logs, 40),
+            "page_errors": _cap_list(page_errors, 30),
         }
     finally:
         shutil.rmtree(profile_dir, ignore_errors=True)
@@ -609,11 +745,12 @@ def run_chromium_family(
         "extension_origin": f"chrome-extension://{ext_id}" if ext_id else "",
         "background_targets": sorted(set(sw_urls)),
         "surfaces": surface_results,
+        "war_probes": war_probes,
         "storage": storage_dump,
         "harness": harness_obs,
         "csp_blocked": csp_blocked,
-        "console_logs": console_logs[:60],
-        "page_errors": page_errors[:40],
+        "console_logs": _cap_list(console_logs, 60),
+        "page_errors": _cap_list(page_errors, 40),
     }
 
 
@@ -662,18 +799,22 @@ def run_firefox_driver(
             opts.set_preference("network.proxy.http_port", int(parsed.port))
             opts.set_preference("network.proxy.ssl", parsed.hostname)
             opts.set_preference("network.proxy.ssl_port", int(parsed.port))
+            opts.set_preference("network.proxy.no_proxies_on", "127.0.0.1, localhost, ::1")
+            opts.set_preference("network.proxy.allow_hijacking_localhost", False)
 
     driver = None
     addon_id = ""
     ext_uuid = ""
     surface_results: list[dict[str, Any]] = []
+    storage_dump: dict[str, Any] = {}
+    war_probes: list[dict[str, Any]] = []
     harness_obs: dict[str, Any] = {}
     errors: list[str] = []
 
     try:
         service = _FFService(executable_path=gd_bin)
         driver = _sel_webdriver.Firefox(service=service, options=opts)
-        driver.set_page_load_timeout(15)
+        driver.set_page_load_timeout(_scale_timeout(15))
         addon_id = str(driver.install_addon(str(xpi_path), temporary=True) or "")
 
         # Resolve moz-extension://<uuid> from Firefox runtime profile prefs
@@ -681,7 +822,7 @@ def run_firefox_driver(
         if prof_path:
             prefs_file = Path(prof_path) / "prefs.js"
             if prefs_file.is_file():
-                m = re.search(r"""user_pref\("extensions\.webextensions\.uuids",\s*"(.+?)"\);""", prefs_file.read_text(errors="ignore"))
+                m = re.search(r"""user_pref\("extensions\.webextensions\.uuids",\s*"(.+?)"\);""", prefs_file.read_text(encoding="utf-8", errors="replace"))
                 if m:
                     try:
                         raw_map = json.loads(m.group(1).replace('\\"', '"'))
@@ -693,8 +834,9 @@ def run_firefox_driver(
                         pass
 
         ext_origin = f"moz-extension://{ext_uuid}" if ext_uuid else ""
+        war_urls = [f"{ext_origin}/{r.lstrip('/')}" for r in _collect_war_paths(manifest)] if ext_origin else []
 
-        if mode in ("probe_surfaces", "inspect_storage"):
+        if mode in ("probe_surfaces", "inspect_storage", "inspect_background_sw"):
             for kind, rel_view in _collect_manifest_views(manifest):
                 if not ext_origin:
                     continue
@@ -708,13 +850,63 @@ def run_firefox_driver(
                         "title": driver.title,
                         "html_len": len(driver.page_source or ""),
                     })
+                    if mode == "inspect_storage":
+                        try:
+                            s_eval = driver.execute_async_script("""
+                                const done = arguments[arguments.length - 1];
+                                (async () => {
+                                    const out = {localStorage: {}, sessionStorage: {}, browser_local: {}, browser_sync: {}};
+                                    for (let i = 0; i < localStorage.length; i++) {
+                                        const k = localStorage.key(i);
+                                        out.localStorage[k] = localStorage.getItem(k);
+                                    }
+                                    for (let i = 0; i < sessionStorage.length; i++) {
+                                        const k = sessionStorage.key(i);
+                                        out.sessionStorage[k] = sessionStorage.getItem(k);
+                                    }
+                                    if (typeof browser !== 'undefined' && browser.storage) {
+                                        if (browser.storage.local) out.browser_local = await browser.storage.local.get(null);
+                                        if (browser.storage.sync) out.browser_sync = await browser.storage.sync.get(null);
+                                    }
+                                    done(out);
+                                })().catch(e => done({error: String(e)}));
+                            """)
+                            storage_dump.setdefault("surfaces", {})[vurl] = s_eval
+                            if isinstance(s_eval, dict):
+                                storage_dump.setdefault("secret_indicators", []).extend(_scan_storage_indicators(s_eval))
+                        except Exception as se:
+                            storage_dump.setdefault("surfaces", {})[vurl] = {"error": str(se)}
                 except Exception as ve:
                     surface_results.append({"kind": kind, "url": vurl, "error": str(ve)})
+
+            if mode == "probe_surfaces" and war_urls:
+                with _ControlledHarnessServer("<html><body>WAR probe</body></html>") as wsrv:
+                    try:
+                        driver.get(wsrv.base_url + "/")
+                        war_probes = driver.execute_async_script("""
+                            const urls = arguments[0];
+                            const done = arguments[arguments.length - 1];
+                            (async () => {
+                                const out = [];
+                                for (const u of urls) {
+                                    try {
+                                        const r = await fetch(u);
+                                        const t = await r.text();
+                                        out.push({url: u, accessible_from_untrusted: r.ok, status: r.status, len: t.length});
+                                    } catch (e) {
+                                        out.push({url: u, accessible_from_untrusted: false, error: String(e)});
+                                    }
+                                }
+                                done(out);
+                            })();
+                        """, war_urls)
+                    except Exception as wpe:
+                        war_probes = [{"error": str(wpe)}]
 
         if mode == "run_attacker_harness":
             with _ControlledHarnessServer("") as srv:
                 beacon_url = srv.base_url + "/beacon"
-                srv.html_body = _build_harness_html(attacker_html, attacker_script, ipc_messages, ext_uuid or addon_id, beacon_url)
+                srv.html_body = _build_harness_html(attacker_html, attacker_script, ipc_messages, ext_uuid or addon_id, beacon_url, war_urls=war_urls)
                 if target_url:
                     try:
                         driver.get(target_url)
@@ -728,13 +920,16 @@ def run_firefox_driver(
                     hit: window.__artex_ext_hit ?? null,
                     events: window.__artex_ext_events || [],
                     errors: window.__artex_ext_errors || [],
+                    war_probes: window.__artex_war_probes || [],
                     body_text: (document.body && document.body.innerText || '').slice(0, 600),
                     dom_html: (document.body && document.body.innerHTML || '').slice(0, 1200)
                 };""")
+                errors.extend(list(eval_state.get("errors") or []))
+                war_probes = list(eval_state.get("war_probes") or [])
                 harness_obs = {
                     "attacker_origin": srv.base_url,
                     "eval_state": eval_state,
-                    "beacon_hits": srv.hits[:25],
+                    "beacon_hits": _cap_list(srv.hits, 25),
                 }
     except Exception as exc:
         return {"engine": "firefox", "binary": ff_bin, "status": "error", "error": str(exc), "errors": errors}
@@ -746,6 +941,7 @@ def run_firefox_driver(
                 pass
         shutil.rmtree(xpi_path.parent, ignore_errors=True)
 
+    csp_blocked = any("CSP:" in e or "Content Security Policy" in e for e in errors)
     return {
         "engine": "firefox",
         "binary": ff_bin,
@@ -754,7 +950,10 @@ def run_firefox_driver(
         "extension_id": ext_uuid or addon_id,
         "extension_origin": f"moz-extension://{ext_uuid}" if ext_uuid else "",
         "surfaces": surface_results,
+        "war_probes": war_probes,
+        "storage": storage_dump,
         "harness": harness_obs,
+        "csp_blocked": csp_blocked,
         "errors": errors,
     }
 
@@ -822,8 +1021,11 @@ def main() -> None:
     ap.add_argument("--engines", default="", help="Comma-separated engines: chromium,msedge,firefox,chrome,custom,all_available")
     ap.add_argument("--target-url", default="", help="Optional authorized in-scope webpage to visit before harness")
     ap.add_argument("--attacker-html", default="", help="Optional custom HTML page served by controlled attacker origin")
+    ap.add_argument("--attacker-html-file", default="", help="Optional file containing custom attacker HTML (avoids argv length limits)")
     ap.add_argument("--attacker-script", default="", help="Optional custom JS snippet executed inside attacker origin")
+    ap.add_argument("--attacker-script-file", default="", help="Optional file containing custom attacker JS")
     ap.add_argument("--ipc-messages-json", default="[]", help="JSON array of IPC/postMessage payloads to dispatch")
+    ap.add_argument("--ipc-messages-file", default="", help="Optional JSON file of IPC/postMessage payloads")
     ap.add_argument("--proxy", default="", help="Optional ARTEX/Burp HTTP proxy URL")
     ap.add_argument("--timeout-sec", type=int, default=15)
     ap.add_argument("--allow-internal-targets", action="store_true")
@@ -835,8 +1037,18 @@ def main() -> None:
     if args.mode == "compare_browsers" and not engines_req:
         engines_req = ["all_available"]
 
+    attacker_html = args.attacker_html
+    if args.attacker_html_file and os.path.isfile(args.attacker_html_file):
+        attacker_html = Path(args.attacker_html_file).read_text(encoding="utf-8", errors="replace")
+    attacker_script = args.attacker_script
+    if args.attacker_script_file and os.path.isfile(args.attacker_script_file):
+        attacker_script = Path(args.attacker_script_file).read_text(encoding="utf-8", errors="replace")
+    ipc_raw = args.ipc_messages_json or "[]"
+    if args.ipc_messages_file and os.path.isfile(args.ipc_messages_file):
+        ipc_raw = Path(args.ipc_messages_file).read_text(encoding="utf-8", errors="replace")
+
     try:
-        ipc_msgs = json.loads(args.ipc_messages_json or "[]")
+        ipc_msgs = json.loads(ipc_raw or "[]")
         if not isinstance(ipc_msgs, list):
             ipc_msgs = [ipc_msgs]
     except Exception:
@@ -848,8 +1060,8 @@ def main() -> None:
             ext_dir=args.ext_dir,
             mode=mode,
             target_url=args.target_url,
-            attacker_html=args.attacker_html,
-            attacker_script=args.attacker_script,
+            attacker_html=attacker_html,
+            attacker_script=attacker_script,
             ipc_messages=ipc_msgs,
             proxy=args.proxy,
             timeout_sec=args.timeout_sec,

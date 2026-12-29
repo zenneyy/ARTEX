@@ -47,9 +47,18 @@ def cluster_crashes(crash_items: List[Dict[str, Any]]) -> Dict[str, Any]:
 
         norm_trace = normalize_trace(trace_text)
         sig = norm_trace.get("canonical_signature")
-        if not sig or sig == "crash_sig_e3b0c44298fc1c14":
-            # Fallback signature for unparseable traces: use fault_site or basename
-            fallback_key = norm_trace.get("fault_site") or os.path.basename(seed_path)
+        has_structured_trace = bool(
+            norm_trace.get("is_sanitizer")
+            or norm_trace.get("primary_stack")
+            or norm_trace.get("fault_site")
+        )
+        if not sig or not has_structured_trace:
+            # Distinct non-sanitizer/empty traces must not collapse into one shared cluster.
+            import hashlib
+            trace_digest = hashlib.sha256((trace_text or "").encode("utf-8", errors="replace")).hexdigest()[:8] if trace_text else ""
+            fallback_key = norm_trace.get("fault_site") or (
+                f"{os.path.basename(seed_path)}_{trace_digest}" if seed_path else f"trace_{trace_digest or total_processed}"
+            )
             sig = f"fallback_{fallback_key}"
 
         seed_size = os.path.getsize(seed_path) if seed_path and os.path.isfile(seed_path) else 0
@@ -84,12 +93,13 @@ def cluster_crashes(crash_items: List[Dict[str, Any]]) -> Dict[str, Any]:
                 cluster["primary_seed_size"] = seed_size
 
     unique_list = list(clusters.values())
-    # Sort by exploitability priority (CRITICAL > HIGH > MEDIUM > LOW)
-    priority_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
+    # Sort by exploitability priority (CRITICAL/EXPLOITABLE > HIGH > MEDIUM > LOW)
+    priority_order = {"CRITICAL": 0, "EXPLOITABLE": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
 
     def sort_key(c):
-        expl = c.get("exploitability", "").split()[0]
-        return (priority_order.get(expl, 4), -c.get("hit_count", 0))
+        expl_raw = c.get("exploitability", "") or ""
+        expl = expl_raw.split()[0].rstrip(":(") if expl_raw else "UNKNOWN"
+        return (priority_order.get(expl.upper(), 4), -c.get("hit_count", 0))
 
     unique_list.sort(key=sort_key)
 
@@ -114,8 +124,11 @@ def scan_crash_directory(crash_dir: str) -> List[Dict[str, Any]]:
 
     for root, _, files in os.walk(crash_dir):
         for fname in files:
-            # Match crash-*, leak-*, oom-*, timeout-* or *.crash
-            if fname.startswith("crash-") or fname.startswith("leak-") or fname.startswith("oom-") or fname.endswith(".crash"):
+            # Match crash-*, leak-*, oom-*, timeout-*, crash_iter_* or *.crash
+            if (
+                fname.startswith(("crash-", "leak-", "oom-", "timeout-", "crash_iter_"))
+                or fname.endswith(".crash")
+            ):
                 # Ignore .txt companion files as seeds
                 if fname.endswith(".txt"):
                     continue

@@ -17,7 +17,7 @@ tags:
 - 腾讯云：`http://metadata.tencentyun.com/latest/meta-data/`；
 - GCP：`http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token`（需 `Metadata-Flavor: Google`）；
 - Azure：`http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/`（需 Metadata: true）；
-- 拿到临时凭据立即核实权限（`aws sts get-caller-identity`），**只读验证**，不写不删。
+- 拿到临时凭据立即核实权限（`aws sts get-caller-identity`）；默认只读枚举（`non_destructive`/`bounty_safe`），仅在明确授权的私网靶场或 `exploitation_mode=maximum_destructive` / `PostExPosture` 允许时才做可控写验证。
 
 ## 云凭据滥用（授权范围内）
 
@@ -33,7 +33,7 @@ tags:
 - `iam:CreatePolicyVersion` / `AttachUserPolicy` 自提权；
 - 角色信任策略过宽（`Principal: *`）；
 - OIDC 联邦信任误配（GitHub Actions → AWS，注意 subject 条件）。
-> 云上写操作一律禁止；最多 `simulate-principal-policy` 验证权限面。
+> 默认以 `simulate-principal-policy` / `auth can-i` 等只读能力验证权限面；仅在授权沙箱且 `exploitation_mode=maximum_destructive` 开启时才执行可控权限验证动作。
 
 ## Kubernetes / 容器
 
@@ -53,7 +53,7 @@ tags:
 
 ## 边界
 
-- 云控制面不做任何写操作（不创建资源、不改策略、不删数据）；
+- 默认模式（`non_destructive`/`bounty_safe`）对云控制面保持只读（不创建生产资源、不改客户策略、不删业务数据）；仅在明确授权私网靶场或 `maximum_destructive` 模式且符合 `PostExPosture` 时验证写控制面；
 - 对象存储只取最小样本证明可读；
 - 生产集群的逃逸验证到「可读宿主文件」即止，不横向到其他租户。
 

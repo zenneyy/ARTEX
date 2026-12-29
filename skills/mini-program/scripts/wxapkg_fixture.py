@@ -49,8 +49,8 @@ def build(files, pad=True):
 
 def encrypt(plain, appid):
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-    key = hashlib.pbkdf2_hmac("sha1", appid.encode(), SALT, 1000, 32)
-    head = plain[:1023] + b"\x00"
+    key = hashlib.pbkdf2_hmac("sha1", appid.encode("utf-8"), SALT, 1000, 32)
+    head = plain[:1023].ljust(1023, b"\x00") + b"\x00"
     enc = Cipher(algorithms.AES(key), modes.CBC(IV)).encryptor()
     ct = enc.update(head) + enc.finalize()
     xor = ord(appid[-2]) if len(appid) >= 2 else 0x66

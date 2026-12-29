@@ -14,7 +14,7 @@ Grep 配方、`config.json` 模板与排障。所有 grep 针对 `js/` 目录执
 | `spider_mpa.py` | `--exclude` 破坏性链接、cookie、depth/max、同域过滤 |
 | `extract_route_map.py` | `routeMap` / `routeLink` 正则、KEY 命名模式 |
 | `build_perm_tree.py` | `userRouteAuth` 解析、`ROOTS`/`PREFIX_PARENT` 层级启发式、stub 外层字段名 |
-| `config.json` | 以上全部站点专属参数的统一入口 |
+| `OUTDIR/config.json`（按下方 B 节模板在工作目录生成） | 以上全部站点专属参数的统一入口 |
 
 调整后的文件建议放在任务工作目录（如 `recon/`），报告中注明相对参考脚本的具体改动。
 
@@ -93,7 +93,7 @@ grep -rhoaE '([A-Z_][A-Z0-9_]*):\{name:"[^"]*",link:"/[^"]+"\}' js | head
 {
   "baseUrl": "https://target/",
   "runtimeMode": "both",
-  "chromium": "/usr/bin/chromium",
+  "chromium": "",
 
   "cookies": [
     { "name": "auth", "value": "b64json:{\"id\":1,\"username\":\"admin\",\"role\":\"admin\",\"func\":{},\"permissions\":[\"*\"]}" }
@@ -151,7 +151,8 @@ grep -rhoaE '([A-Z_][A-Z0-9_]*):\{name:"[^"]*",link:"/[^"]+"\}' js | head
 ```
 
 字段说明：
-- `runtimeMode`：`depth`（Puppeteer）、`coverage`（browser MCP）、`both`
+- `runtimeMode`：`depth`（Puppeteer `runtime_harvest.js`）、`coverage`（ARTEX `web_crawl_spa` / `web_crawl_state_graph` / CDP 注入 `preload.js`）、`both`
+- `chromium`：留空自动探测，或由 `ARTEX_BROWSER_BIN` / `CHROMIUM` / `PLAYWRIGHT_BROWSERS_PATH` 指定跨平台浏览器可执行文件路径
 - `cookies[].value` 前缀：`b64json:` → base64(JSON)；`json:` → 原始 JSON；无前缀 → 字面量
 - `forward: true` 转发真实请求并改写码字段；`false` 完全离线 stub
 - `mockTier`：coverage 模式 preload 启用层级，如 `L1+L2`、`L1+L2+L3`
@@ -159,7 +160,7 @@ grep -rhoaE '([A-Z_][A-Z0-9_]*):\{name:"[^"]*",link:"/[^"]+"\}' js | head
 - `captureResponses` / `recordWs` 仅 depth 模式有效
 - `waitUntil`：大型 SPA 用 `domcontentloaded`，避免 `networkidle2` 挂起
 - `routeTimeout`：单路由 `page.goto` 超时（毫秒）
-- `proxy`：Puppeteer `--proxy-server`；也可设 `HTTP_PROXY` / `HTTPS_PROXY`
+- `proxy`：Puppeteer `--proxy-server`；也可设 `EGRESS_PROXY` / `ARTEX_PROXY_URL` / `HTTP_PROXY` / `HTTPS_PROXY`（避免写死本机端口）
 
 ### B1. 双 stub 模板（role_permissions + permissions/all）
 
@@ -264,7 +265,7 @@ grep -rhoaE '/api/[a-zA-Z0-9_./-]+' js | sort -u
 
 | 现象 | 原因 → 处理 |
 |---|---|
-| 静态 API 很少 | endpoint 方言不匹配 → 放宽正则（D 节） |
+| 静态 API 很少 | endpoint 正则不匹配 → 放宽正则（E 节） |
 | chunk 数 ≪ manifest | CSS-only 或未部署 chunk；404 已重试 |
 | runtime 仍显示登录页 | 渲染门错误 → 复查 A1：键名、容器、编码、domain |
 | 进壳但模块空白 | 内容门 → forge 菜单（A3）；`routes` path 可能不对 |
@@ -301,8 +302,8 @@ grep -rhoaE '/api/[a-zA-Z0-9_./-]+' js | sort -u
 3. **Phase 1b**：path 锚点扩窗 + 绑定层 → `param_candidates.json`（J 节）
 4. 逆向 A1/A2/A3 → 写站点专属 `config.json`
 5. **阅读并调整** `runtime_harvest.js` / `preload.js` 后再执行
-6. `runtimeMode=depth`：`npm install` → 运行调整后的 harvest 脚本
-7. `runtimeMode=coverage/both`：document-start 注入调整后的 preload → browser MCP 动态枚举 + **参数触发矩阵**
+6. `runtimeMode=depth`：复用预装 `NODE_PATH`（避免离线环境跑 `npm install`）→ 运行调整后的 `recon/runtime_harvest.js`
+7. `runtimeMode=coverage/both`：document-start 注入调整后的 `preload.js` → 通过 `web_crawl_spa` / `web_crawl_state_graph` / `playwright-cli` 动态枚举 + **参数触发矩阵**
 8. 模块不渲染 → **I 节权限树还原** → patch stubs → 重跑
 9. 参数多样本 diff + 错误反推 → `params_merged.json`
 10. 合并 → `site_map.json` + `api_merged.txt`，诚实标注覆盖、缺口及脚本改动点

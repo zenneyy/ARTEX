@@ -27,35 +27,40 @@ _COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."
 if _COMMON_DIR not in sys.path:
     sys.path.insert(0, _COMMON_DIR)
 
-try:
-    from artex_guard import (
-        allow_internal_targets as _guard_allow_internal,
-        check_ssrf_url as _check_ssrf_url,
-        enforce_program_profile as _enforce_program_profile,
-        safe_urlopen as _safe_urlopen,
-    )
-except Exception:  # pragma: no cover - standalone fallback
-    def _guard_allow_internal() -> bool:
-        return os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS") == "1"
-
-    def _check_ssrf_url(url: str, allow_internal: bool = False, skip_dns: bool = False):
-        return url
-
-    def _enforce_program_profile(url: str, allow_internal: bool = False, skip_dns: bool = False):
-        return None
-
-    def _safe_urlopen(req, timeout=20, allow_internal=False):
-        return urllib.request.urlopen(req, timeout=timeout)
+from artex_guard import (  # noqa: E402
+    allow_internal_targets as _guard_allow_internal,
+    check_ssrf_url as _check_ssrf_url,
+    enforce_program_profile as _enforce_program_profile,
+    resolve_max_js_bytes as _resolve_max_js_bytes,
+    safe_urlopen as _safe_urlopen,
+    scale_timeout as _scale_timeout,
+    truncate_text as _truncate_text,
+)
 
 try:
     import tree_sitter_javascript as _ts_js  # type: ignore
     from tree_sitter import Language as _TSLanguage, Parser as _TSParser  # type: ignore
     _TS_AVAILABLE = True
+    _TS_LANG = _TSLanguage(_ts_js.language())
+    _TS_PARSER = _TSParser(_TS_LANG)
 except Exception:
     _ts_js = None
     _TSLanguage = None
     _TSParser = None
     _TS_AVAILABLE = False
+    _TS_LANG = None
+    _TS_PARSER = None
+
+
+def _cap_list(items: list[Any], default_cap: int) -> list[Any]:
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    if raw:
+        try:
+            lim = max(0, int(raw))
+            return items if lim == 0 else items[:lim]
+        except Exception:
+            pass
+    return items if default_cap <= 0 else items[:default_cap]
 
 
 MAX_ARCHIVE_BYTES = 120 * 1024 * 1024  # 120 MB safety bound
@@ -166,7 +171,7 @@ def resolve_store_download_url(source_url: str, allow_internal: bool = False) ->
         api_url = f"https://addons.mozilla.org/api/v5/addons/addon/{urllib.parse.quote(slug)}/"
         _check_ssrf_url(api_url, allow_internal=allow_internal)
         req = urllib.request.Request(api_url, headers={"User-Agent": os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"})
-        with _safe_urlopen(req, timeout=25, allow_internal=allow_internal) as resp:
+        with _safe_urlopen(req, timeout=_scale_timeout(25), allow_internal=allow_internal) as resp:
             meta = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace"))
         cur = meta.get("current_version") or {}
         file_obj = cur.get("file") or {}
@@ -185,28 +190,93 @@ def resolve_store_download_url(source_url: str, allow_internal: bool = False) ->
     return url, fmt, slug
 
 
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while pos < len(buf):
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+        if shift > 63:
+            break
+    raise ValueError("Invalid protobuf varint")
+
+
+def _iter_proto_fields(buf: bytes):
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        tag, pos = _read_varint(buf, pos)
+        fn, wt = tag >> 3, tag & 0x7
+        if wt == 0:
+            v, pos = _read_varint(buf, pos)
+            yield fn, wt, v
+        elif wt == 2:
+            ln, pos = _read_varint(buf, pos)
+            if pos + ln > n:
+                break
+            yield fn, wt, buf[pos : pos + ln]
+            pos += ln
+        elif wt == 1:
+            pos += 8
+        elif wt == 5:
+            pos += 4
+        else:
+            break
+
+
+def _extract_crx3_id(hdr_bytes: bytes) -> str:
+    """Extract 32-char Chromium extension ID from CRX3 CrxFileHeader protobuf."""
+    try:
+        pubkey_der = b""
+        for fn, wt, val in _iter_proto_fields(hdr_bytes):
+            if wt != 2:
+                continue
+            if fn == 10000:
+                for sfn, swt, sval in _iter_proto_fields(val):
+                    if sfn == 1 and swt == 2 and len(sval) == 16:
+                        return "".join(chr(ord("a") + (b >> 4)) + chr(ord("a") + (b & 0xF)) for b in sval)
+            elif fn in (2, 3) and not pubkey_der:
+                for pfn, pwt, pval in _iter_proto_fields(val):
+                    if pfn == 1 and pwt == 2 and pval:
+                        pubkey_der = pval
+                        break
+        if pubkey_der:
+            return _chromium_id_from_pubkey(pubkey_der)
+    except Exception:
+        pass
+    return ""
+
+
 def extract_zip_offset_from_crx(raw: bytes) -> tuple[int, str, str]:
     """
     Parse CRX2 or CRX3 header to find exact ZIP payload offset and derive deterministic
-    Chromium extension ID when public key bytes are present in CRX2/CRX3.
+    Chromium extension ID when public key / signed crx_id bytes are present in CRX2/CRX3.
     Returns (zip_offset, crx_format, derived_ext_id).
     """
     if len(raw) >= 4 and raw[:4] == b"PK\x03\x04":
         return 0, "zip_or_xpi", ""
-    if len(raw) >= 16 and raw[:4] == b"Cr24":
+    if len(raw) >= 12 and raw[:4] == b"Cr24":
         version = struct.unpack("<I", raw[4:8])[0]
-        if version == 2:
+        if version == 2 and len(raw) >= 16:
             pub_len, sig_len = struct.unpack("<II", raw[8:16])
             offset = 16 + pub_len + sig_len
             ext_id = _chromium_id_from_pubkey(raw[16 : 16 + pub_len]) if pub_len > 0 else ""
             if offset < len(raw) and raw[offset : offset + 4] == b"PK\x03\x04":
                 return offset, "crx2", ext_id
-        elif version == 3:
+            raise ValueError("Invalid CRX2 header: ZIP payload marker missing at declared offset")
+        if version == 3:
             hdr_len = struct.unpack("<I", raw[8:12])[0]
             offset = 12 + hdr_len
+            ext_id = _extract_crx3_id(raw[12 : min(len(raw), offset)])
             if offset < len(raw) and raw[offset : offset + 4] == b"PK\x03\x04":
-                return offset, "crx3", ""
-    # Fallback: locate first PK\x03\x04 marker within the first 256 KB
+                return offset, "crx3", ext_id
+            raise ValueError("Invalid CRX3 header: ZIP payload marker missing at declared offset")
+        raise ValueError(f"Unsupported CRX version: {version}")
+    # Fallback only for non-Cr24 wrappers: locate first PK\x03\x04 marker within the first 256 KB
     idx = raw.find(b"PK\x03\x04", 0, min(len(raw), 256 * 1024))
     if idx >= 0:
         return idx, "crx_fallback", ""
@@ -221,37 +291,57 @@ def _chromium_id_from_pubkey(pubkey_der: bytes) -> str:
 
 
 def safe_extract_archive(archive_path: Path, out_dir: Path) -> dict[str, Any]:
-    raw = archive_path.read_bytes()
-    if len(raw) > MAX_ARCHIVE_BYTES:
+    st_size = archive_path.stat().st_size
+    if st_size > MAX_ARCHIVE_BYTES:
         raise ValueError(f"Extension archive exceeds {MAX_ARCHIVE_BYTES} bytes limit")
-    zip_off, pkg_fmt, derived_id = extract_zip_offset_from_crx(raw)
+    with open(archive_path, "rb") as afh:
+        head = afh.read(min(st_size, 256 * 1024))
+    zip_off, pkg_fmt, derived_id = extract_zip_offset_from_crx(head)
     out_dir.mkdir(parents=True, exist_ok=True)
     resolved_out = out_dir.resolve()
 
-    tmp_zip = out_dir / ".artex_payload.zip"
-    tmp_zip.write_bytes(raw[zip_off:])
+    tmp_zip: Path | None = None
+    zip_target = archive_path
+    if zip_off > 0:
+        tmp_zip = out_dir / ".artex_payload.zip"
+        with open(archive_path, "rb") as src_af, open(tmp_zip, "wb") as dst_zf:
+            src_af.seek(zip_off)
+            shutil.copyfileobj(src_af, dst_zf, length=65536)
+        zip_target = tmp_zip
+
     files_extracted = 0
     total_bytes = 0
     try:
-        with zipfile.ZipFile(tmp_zip, "r") as zf:
+        with zipfile.ZipFile(zip_target, "r") as zf:
             for info in zf.infolist():
                 if info.is_dir():
                     continue
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    raise ValueError(f"Symlink ZIP entry rejected: {info.filename}")
                 files_extracted += 1
                 if files_extracted > MAX_EXTRACTED_FILES:
                     raise ValueError(f"Archive exceeds {MAX_EXTRACTED_FILES} files limit")
-                total_bytes += info.file_size
-                if total_bytes > MAX_EXTRACTED_TOTAL_BYTES:
-                    raise ValueError(f"Extracted size exceeds {MAX_EXTRACTED_TOTAL_BYTES} bytes limit")
                 norm_name = info.filename.replace("\\", "/").lstrip("/")
                 dest = (resolved_out / norm_name).resolve()
-                if not str(dest).startswith(str(resolved_out) + os.sep) and dest != resolved_out:
+                if os.path.commonpath([str(resolved_out), str(dest)]) != str(resolved_out):
                     raise ValueError(f"ZIP-slip path traversal rejected: {info.filename}")
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
-                    shutil.copyfileobj(src_f, dst_f)
+                try:
+                    with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
+                        while True:
+                            chunk = src_f.read(65536)
+                            if not chunk:
+                                break
+                            total_bytes += len(chunk)
+                            if total_bytes > MAX_EXTRACTED_TOTAL_BYTES:
+                                raise ValueError(f"Extracted size exceeds {MAX_EXTRACTED_TOTAL_BYTES} bytes limit")
+                            dst_f.write(chunk)
+                except Exception:
+                    dest.unlink(missing_ok=True)
+                    raise
     finally:
-        tmp_zip.unlink(missing_ok=True)
+        if tmp_zip is not None:
+            tmp_zip.unlink(missing_ok=True)
 
     return {
         "package_format": pkg_fmt,
@@ -277,7 +367,7 @@ def download_extension_archive(url: str, dest_dir: Path, allow_internal: bool = 
     safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", slug).strip("._") or "extension"
     archive_path = dest_dir / f"{safe_slug}.{fmt_hint}"
     total = 0
-    with _safe_urlopen(req, timeout=45, allow_internal=allow_internal) as resp, open(archive_path, "wb") as out_f:
+    with _safe_urlopen(req, timeout=_scale_timeout(45), allow_internal=allow_internal) as resp, open(archive_path, "wb") as out_f:
         while True:
             chunk = resp.read(65536)
             if not chunk:
@@ -447,13 +537,11 @@ def _surface_role_for_file(rel_posix: str, manifest_info: dict[str, Any]) -> str
 
 
 def _ts_extract_call_metrics(src_bytes: bytes) -> dict[str, Any]:
-    """Use Tree-Sitter JS when available to extract call expressions and message handler counts."""
-    if not _TS_AVAILABLE or _ts_js is None or _TSLanguage is None or _TSParser is None:
+    """Use cached module-level Tree-Sitter JS parser when available to extract call metrics."""
+    if not _TS_AVAILABLE or _TS_PARSER is None:
         return {"ast_engine": "regex_fallback"}
     try:
-        lang = _TSLanguage(_ts_js.language())
-        parser = _TSParser(lang)
-        tree = parser.parse(src_bytes)
+        tree = _TS_PARSER.parse(src_bytes)
         call_count = 0
         listener_nodes = 0
         eval_calls = 0
@@ -481,6 +569,14 @@ def _ts_extract_call_metrics(src_bytes: bytes) -> dict[str, Any]:
         return {"ast_engine": "regex_fallback"}
 
 
+_MSG_LISTENER_RE = re.compile(
+    r"""addEventListener\s*\(\s*['"]message['"]|(?:chrome|browser)\.runtime\.onMessage(?:External)?\.addListener|(?:chrome|browser)\.runtime\.onConnect(?:External)?\.addListener"""
+)
+_ORIGIN_CHECK_RE = re.compile(
+    r"""\b(?:ev|event|e|msg|message)\.origin\b|\bsender\.(?:id|url|origin|tab)\b"""
+)
+
+
 def audit_unpacked_extension(manifest_info: dict[str, Any]) -> dict[str, Any]:
     root = Path(manifest_info["extension_root"])
     ast_findings: list[dict[str, Any]] = []
@@ -490,6 +586,7 @@ def audit_unpacked_extension(manifest_info: dict[str, Any]) -> dict[str, Any]:
     bundled_libraries: dict[str, dict[str, str]] = {}
     native_host_names: set[str] = set()
     ast_engine_used = "regex_fallback"
+    max_js_bytes = _resolve_max_js_bytes(0)
 
     re_native_host = re.compile(r"""(?:sendNativeMessage|connectNative)\s*\(\s*['"]([a-zA-Z0-9._-]+)['"]""")
 
@@ -511,11 +608,10 @@ def audit_unpacked_extension(manifest_info: dict[str, Any]) -> dict[str, Any]:
                             bundled_libraries[f"npm:{prod}"] = {"ecosystem": "npm", "product": str(prod), "version": clean_v, "source": rel}
             except Exception:
                 pass
-            continue
 
         if suffix not in (".js", ".mjs", ".cjs", ".ts", ".html", ".htm", ".json"):
             continue
-        if path.stat().st_size > 4 * 1024 * 1024:
+        if max_js_bytes > 0 and path.stat().st_size > max_js_bytes:
             continue
 
         scanned_files += 1
@@ -529,13 +625,18 @@ def audit_unpacked_extension(manifest_info: dict[str, Any]) -> dict[str, Any]:
             if host and not host.endswith(("w3.org", "mozilla.org", "schemas.openxmlformats.org", "json-schema.org", "example.com")):
                 backend_endpoints.add(u)
 
-        for m in RE_LIB_BANNER.finditer(text[:8192]):
+        for m in RE_LIB_BANNER.finditer(text):
             prod = m.group(1).lower()
             ver = m.group(2)
             bundled_libraries[f"npm:{prod}"] = {"ecosystem": "npm", "product": prod, "version": ver, "source": rel}
 
         for m in re_native_host.finditer(text):
             native_host_names.add(m.group(1))
+
+        for m in RE_SECRET_LITERAL.finditer(text):
+            line_no = text.count("\n", 0, m.start()) + 1
+            snippet = text[max(0, m.start() - 16) : min(len(text), m.end() + 24)].replace("\n", " ").strip()
+            secret_hits.append({"file": rel, "line": line_no, "match_preview": _truncate_text(snippet, 80)})
 
         if suffix == ".json":
             continue
@@ -561,12 +662,18 @@ def audit_unpacked_extension(manifest_info: dict[str, Any]) -> dict[str, Any]:
                     "severity": sev,
                     "count": len(matches),
                     "line": line_no,
-                    "snippet": snippet[:180],
+                    "snippet": _truncate_text(snippet, 180),
                 })
 
         weak_origin = bool(RE_WEAK_ORIGIN_CHECK.search(text))
-        has_msg_listener = any(s in sources_hit for s in ("window_postMessage", "runtime_onMessage", "runtime_onMessageExternal", "runtime_onConnect"))
-        missing_origin_check = has_msg_listener and not re.search(r"""\b(?:origin|sender\.id|sender\.url|sender\.tab)\b""", text)
+        listener_matches = list(_MSG_LISTENER_RE.finditer(text))
+        missing_origin_check = False
+        if listener_matches:
+            for lm in listener_matches:
+                window = text[lm.start() : min(len(text), lm.end() + 600)]
+                if not _ORIGIN_CHECK_RE.search(window):
+                    missing_origin_check = True
+                    break
 
         if sinks_hit or weak_origin or missing_origin_check:
             ast_findings.append({
@@ -592,14 +699,6 @@ def audit_unpacked_extension(manifest_info: dict[str, Any]) -> dict[str, Any]:
                         "weak_or_missing_origin_guard": weak_origin or missing_origin_check,
                         "snippet": sk["snippet"],
                     })
-
-        if len(secret_hits) < 30:
-            for m in RE_SECRET_LITERAL.finditer(text):
-                line_no = text.count("\n", 0, m.start()) + 1
-                snippet = text[max(0, m.start() - 16) : min(len(text), m.end() + 24)].replace("\n", " ").strip()
-                secret_hits.append({"file": rel, "line": line_no, "match_preview": snippet[:80]})
-                if len(secret_hits) >= 30:
-                    break
 
     # Highlight cross-world / main-world content scripts and wildcard WAR surfaces
     surface_risks: list[dict[str, Any]] = []
@@ -633,12 +732,12 @@ def audit_unpacked_extension(manifest_info: dict[str, Any]) -> dict[str, Any]:
         "files_scanned": scanned_files,
         "manifest": manifest_info,
         "surface_risks": surface_risks,
-        "ast_findings": ast_findings[:120],
-        "cross_context_chains": cross_context_chains[:80],
-        "backend_endpoints": sorted(backend_endpoints)[:200],
+        "ast_findings": _cap_list(ast_findings, 120),
+        "cross_context_chains": _cap_list(cross_context_chains, 80),
+        "backend_endpoints": _cap_list(sorted(backend_endpoints), 200),
         "native_messaging_hosts": sorted(native_host_names),
-        "secrets": secret_hits,
-        "bundled_libraries": list(bundled_libraries.values())[:100],
+        "secrets": _cap_list(secret_hits, 30),
+        "bundled_libraries": _cap_list(list(bundled_libraries.values()), 100),
     }
 
 

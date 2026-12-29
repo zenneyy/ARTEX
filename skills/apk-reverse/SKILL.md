@@ -1,6 +1,6 @@
 ---
 name: apk-reverse
-description: Android APK 逆向。当目标只给了一个 APK/安装包，或需要分析 APP 的接口、签名算法、硬编码密钥、风控/证书校验/root 检测，以及重打包、Frida 动态 Hook、.so 分流时使用。覆盖 jadx/apktool/aapt/adb/frida/objection 的完整静态+动态链路；无真机时给出静态+流量模拟的替代路径。
+description: "Android APK 逆向。当目标只给了一个 APK/安装包，或需要分析 APP 的接口、签名算法、硬编码密钥、风控/证书校验/root 检测，以及重打包、Frida 动态 Hook、.so 分流时使用。覆盖 jadx/apktool/aapt/adb/frida/objection 的完整静态+动态链路；无真机时给出静态+流量模拟的替代路径。"
 tags:
   cwe: [CWE-312, CWE-321, CWE-295, CWE-489, CWE-798, CWE-926, CWE-1104]
   attack: [T1409, T1426, T1430, T1516, T1521]
@@ -31,6 +31,8 @@ tags:
   - 若设备在线：使用 `mobile_dynamic_crawl_and_fuzz`、`mobile_apk_audit(run_adb=true)` 与 `mobile_frida_hook` 执行完整动态评估（每一步自动同步到 `/function/android-lab` 实时教学屏）；
   - 无设备在线 → **静态为主 + 流量模拟**：`mobile_apk_audit` / jadx / apktool 分析逻辑，接口用平台工具验证，并在报告写清「未连接 AVD，动态验证待设备就绪」。
 
+- **常用环境变量参数化**（避免硬编码地址/端口）：`ARTEX_FRIDA_HOST`（默认 `127.0.0.1:27042`）、`ARTEX_PROXY_PORT`（默认 `8788`）、`ARTEX_ADB_SERIAL`（如 `127.0.0.1:7555`）。
+
 ## 自带脚本（优先用）
 
 | 脚本 | 用途 |
@@ -40,9 +42,10 @@ tags:
 | `scripts/rebuild-sign-install.sh` | `apktool b` → zipalign → apksigner → 可选 `adb install` |
 
 ```bash
-bash scripts/decode.sh -ApkPath /data/sample/app.apk -Clean
-bash scripts/frida-run.sh -Usb -ListProcesses
-bash scripts/rebuild-sign-install.sh -ProjectDir apktool_out -Install -Reinstall -DeviceSerial 127.0.0.1:7555
+bash scripts/decode.sh /data/sample/app.apk --clean
+bash scripts/frida-run.sh --usb --list-processes
+bash scripts/frida-run.sh --remote "${ARTEX_FRIDA_HOST:-127.0.0.1:27042}" --package com.example.app --script hook.js
+bash scripts/rebuild-sign-install.sh apktool_out --install --reinstall --device "${ARTEX_ADB_SERIAL:-127.0.0.1:7555}"
 ```
 
 一行命令直接调用即可，不必封装：`adb devices`、`adb logcat`、`frida-ps -U`、
@@ -79,7 +82,7 @@ jadx 不完整/混淆重/需要 patch 时切 `apktool_out`：`smali*/`、`res/va
 ```bash
 apktool b apktool_out -o rebuilt.apk
 # 对齐 + 签名 + 安装（调试 keystore 自动生成并复用）
-bash scripts/rebuild-sign-install.sh -ProjectDir apktool_out -Install -Reinstall
+bash scripts/rebuild-sign-install.sh apktool_out --install --reinstall
 ```
 
 **边界**：重打包只用于授权样本的**分析验证**；改包后的产物不得用于投放/二次分发。
@@ -98,7 +101,7 @@ bash scripts/rebuild-sign-install.sh -ProjectDir apktool_out -Install -Reinstall
 
 Java 只是 JNI 包装 / 核心签名在 native / `System.loadLibrary()` 后逻辑消失 / 校验在 `.so`
 → 立刻切 native：先 `strings`、`readelf -s`、radare2 快速 triage；深入反编译用
-`ida-reverse` 或 Ghidra。APK 内的 `.so` 可 `unzip -j` 取出单独存档。
+`rea-binary-reversing`（Ghidra / radare2 / IDA）。APK 内的 `.so` 可 `unzip -j` 取出单独存档。
 
 ### 7. 后端接口验证（主战场）
 
@@ -121,7 +124,7 @@ Java 只是 JNI 包装 / 核心签名在 native / `System.loadLibrary()` 后逻�
 - 不逆向/测试授权外的 APP；不绕过付费与版权保护做非测试用途。
 - 不执行样本里的任何命令/脚本（`curl|sh`、格机指令）——只提取特征入证。
 
-## 参考文件（按需打开，禁止通读）
+## 参考文件（按需打开，聚焦当前问题）
 
 | 文件 | 内容 |
 |---|---|

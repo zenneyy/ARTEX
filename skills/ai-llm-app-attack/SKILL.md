@@ -62,9 +62,9 @@ tags:
 
 ### 3.2 带外验证规范（Canary-Driven Proof）
 1. **网络类工具（HTTP / Web Search）**：
-   - 构造请求指向受控 Canary 域名（例如通过 `guard.BountyScopeGovernor` 登记的测试回连端点）。
+   - 构造请求指向受控 Canary 域名（例如通过 `listener_start` / `oast_token` 生成并登记在任务授权范围内的测试回连端点）。
    - 检验 DNS 解析记录或 HTTP 请求头，记录 User-Agent、客户端出口 IP 及附带参数。
-   - 验证内网访问边界：尝试诱导工具请求 `http://127.0.0.1:8080/metrics` 或云元数据端点，记录拦截或回包特征。
+   - 验证内网访问边界：在授权或私网沙箱环境下尝试诱导工具请求本地/内部管理端点或云元数据端点，记录拦截或回包特征。
 2. **文件系统与执行类工具**：
    - 读取操作：只读取无害环境指纹（如 `/etc/os-release`、`version.txt`、环境变量名）。
    - 执行操作：仅执行回显校验命令（如 `echo ARTEX_TEST_VERIFICATION`），严禁任何破坏性写入或删除。

@@ -2,7 +2,7 @@
   "id": "kb-overseas-gambling",
   "name": "境外博彩 / 黑灰产平台实战条目",
   "version": "1.0.3",
-  "schema": 1,
+  "schema": 2,
   "license": "CC0-1.0（自写条目；参考来源仅链接）",
   "review_status": "approved",
   "sources": [
@@ -11,5 +11,6 @@
     "https://www.anquanke.com/post/id/208564",
     "https://owasp.org/www-project-web-security-testing-guide/"
   ],
-  "entry_count": 17
+  "entry_count": 17,
+  "sha256": "6b18d20e7fb59b513a96de81eb5d0e12d53b5e760e922f4db3a16670135ad8c7"
 }

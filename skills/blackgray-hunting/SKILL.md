@@ -1,6 +1,6 @@
 ---
 name: blackgray-hunting
-description: 黑灰产基础设施打击与取证：博彩/诈骗/接码/跑分/四方支付/群控/发卡/站群/马甲包的目标识别、取证固证、资金链路与关联分析；按索引打开 references/。
+description: "黑灰产基础设施打击与取证：博彩/诈骗/接码/跑分/四方支付/群控/发卡/站群/马甲包的目标识别、取证固证、资金链路与关联分析；按索引打开 references/。"
 tags:
   cwe: [CWE-284, CWE-287, CWE-89, CWE-434, CWE-22, CWE-502, CWE-639, CWE-918]
   attack: [T1595, T1590, T1190, T1078, T1133]
@@ -55,9 +55,7 @@ tags:
 4. **同源批量**：包网/站群/发卡系统常是一套模板复制。确认一个入口后，用
    「同前端资源哈希 / 同证书 / 同 API 路径 / 同错误页」在测绘里找同族，
    再按 variant hunting 逐个验证。
-5. **取证式取数（本技能默认口径）**：为证明链路可以**导出/下载所需数据**——后台用户/订单/
-   配置/资金流水样本、样本文件、APK、日志，**不设行数或体积上限**。要求是「控速分批 + 全程留痕」，
-   不是「只读一条即止」。
+5. **取证式取数（受 `task_scope` / `ProgramProfile` / RoE 约束）**：具体导出体量与脱敏口径以当前 `task_scope` / `ProgramProfile` / RoE 为准。当授权与 RoE 允许取证导出时，为证明链路可以**分批导出/下载所需数据**（后台用户/订单/配置/资金流水样本、样本文件、APK、日志），不设静态人工行数硬顶；当 RoE 或 `references/scope-authorization.md` 要求最小必要样本或脱敏时，按 RoE 控量/脱敏落盘并登记哈希，做到「控速分批 + 全程留痕」。
 6. **证据即交付**：每一条结论必须有可复现命令 + 响应证据 + 时间戳；页面类要留快照。
    详见 `references/evidence.md`。
 
@@ -75,6 +73,7 @@ tags:
 
 | 文件 | 内容 |
 |---|---|
+| `references/scope-authorization.md` | **授权边界与红线（优先）**：主动测试 vs 取证固证、写操作确认、最小必要与 RoE 治理 |
 | `references/object-types.md` | 9 类站点的业务链路、页面结构与识别信号 |
 | `references/overseas-gambling.md` | 境外博彩/黑灰产：角色与牌照、白标分层、seamless wallet、赔率结算、代理体系、支付与基础设施 |
 | `references/infra.md` | 匿名四件套：秒拨 IP / 猫池接码 / 云控 / 跑分支付；CDN 与防红 |

@@ -2,8 +2,8 @@
 name: redteam-opsec
 description: 需要控制行动痕迹与噪声（授权红队演练、蓝队对抗、避免触发封禁/WAF/EDR 时）调用——身份与基础设施隔离、流量节奏、日志与痕迹纪律。
 tags:
-  cwe: []
-  attack: [TA0005]
+  cwe: [CWE-532, CWE-200, CWE-778]
+  attack: [T1070, T1027, T1090]
   class: [opsec, stealth, red-team]
 ---
 
@@ -13,37 +13,10 @@ tags:
 
 在自动化测试与红队行动中，仅仅在 URL 解析阶段校验目标域名（`ValidateTarget(url)`）存在致命隐患：**DNS 重新绑定攻击（DNS Rebinding）**或动态解析可能导致请求在实际连接时落入禁止访问的内网资产或第三方非授权资产，引发严重违规。
 
-### 1.1 `net.Dialer.Control` 底层挂钩架构
-ARTEX 通过在 Go 运行时的网络拨号器中注入套接字控制函数，实现**解析 IP 与实际建联的一致性强制审计**：
-
-```go
-Dialer: &net.Dialer{
-    Timeout:   10 * time.Second,
-    KeepAlive: 30 * time.Second,
-    Control: func(network, address string, c syscall.RawConn) error {
-        host, _, err := net.SplitHostPort(address)
-        if err != nil {
-            host = address
-        }
-        ip := net.ParseIP(host)
-        if ip == nil {
-            return fmt.Errorf("invalid IP in dialer control: %s", host)
-        }
-
-        // 1. 强制校验是否属于任务授权范围（In-Scope CIDR）
-        if !governor.IsIPInScope(ip) {
-            return fmt.Errorf("dial-time RoE violation: resolved IP %s is not in authorized target scope", ip)
-        }
-
-        // 2. 严格阻止未经授权的私有/链路本地网段逃逸
-        if !governor.AllowRFC1918 && (ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()) {
-            return fmt.Errorf("dial-time RoE containment: RFC1918/RFC3927 access blocked for IP %s", ip)
-        }
-
-        return nil
-    },
-}
-```
+### 1.1 拨号期范围校验架构
+ARTEX 运行时内置拨号器控制钩子（`SSRFProtectedDialContext` / `net.Dialer.Control`），在建联时校验解析 IP 与实际建联 IP 的一致性：
+- 非内网授权模式下自动拦截未授权的私有、回环与链路本地网段。
+- 仅在 `task_scope` / `ProgramProfile`（或 `ARTEX_ALLOW_INTERNAL_TARGETS=1`）明确放行时允许探测内部目标或私网靶场。
 
 ---
 
@@ -61,14 +34,14 @@ Dialer: &net.Dialer{
 - **伪头（Pseudo-Headers）顺序对齐**：必须严格遵循 `:method` $\to$ `:authority` $\to$ `:scheme` $\to$ `:path` 顺序，乱序伪头是 WAF 识别脚本的典型特征。
 - **Header 大小写与排序保护**：代理转发时保留客户端原始 Header 的大小写组合与顺序。
 
-### 2.3 速率与自适应抖动调度（Adaptive Jitter Algorithm）
-平滑、周期性的固定间隔请求极易被 SIEM 和行为分析引擎（UEBA）检出：
-- **泊松分布抖动（Poisson Jitter）**：
+### 2.3 速率与自适应抖动调度（RoE 驱动 · 仅隐匿模式限速）
+默认高吞吐进攻模式（`ARTEX_STEALTH_MODE=off` 或 `ARTEX_ALLOW_INTERNAL_TARGETS=1`）**不启用固定降速或硬等待**，并发与速率完全按 `ProgramProfile` / `CapabilityProfile` 执行；仅当显式开启 `ARTEX_STEALTH_MODE=on` 时才启用以下规避节奏：
+- **泊松分布抖动（Poisson Jitter，仅 `ARTEX_STEALTH_MODE=on`）**：
   $$t_{\text{sleep}} = \bar{t} \times (-\ln(\text{random}()))$$
-- **对高敏感端点实施硬限速**：
-  - 登录鉴权接口：单目标 IP $\ge 3.0\text{s}$ / 请求，严禁高并发爆破。
-  - 短信/邮件验证码发送端点：单目标全局限频 $\ge 30.0\text{s}$。
-  - API 数据抓取：突发桶大小（Burst Size）限制为 3，填充速率 $\le 1\text{ req/s}$。
+- **敏感端点自适应限频（仅 `ARTEX_STEALTH_MODE=on` 且未在 `ProgramProfile` 放开时）**：
+  - 登录鉴权接口：单目标 IP 可按 `ProgramProfile.StealthMaxRPS` / `>= 3.0s` 控制节奏，避免触发账号锁定。
+  - 短信/邮件验证码发送端点：单目标按 `ARTEX_STEALTH_MODE=on` 间隔（如 `>= 30.0s`）或业务防刷阈值控制。
+  - API 数据抓取：在隐匿模式下按突发桶（如 Burst 3、`<= 1 req/s`）平滑调度；常规授权模式全速执行。
 
 ---
 
@@ -83,8 +56,9 @@ Dialer: &net.Dialer{
 1. **多出口分类隔离**：
    - **侦察层（Recon Tier）**：使用数据中心弹性 IP 或低成本代理进行端口与静态资源测绘。
    - **利用层（Exploit Tier）**：使用高纯净度住宅 IP（Residential Proxies）或特定地区云函数网关发起精确探测。
-2. **反向代理断路器（Circuit Breaker）**：
-   - 当某一出口 IP 连续收到 2 次 `403 Forbidden`、`429 Too Many Requests` 或 WAF 拦截页面时，立即将该出口标记为 `COOLDOWN`（静默冷却 15 分钟），自动切换至健康出口节点。
+2. **反向代理断路器（Circuit Breaker，仅 `ARTEX_STEALTH_MODE=on` 启用冷却）**：
+   - 当 `ARTEX_STEALTH_MODE=off` 或 `ARTEX_ALLOW_INTERNAL_TARGETS=1` 时，遇 `403`/`429` 优先交由 `bypass_probe_oracle` 与代理轮换处理，**不做 15 分钟长时间阻塞**。
+   - 仅当 `ARTEX_STEALTH_MODE=on` 且某一出口 IP 连续触发封禁（例如连续 2 次 `429` 或显式 WAF 封禁页）时，才将该出口标记为 `COOLDOWN`（默认冷却 15 分钟并切换至健康出口节点）；正常的 `403` 越权/WAF 探测响应不触发全局停顿。
 
 ---
 

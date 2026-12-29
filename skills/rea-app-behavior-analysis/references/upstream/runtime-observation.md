@@ -8,6 +8,8 @@
 
 # Runtime observation
 
+> **ARTEX Tooling Note**: Upstream REA runtime MCP tool names (`observe_native_calls`, `start_frida_session`, `start_gdb_session`, `capture_browser_scenario`, etc.) are conceptual references only and are not registered in ARTEX. On ARTEX, use `web_crawl_spa`, `web_crawl_state_graph`, `mobile_frida_hook`, `debugger_triage_binary`, host `strace`/`gdb`/`frida`, and `save_evidence` / `record_fact`.
+
 ## Native runtime questions
 
 Start from the requested observation. State the selected target, input, expected

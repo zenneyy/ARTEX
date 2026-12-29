@@ -10,7 +10,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KALI_BOOTSTRAP="$(cd "$SCRIPT_DIR/../../../kali/scripts" 2>/dev/null && pwd)/bootstrap-reverse.sh"
+KALI_BOOTSTRAP=""
+if [[ -d "$SCRIPT_DIR/../../../kali/scripts" ]]; then
+    KALI_BOOTSTRAP="$(cd "$SCRIPT_DIR/../../../kali/scripts" && pwd)/bootstrap-reverse.sh"
+fi
 DEFAULT_KEYSTORE="$HOME/.android/debug.keystore"
 
 # ─── 参数 ──────────────────────────────────────────────────────────────────────────
@@ -27,19 +30,26 @@ DO_INSTALL=false
 REINSTALL=false
 CLEAN=false
 
+need_val() {
+    if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "ERR: 选项 $1 需要参数" >&2
+        exit 2
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --out) OUT_DIR="$2"; shift 2 ;;
-        --name) BASE_NAME="$2"; shift 2 ;;
-        --keystore) KEYSTORE="$2"; shift 2 ;;
-        --alias) KEY_ALIAS="$2"; shift 2 ;;
-        --store-pass) STORE_PASS="$2"; shift 2 ;;
-        --key-pass) KEY_PASS="$2"; shift 2 ;;
-        --device) DEVICE_SERIAL="$2"; shift 2 ;;
+        --out) need_val "$@"; OUT_DIR="$2"; shift 2 ;;
+        --name) need_val "$@"; BASE_NAME="$2"; shift 2 ;;
+        --keystore) need_val "$@"; KEYSTORE="$2"; shift 2 ;;
+        --alias) need_val "$@"; KEY_ALIAS="$2"; shift 2 ;;
+        --store-pass) need_val "$@"; STORE_PASS="$2"; shift 2 ;;
+        --key-pass) need_val "$@"; KEY_PASS="$2"; shift 2 ;;
+        --device) need_val "$@"; DEVICE_SERIAL="$2"; shift 2 ;;
         --install) DO_INSTALL=true; shift ;;
         --reinstall) REINSTALL=true; DO_INSTALL=true; shift ;;
         --clean) CLEAN=true; shift ;;
-        -*) echo "未知选项: $1"; exit 1 ;;
+        -*) echo "未知选项: $1" >&2; exit 1 ;;
         *) PROJECT_DIR="$1"; shift ;;
     esac
 done
@@ -87,6 +97,7 @@ ensure_tool "keytool"
 
 if [[ ! -f "$KEYSTORE" ]]; then
     echo "INFO: 生成 debug keystore: $KEYSTORE"
+    mkdir -p "$(dirname "$KEYSTORE")"
     keytool -genkeypair -v \
         -keystore "$KEYSTORE" \
         -storepass "$STORE_PASS" \

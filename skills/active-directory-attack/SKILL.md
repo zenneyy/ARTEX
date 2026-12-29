@@ -1,6 +1,6 @@
 ---
 name: active-directory-attack
-description: 目标存在 Windows 域环境、拿到域账号或内网 SMB/WinRM 可达时调用——域枚举、Kerberoast/AS-REP、委派、ADCS、DCSync、BloodHound 路径与 Exchange 攻击面。
+description: "目标存在 Windows 域环境、拿到域账号或内网 SMB/WinRM 可达时调用——域枚举、Kerberoast/AS-REP、委派、ADCS、DCSync、BloodHound 路径与 Exchange 攻击面。"
 tags:
   cwe: [CWE-522, CWE-269, CWE-287]
   attack: [T1558.003, T1558.004, T1003.006, T1484, T1550.002]
@@ -60,6 +60,8 @@ tags:
 ---
 
 ## 3. ADCS（证书服务）利用全景
+
+### 3.1 ADCS 常见漏洞触发矩阵
 
 活动目录证书服务（ADCS）的配置不当是域内最致命的权限提升途径之一：
 
@@ -127,8 +129,8 @@ tags:
 
 1. **绝对禁止域控写操作**：
    - 严禁在域控制器上添加新本地用户、修改默认 GPO 组策略或修改 `krbtgt` 密码。
-2. **DCSync 范围最小化**：
-   - 执行 `secretsdump` 时，严禁全量导出域内数万账号 Hash。必须指定单一目标账号（如：`-just-dc-user Administrator`）。
-3. **横向移动防封禁**：
-   - 严禁对未知锁定策略的域执行并发喷洒。密码测试单账号间隔时间应 $\ge 30\text{分钟}$。
+2. **DCSync 与委派枚举（按 `task_scope` / `PostExPosture`）**：
+   - 执行 `secretsdump` 进行 DCSync 验证时，依据 `task_scope` 与 `PostExPosture` 确定导出范围：常规最小证明可先定向验证高价值目标账号（如 `-just-dc-user Administrator` / `krbtgt`），在授权全量核验或完整域控接管证明时可执行全量 DCSync 与全量委派/ACL 枚举。
+3. **横向移动与密码喷洒防锁定（动态锁定策略驱动）**：
+   - 严禁对未知锁定策略的域执行盲目并发喷洒。单轮尝试次数与单账号喷洒间隔必须依据第 1.1 节实测得到的域 `Lockout threshold` 与 `Lockout observation window` 动态计算（例如每轮尝试严格低于 `lockoutThreshold`，轮次间隔大于 `lockoutObservationWindow` 并留出安全余量），而非固定写死单一等待时长。
    - 演练结束必须撤销所有添加的 ACL 授权与临时委派配置。

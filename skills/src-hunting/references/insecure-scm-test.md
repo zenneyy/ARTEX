@@ -23,7 +23,7 @@ High-value paths to probe first (GET or HEAD, respect rate limits):
 
 ## 1. GIT EXPOSURE
 
-### Detection
+### Git Detection
 
 - **`/.git/HEAD`** — valid repo often returns plain text like:
 
@@ -68,7 +68,7 @@ A **403 on the directory** plus **200 on `HEAD`** strongly indicates exposure.
 
 ## 2. SVN EXPOSURE
 
-### Detection
+### SVN Detection
 
 - **SVN before 1.7**: **`/.svn/entries`** — XML or text metadata listing paths and revisions.
 - **SVN ≥ 1.7**: **`/.svn/wc.db`** — SQLite working copy database (`PRAGMA table_info` after download).
@@ -80,7 +80,7 @@ GET /.svn/entries HTTP/1.1
 GET /.svn/wc.db HTTP/1.1
 ```
 
-### Recovery
+### SVN Recovery
 
 - **`anantshri/svn-extractor`** — automated extraction from exposed `.svn`.
 - **Manual**: download `wc.db`, query with `sqlite3` for file paths and checksums, then request **`/.svn/pristine/`** blobs if exposed.
@@ -89,7 +89,7 @@ GET /.svn/wc.db HTTP/1.1
 
 ## 3. MERCURIAL EXPOSURE
 
-### Detection
+### Mercurial Detection
 
 - **`/.hg/requires`** — small text file listing repository features; confirms Mercurial metadata.
 
@@ -98,7 +98,7 @@ GET /.hg/requires HTTP/1.1
 GET /.hg/store/ HTTP/1.1
 ```
 
-### Recovery
+### Mercurial Recovery
 
 - **`sahildhar/mercurial_source_code_dumper`** — dumps repository when store paths are reachable.
 

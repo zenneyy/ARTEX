@@ -18,7 +18,7 @@ Note that some PATT directories spell the fuzz folder `Intruder/` (e.g., `SQL In
 2. Verify resolved root via `payload_corpus_wordlists` output (`root_dir` + `rel_path`).
 3. Feed wordlists directly to:
    - `web_burp_intruder_run` (pass extracted payload array to Sniper / Pitchfork positions)
-   - `cli_run_adapted` / `ffuf` (`-w /app/data/payloadsallthethings/<rel_path>`)
+   - `cli_run_adapted` / `ffuf` (`-w "${ARTEX_PATT_DIR:-/app/data/payloadsallthethings}/<rel_path>"`)
    - `save_script` / `run_script` (Python async fuzzing, encoding matrices, header/parser mutation loops)
    - `api_fuzz_inject_seed` (custom grammar/mutation seeds)
 

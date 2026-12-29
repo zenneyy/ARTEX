@@ -1,11 +1,6 @@
 ---
 name: code-variant-and-diff-audit
-description: >
-  Deep zero-day, patch-diff, and variant-hunting methodology modeled after Trail of Bits,
-  Theori, Team Atlanta, and Cairn research workflows. Use when source code, decompiled binaries/APKs,
-  upstream patch diffs (Patch Watch / target_version_recon / patch_resolve_upstream_diff), or an
-  existing bug pattern is found and you want to uncover unpatched sibling variants, incomplete fixes,
-  and multi-hop taint chains.
+description: "Deep zero-day, patch-diff, and variant-hunting methodology modeled after Trail of Bits, Theori, Team Atlanta, and Cairn research workflows. Use when source code, decompiled binaries/APKs, upstream patch diffs (Patch Watch / target_version_recon / patch_resolve_upstream_diff), or an existing bug pattern is found and you want to uncover unpatched sibling variants, incomplete fixes, and multi-hop taint chains."
 license: Apache-2.0
 tags:
   cwe: [CWE-20, CWE-79, CWE-89, CWE-287, CWE-502, CWE-639, CWE-862, CWE-918, CWE-22]

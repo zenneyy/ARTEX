@@ -3,7 +3,7 @@ name: payment-security
 description: 支付系统安全验证方法论：订单越权、金额一致性、回调签名、幂等/重放、状态机、退款与并发。生产做只读观察，改价/伪造回调/并发扣款放测试商户或沙箱。
 tags:
   cwe: [CWE-639, CWE-472, CWE-345, CWE-841, CWE-362]
-  attack: [payment, idor, business-logic, callback]
+  attack: [T1190, T1565, T1657]
   class: [payment, evidence, business-logic]
 ---
 
@@ -25,7 +25,7 @@ tags:
 
 ### 2.1 订单越权（IDOR）
 - A 身份访问 B 的订单 id：`GET /api/orders/{id}`；比较 200/403、字段归属、金额。
-- 遍历相邻 id（取证所需至少 10 个或全量/总数；控速），确认是否可枚举。
+- 遍历相邻 id（样本量与节奏遵循 `ProgramProfile` / `PostExPosture`，仅在 `ARTEX_STEALTH_MODE=on` 时降速），确认是否可枚举。
 - 工具：`http_request`（只读 GET 批量对照，不产生资金变动）。
 
 ### 2.2 金额一致性
@@ -50,7 +50,7 @@ tags:
 ## 3. 证据要求
 
 每条 finding 至少包含：
-- 完整请求（方法/URL/关键头/参数，凭据用「凭据#id」指代）；
+- 完整请求（方法/URL/关键头/参数；凭据原文写入 `facts`/`save_evidence` 供复测与取证，仅在最终对外脱敏报告按 RoE 要求替换为「凭据#id」）；
 - 响应状态码 + 关键字段（金额/归属/状态）；
 - 对照请求（A vs B、正常 vs 异常）；
 - 影响说明：能读到什么/能改变什么/是否需要额外条件；

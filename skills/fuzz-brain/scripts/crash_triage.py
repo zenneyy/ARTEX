@@ -16,6 +16,7 @@ CRASH_TYPE_MAP = {
     "stack-buffer-overflow": ("MEMORY_CORRUPTION", "Stack Buffer Overflow", "HIGH"),
     "global-buffer-overflow": ("MEMORY_CORRUPTION", "Global Buffer Overflow", "HIGH"),
     "stack-use-after-scope": ("MEMORY_CORRUPTION", "Stack Use-After-Scope", "MEDIUM"),
+    "stack-overflow": ("RESOURCE_EXHAUSTION", "Stack Overflow / Exhaustion", "LOW"),
     "double-free": ("MEMORY_CORRUPTION", "Double Free", "CRITICAL"),
     "bad-free": ("MEMORY_CORRUPTION", "Bad / Invalid Free", "HIGH"),
     "SEGV": ("MEMORY_CORRUPTION", "Segmentation Fault / Null Pointer Dereference", "MEDIUM"),
@@ -136,10 +137,27 @@ def parse_asan_trace(trace_text):
     return info
 
 def generate_pov_reproducer(out_dir, binary_path, crash_input_path):
-    pov_script = os.path.join(out_dir, "reproduce_pov.py")
+    import hashlib
+    stem_tag = ""
+    if crash_input_path:
+        base = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(crash_input_path))[:32]
+        h = hashlib.sha256(os.path.abspath(crash_input_path).encode("utf-8", errors="replace")).hexdigest()[:8]
+        stem_tag = f"_{base}_{h}"
+    pov_script = os.path.join(out_dir, f"reproduce_pov{stem_tag}.py")
     script_content = f"""#!/usr/bin/env python3
 import subprocess
 import sys
+
+_MARKERS = ("AddressSanitizer", "MemorySanitizer", "ThreadSanitizer", "runtime error:", "FuzzerSecurityIssue", "DEADLYSIGNAL")
+
+def _is_crash(res):
+    stderr_out = (res.stderr or b"").decode("utf-8", errors="replace")
+    stdout_out = (res.stdout or b"").decode("utf-8", errors="replace")
+    combined = stderr_out + "\\n" + stdout_out
+    crashed = any(m in combined for m in _MARKERS) or res.returncode < 0 or res.returncode >= 128
+    if sys.platform == "win32" and (res.returncode & 0xC0000000) == 0xC0000000:
+        crashed = True
+    return crashed, combined
 
 def main():
     binary = {repr(binary_path)}
@@ -147,16 +165,20 @@ def main():
 
     cmd = [binary, crash_input]
     print(f"[*] Executing PoV reproducer: {{' '.join(cmd)}}")
-    res = subprocess.run(cmd, capture_output=True)
-    stderr_out = res.stderr.decode("utf-8", errors="replace")
+    res = subprocess.run(cmd, capture_output=True, timeout=10)
+    crashed, combined = _is_crash(res)
+    if not crashed and res.returncode == 0:
+        with open(crash_input, "rb") as cf:
+            raw_bytes = cf.read()
+        res = subprocess.run([binary], input=raw_bytes, capture_output=True, timeout=10)
+        crashed, combined = _is_crash(res)
 
-    if "AddressSanitizer" in stderr_out or "MemorySanitizer" in stderr_out or "ThreadSanitizer" in stderr_out or "runtime error:" in stderr_out or "FuzzerSecurityIssue" in stderr_out or res.returncode < 0:
-        print("[+] VERIFIED: Crash reproduced successfully (Sanitizer triggered / Non-zero exit)")
-        print(stderr_out[:500])
+    if crashed:
+        print("[+] VERIFIED: Crash reproduced successfully (Sanitizer/signal triggered)")
+        print(combined[:500])
         sys.exit(0)
-    else:
-        print("[-] FAILED: Target did not trigger expected sanitizer crash")
-        sys.exit(1)
+    print("[-] FAILED: Target did not trigger expected sanitizer/signal crash")
+    sys.exit(1)
 
 if __name__ == "__main__":
     main()
@@ -166,6 +188,10 @@ if __name__ == "__main__":
     return pov_script
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="AddressSanitizer Crash Triage & PoV Synthesizer")
     parser.add_argument("--trace-file", help="File containing raw ASan stderr output")
     parser.add_argument("--crash-input", default="", help="Input file that caused the crash")
@@ -177,7 +203,7 @@ def main():
     if args.trace_file and os.path.isfile(args.trace_file):
         with open(args.trace_file, "r", encoding="utf-8", errors="replace") as f:
             trace_text = f.read()
-    else:
+    elif not sys.stdin.isatty():
         trace_text = sys.stdin.read()
 
     info = parse_asan_trace(trace_text)

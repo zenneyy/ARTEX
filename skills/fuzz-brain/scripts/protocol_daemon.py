@@ -22,21 +22,38 @@ from grammar_engine import GrammarJSON, GrammarTLV, GrammarHTTP
 _COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
 if _COMMON_DIR not in sys.path:
     sys.path.insert(0, _COMMON_DIR)
-from artex_guard import check_ssrf_host as _guard_host, enforce_program_profile as _enforce_program_profile
+from artex_guard import (
+    allow_internal_targets as _allow_internal_targets,
+    check_ssrf_host as _guard_host,
+    enforce_program_profile as _enforce_program_profile,
+    scale_timeout as _scale_timeout,
+)
+
+
+def _strip_host_brackets(host: str) -> str:
+    return (host or "").strip().strip("[]")
+
+
+def _connect_udp_socket(host: str, port: int, timeout: float):
+    clean_host = _strip_host_brackets(host)
+    infos = socket.getaddrinfo(clean_host, int(port), socket.AF_UNSPEC, socket.SOCK_DGRAM)
+    if not infos:
+        raise OSError(f"No UDP address resolved for {clean_host}:{port}")
+    af, socktype, proto_num, _, sockaddr = infos[0]
+    sock = socket.socket(af, socktype, proto_num)
+    sock.settimeout(timeout)
+    return sock, sockaddr
 
 
 def is_service_alive(host: str, port: int, proto: str = "tcp", timeout: float = 1.0) -> bool:
-    """Probes whether the target port accepts connections."""
-    _guard_host(host)
+    """Probes whether the target IPv4/IPv6 port accepts connections."""
+    clean_host = _strip_host_brackets(host)
+    _guard_host(clean_host, allow_internal=_allow_internal_targets())
     if proto == "udp":
-        # UDP is connectionless; assume alive unless ICMP port unreachable is received
         return True
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(timeout)
-        s.connect((host, port))
-        s.close()
-        return True
+        with socket.create_connection((clean_host, int(port)), timeout=_scale_timeout(timeout)):
+            return True
     except Exception:
         return False
 
@@ -77,8 +94,12 @@ def run_fuzz_session(
     plateau_timeout: float = 30.0,
 ) -> dict:
     """Executes stateful protocol fuzzing loop with response state tracking and live NDJSON telemetry."""
-    _enforce_program_profile(f"{proto}://{host}:{int(port)}/", method="GET", allowed_schemes={"tcp", "udp", "http", "https"})
-    _guard_host(host)
+    clean_host = _strip_host_brackets(host)
+    allow_int = _allow_internal_targets()
+    fmt_host = f"[{clean_host}]" if ":" in clean_host else clean_host
+    _enforce_program_profile(f"{proto}://{fmt_host}:{int(port)}/", method="GET", allowed_schemes={"tcp", "udp", "http", "https"}, allow_internal=allow_int)
+    _guard_host(clean_host, allow_internal=allow_int)
+    eff_timeout = _scale_timeout(timeout)
     p = Path(out_dir).resolve()
     p.mkdir(parents=True, exist_ok=True)
 
@@ -111,9 +132,8 @@ def run_fuzz_session(
 
         try:
             if proto == "tcp":
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(timeout)
-                s.connect((host, port))
+                s = socket.create_connection((clean_host, int(port)), timeout=eff_timeout)
+                s.settimeout(eff_timeout)
 
                 # Multi-stage stateful DFA progression: handshake -> optional state-driven transitions -> mutated payloads
                 stages = [
@@ -144,9 +164,8 @@ def run_fuzz_session(
                 s.close()
 
             else: # UDP
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                s.settimeout(timeout)
-                s.sendto(payload, (host, port))
+                s, sockaddr = _connect_udp_socket(clean_host, int(port), eff_timeout)
+                s.sendto(payload, sockaddr)
                 session_log.append({"stage": "udp_payload", "data_len": len(payload)})
                 try:
                     resp, _ = s.recvfrom(1024)

@@ -142,7 +142,8 @@ class GrammarTLV:
     
     @staticmethod
     def generate_seed(index: int) -> bytes:
-        magic = b"ARTX"
+        magic_env = (os.environ.get("ARTEX_FUZZ_MAGIC") or "ARTX").encode("utf-8", errors="ignore")[:8]
+        magic = magic_env or b"ARTX"
         mode = index % 4
         if mode == 0:
             # Length underflow (advertises large size with small payload -> OOB Read)
@@ -175,12 +176,13 @@ class GrammarHTTP:
     
     @staticmethod
     def generate_seed(index: int) -> bytes:
+        host_hdr = (os.environ.get("ARTEX_FUZZ_TARGET_HOST") or "target.local").strip() or "target.local"
         mode = index % 4
         if mode == 0:
             # Chunked transfer encoding desync
             req = (
                 "POST /api/v1/update HTTP/1.1\r\n"
-                "Host: target.local\r\n"
+                f"Host: {host_hdr}\r\n"
                 "Transfer-Encoding: chunked\r\n"
                 "Content-Type: application/json\r\n\r\n"
                 "4\r\n"
@@ -192,7 +194,7 @@ class GrammarHTTP:
             # Header injection & boundary length
             req = (
                 f"GET /resource?query={random.choice(FORMAT_STRINGS)} HTTP/1.1\r\n"
-                "Host: target.local\r\n"
+                f"Host: {host_hdr}\r\n"
                 f"Content-Length: {random.choice(BOUNDARY_INTS)}\r\n"
                 "X-Custom-Auth: Bearer secret_token\r\n\r\n"
             )
@@ -200,13 +202,13 @@ class GrammarHTTP:
         elif mode == 2:
             # Massive header overflow
             headers = "".join([f"X-Header-{i}: {'A' * 64}\r\n" for i in range(50)])
-            req = f"GET / HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n"
+            req = f"GET / HTTP/1.1\r\nHost: {host_hdr}\r\n{headers}\r\n"
             return req.encode("utf-8")
         else:
             # Pipeline request
             req = (
-                "GET /first HTTP/1.1\r\nHost: target.local\r\n\r\n"
-                "GET /second HTTP/1.1\r\nHost: target.local\r\n\r\n"
+                f"GET /first HTTP/1.1\r\nHost: {host_hdr}\r\n\r\n"
+                f"GET /second HTTP/1.1\r\nHost: {host_hdr}\r\n\r\n"
             )
             return req.encode("utf-8")
 

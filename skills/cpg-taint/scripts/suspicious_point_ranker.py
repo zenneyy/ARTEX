@@ -35,16 +35,31 @@ def compute_function_risk(func: dict, is_entrypoint_reachable: bool = False) -> 
     start_line = func.get("start_line", 1)
     end_line = func.get("end_line", 1)
 
-    # Bounds checking heuristics: only count an actual clamping/upper-bound/null guard,
-    # NOT bare "==" / "!=" comparisons that never validate buffer lengths or integer indices.
-    has_bounds_check = False
+    # Bounds checking heuristics: only count an actual clamping/upper-bound/null guard
+    # that PRECEDES the sink call line (so post-sink checks never suppress earlier overflows).
+    bounds_branches = []
     for b in branches:
         cond = b.get("condition", "")
         if re.search(r"(?:<|<=|>|>=)\s*(?:sizeof|strlen|len|max|limit|cap|size|bound|\d+)", cond, re.I) or (
             re.search(r"\b(?:len|size|count|cap|bound|max)\b", cond, re.I) and any(op in cond for op in ("<", "<=", ">", ">="))
         ):
-            has_bounds_check = True
-            break
+            bounds_branches.append((int(b.get("line", start_line)), cond))
+
+    def _has_preceding_bounds_check(target_line: int, arg_list: list) -> bool:
+        if not bounds_branches:
+            return False
+        arg_ids = set()
+        for a in arg_list or []:
+            arg_ids.update(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", str(a)))
+        for b_line, b_cond in bounds_branches:
+            if b_line > target_line:
+                continue
+            if not arg_ids:
+                return True
+            cond_ids = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", b_cond))
+            if arg_ids.intersection(cond_ids) or "sizeof" in b_cond or "strlen" in b_cond:
+                return True
+        return False
 
     # 1. Evaluate Critical Sinks in function
     for call in calls:
@@ -54,6 +69,7 @@ def compute_function_risk(func: dict, is_entrypoint_reachable: bool = False) -> 
             call_line = call.get("line", start_line)
             raw_call = call.get("raw_call", f"{callee}()")
             args = call.get("args", [])
+            has_bounds_check = _has_preceding_bounds_check(call_line, args)
 
             # Compute risk score for this sink
             score = 30  # Base for critical sink
@@ -109,7 +125,15 @@ def compute_function_risk(func: dict, is_entrypoint_reachable: bool = False) -> 
                 rationale_parts.append("Function is directly reachable from public entrypoint or test harness")
 
             final_score = min(100, score)
-            slicing_var = args[0] if args else (pointer_ops[0]["expr"] if pointer_ops else "")
+            short_callee = callee.split("->")[-1].split(".")[-1].split("::")[-1]
+            if short_callee in ("memcpy", "memmove", "strncpy", "strncat", "bcopy") and len(args) >= 3:
+                slicing_var = args[2]
+            elif short_callee in ("strcpy", "strcat", "sprintf", "vsprintf", "memcpy", "memmove") and len(args) >= 2:
+                slicing_var = args[1]
+            elif short_callee == "snprintf" and len(args) >= 4:
+                slicing_var = args[3]
+            else:
+                slicing_var = args[0] if args else (pointer_ops[0]["expr"] if pointer_ops else "")
 
             hypotheses.append({
                 "vuln_class": sink_class,
@@ -128,8 +152,9 @@ def compute_function_risk(func: dict, is_entrypoint_reachable: bool = False) -> 
     # 2. Evaluate Pure Pointer Arithmetic / Array Indexing without Sinks
     if pointer_ops_count >= 3 and not any(h["vuln_class"] == "MEMORY_CORRUPTION" for h in hypotheses):
         top_op = pointer_ops[0]
+        has_ptr_bounds = _has_preceding_bounds_check(int(top_op.get("line", start_line)), [top_op.get("expr", "")])
         score = 40 + min(25, pointer_ops_count * 4)
-        if not has_bounds_check:
+        if not has_ptr_bounds:
             score += 20
         if complexity >= 8:
             score += 15
@@ -176,30 +201,46 @@ class SuspiciousPointRanker:
         else:
             return {"error": "Must provide target_dir or target_file", "ranked_hypotheses": []}
 
-        # Transitive call-graph reachability from all entrypoints
-        call_graph = proj_res.get("call_graph", {}) if (not self.target_file and self.target_dir) else {}
-        reachable = {f["name"] for f in all_functions if f.get("is_entrypoint")}
+        # Transitive call-graph reachability from entrypoints (preserving file::func keys when distinct)
+        reachable = set()
+        fn_call_edges = {}
+        for f in all_functions:
+            fkey = f"{f.get('file', '')}::{f['name']}"
+            if f.get("is_entrypoint"):
+                reachable.add(fkey)
+                reachable.add(f["name"])
+            fn_call_edges[fkey] = [c.get("callee", "") for c in f.get("calls", []) if c.get("callee")]
         frontier = list(reachable)
         while frontier:
             cur = frontier.pop(0)
-            for callee in call_graph.get(cur, []) or []:
-                base_c = str(callee).split(".")[-1]
-                for tgt in (callee, base_c):
-                    if tgt not in reachable:
-                        reachable.add(tgt)
-                        frontier.append(tgt)
+            callees = fn_call_edges.get(cur, [])
+            if not callees:
+                for fk, fc in fn_call_edges.items():
+                    if fk.endswith("::" + cur):
+                        callees = fc
+                        break
+            for callee in callees:
+                base_c = str(callee).split("->")[-1].split(".")[-1].split("::")[-1]
+                for f in all_functions:
+                    if f["name"] == base_c or f["name"] == callee:
+                        fk = f"{f.get('file', '')}::{f['name']}"
+                        if fk not in reachable:
+                            reachable.add(fk)
+                            frontier.append(fk)
 
         raw_hypotheses = []
         for func in all_functions:
-            hyps = compute_function_risk(func, is_entrypoint_reachable=(func["name"] in reachable))
+            fk = f"{func.get('file', '')}::{func['name']}"
+            hyps = compute_function_risk(func, is_entrypoint_reachable=(fk in reachable or func["name"] in reachable))
             raw_hypotheses.extend(hyps)
 
         # Sort descending by risk_score
         sorted_hyps = sorted(raw_hypotheses, key=lambda x: x["risk_score"], reverse=True)
+        selected_hyps = sorted_hyps if top_n <= 0 else sorted_hyps[:top_n]
 
         # Assign unique hypothesis IDs: VH-<CLASS_PREFIX>-<IDX>
         ranked = []
-        for idx, h in enumerate(sorted_hyps[:top_n], start=1):
+        for idx, h in enumerate(selected_hyps, start=1):
             v_class = h["vuln_class"]
             prefix = "MEM"
             if "CODE" in v_class or "CMD" in v_class:

@@ -20,6 +20,9 @@ from artex_guard import (
     allow_internal_targets as _guard_allow_internal,
     check_ssrf_url as _shared_check_ssrf_url,
     enforce_program_profile as _enforce_program_profile,
+    scale_timeout as _scale_timeout,
+    strict_dns_enabled as _strict_dns_enabled,
+    truncate_text as _truncate_text,
 )
 
 BLOCKED_ROUTE_PREFIXES = (
@@ -142,6 +145,8 @@ DRY_RUN_SAFE_SUFFIXES = frozenset({
 _TARGET_FIELD_KEYS = frozenset({
     "url", "urls", "target", "targets", "target_url", "target_urls",
     "domain", "domains", "host", "hosts", "ip", "ips", "endpoint", "endpoints",
+    "rhost", "rhosts", "cidr", "cidrs", "callback", "callbacks", "callback_url",
+    "webhook", "webhooks", "webhook_url", "oob_url", "oob",
 })
 
 
@@ -162,13 +167,25 @@ def _collect_payload_targets(obj, key_hint: str = "") -> list[str]:
 
 def _enforce_payload_targets(payload: dict) -> None:
     eff = _guard_allow_internal()
-    skip_dns = bool(os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY"))
+    has_proxy = bool(os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY"))
+    skip_dns = has_proxy and not _strict_dns_enabled()
     for target in _collect_payload_targets(payload):
-        _enforce_program_profile(target, method="POST", allow_internal=eff, skip_dns=skip_dns)
-        _shared_check_ssrf_url(target, allow_internal=eff, skip_dns=skip_dns)
+        raw_check = target
+        parsed = urllib.parse.urlparse(target)
+        host_part = parsed.hostname or ""
+        if "/" in target and not target.lower().startswith(("http://", "https://")):
+            try:
+                net = ipaddress.ip_network(target.split("://", 1)[-1], strict=False)
+                raw_check = f"https://{net.network_address}"
+            except ValueError:
+                pass
+        elif host_part:
+            raw_check = target
+        _enforce_program_profile(raw_check, method="POST", allow_internal=eff, skip_dns=skip_dns)
+        _shared_check_ssrf_url(raw_check, allow_internal=eff, skip_dns=skip_dns)
 
 
-def call_hexstrike_bridge(endpoint: str, payload: dict | None = None, server_url: str = "http://127.0.0.1:8888", timeout: float = 30.0) -> dict:
+def call_hexstrike_bridge(endpoint: str, payload: dict | None = None, server_url: str = "http://127.0.0.1:8888", timeout: float | None = None) -> dict:
     base = is_loopback_base_url(server_url)
     ep = validate_bridge_endpoint(endpoint)
     if os.environ.get("ARTEX_PROGRAM_DRY_RUN") == "1" and ep.lower() not in DRY_RUN_SAFE_SUFFIXES:
@@ -177,6 +194,7 @@ def call_hexstrike_bridge(endpoint: str, payload: dict | None = None, server_url
     if body_obj:
         _enforce_payload_targets(body_obj)
 
+    eff_timeout = _scale_timeout(30.0 if timeout is None else timeout)
     url = f"{base}{ep}"
     is_health = ep.lower() in ("/health", "/api/health")
     data = None if is_health else json.dumps(body_obj).encode("utf-8")
@@ -188,27 +206,30 @@ def call_hexstrike_bridge(endpoint: str, payload: dict | None = None, server_url
     )
     opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=eff_timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             try:
                 parsed = json.loads(raw) if raw.strip() else {}
             except Exception:
-                parsed = {"raw": raw[:4000]}
+                parsed = {"raw": _truncate_text(raw, 4000)}
             return {"status": "ok", "http_status": resp.status, "endpoint": ep, "result": parsed}
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
-        return {"status": "http_error", "http_status": e.code, "endpoint": ep, "error": raw[:2000]}
+        return {"status": "http_error", "http_status": e.code, "endpoint": ep, "error": _truncate_text(raw, 2000)}
 
 
 def main() -> None:
     import argparse
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(description="ARTEX Scoped HEXStrike Loopback Bridge")
     p.add_argument("--endpoint", required=True)
     p.add_argument("--server-url", default=os.environ.get("HEXSTRIKE_URL", "http://127.0.0.1:8888"))
     p.add_argument("--payload-json", default="{}")
+    p.add_argument("--timeout", type=float, default=None)
     args = p.parse_args()
     payload = json.loads(args.payload_json or "{}")
-    res = call_hexstrike_bridge(args.endpoint, payload, server_url=args.server_url)
+    res = call_hexstrike_bridge(args.endpoint, payload, server_url=args.server_url, timeout=args.timeout)
     print(json.dumps(res, indent=2))
 
 

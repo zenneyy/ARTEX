@@ -3,6 +3,8 @@ name: web-hunter
 description: Autonomous Single-Page Application (SPA) state-space crawler, Burp Suite Pro MCP integration, dual-role authorization matrix, microsecond concurrency, and cloud metadata SSRF pivot suite.
 mcps: burp
 tags:
+  cwe: [CWE-79, CWE-89, CWE-639, CWE-362, CWE-918, CWE-352]
+  attack: [T1190, T1078, T1550]
   class: [web, spa, crawler, burp, auth-matrix, race, ssrf]
 ---
 
@@ -22,21 +24,23 @@ The `web-hunter` skill provides autonomous Single-Page Application (SPA) dynamic
   - Dispatches click events on navigational and interactive elements to trigger dynamic client-side route changes without page reloads.
   - Intercepts and logs all asynchronous client-side HTTP traffic (`fetch`, `XMLHttpRequest`, WebSockets) including request methods, URL query parameters, headers, and payloads.
   - Extracts authenticated state: `document.cookie`, `localStorage`, `sessionStorage`, and in-flight Bearer tokens.
-  - Routes 100% of network traffic through an upstream HTTP proxy (`--proxy=http://127.0.0.1:8080`) to capture every client request in Burp Suite.
+  - Routes 100% of network traffic through an upstream HTTP proxy (`--proxy`, e.g., `$BURP_PROXY_URL`) to capture every client request in Burp Suite.
   - Emits structured `crawl_manifest.json` detailing endpoints, parameters, forms, and token discoveries.
+  - Companion engines: `state_graph_crawler.py` (stateful interaction graph), `playwright_form_login.py` / `playwright_session_bridge.py` (authenticated browser session bridging), `intruder_engine.py` (multi-mode fuzzing), `api_protocol_suite.py` (JWT/GraphQL/WS auditing), and `cloud_ssrf_pivot.py` (IMDS/cloud SSRF pivots).
 
-### 2. Burp Suite Pro MCP Server (`burp_mcp_server.py`)
+### 2. Burp Suite Pro MCP Server (`burp_mcp_server.py`) & BCheck v2 Scripts (`bchecks/`)
 - **Protocol:** Model Context Protocol (MCP) JSON-RPC 2.0 over `stdio` plus `--call` / `--args-stdin` CLI mode.
 - **Burp Suite Pro Dual-Backend Ecosystem Bridge:**
-  - Interfaces concurrently with **Official PortSwigger Burp MCP Server** (`:9876/sse` or Streamable HTTP `/mcp`), **Burp Suite Pro REST API** (`:1337/v0.1/*` with scan task tracking & `issue_events`), and **Burp Proxy MITM** (`:8080`).
+  - Interfaces concurrently with **Official PortSwigger Burp MCP Server** (`BURP_MCP_URL`, `/sse` or Streamable HTTP `/mcp`), **Burp Suite Pro REST API** (`BURP_REST_URL`, `/v0.1/*` with scan task tracking & `issue_events`), and **Burp Proxy MITM** (`BURP_PROXY_URL`).
+  - Curated PortSwigger BCheck v2 scanner scripts under `bchecks/` (`base64_path_json_probe.bcheck`, `cache_poisoning_unkeyed_headers.bcheck`, `cors_trust_bypass.bcheck`, `graphql_introspection_probe.bcheck`, `ssrf_oast_headers.bcheck`).
   - Docker/Kali host auto-discovery: honors `BURP_HOST`, `BURP_PROXY_URL`, `BURP_REST_URL`, `BURP_MCP_URL` (auto-probing `127.0.0.1` and `host.docker.internal`) while passing `BURP_API_KEY` safely over stdin rather than process argv/env.
   - Graceful fallback: handles offline or partial Burp configurations with clear pre-flight diagnostics (`burp_status`).
 - **Exposed MCP Tools:**
-  - `burp_status`: Health and capability probe across Proxy `:8080`, REST API `:1337`, and Official Burp MCP `:9876`.
+  - `burp_status`: Health and capability probe across configured Proxy, REST API, and Official Burp MCP endpoints.
   - `burp_sync_scope`: Synchronizes ARTEX authorized scope rules (including `*.domain.com` wildcards) into Burp Project Target Scope.
   - `burp_get_proxy_history`: Queries, filters, and searches Burp proxy traffic history (via Official Burp MCP or REST API) with regex, method, status, and in-scope filtering.
   - `burp_get_websocket_history`: Retrieves captured WebSocket messages via Official Burp MCP Server.
-  - `burp_send_repeater`: Replays HTTP/1.1 or HTTP/2 requests through Official Burp MCP or Proxy `:8080` and optionally opens a live Repeater tab (`create_tab=true`).
+  - `burp_send_repeater`: Replays HTTP/1.1 or HTTP/2 requests through Official Burp MCP or configured Burp Proxy and optionally opens a live Repeater tab (`create_tab=true`).
   - `burp_send_intruder`: Dispatches parameterized raw HTTP requests directly to a named Burp Intruder tab.
   - `burp_active_scan`: Launches Burp Active Scanner tasks with configurable scan presets (`fast`, `balanced`, `deep`, `critical`, `all_safe`, `passive`), multi-URL seeds, scope include/exclude filters, and form logins.
   - `burp_scan_status`: Polls scan progress, request metrics, and issue counts for tracked `task_id`s.

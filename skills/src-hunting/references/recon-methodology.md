@@ -4,9 +4,9 @@
 >
 > **全量 nuclei 不当进度。** nuclei 只在需要已知 CVE / 暴露面（actuator、swagger、已知中间件）时辅助；禁止把「全量模板扫一遍」当本站矩阵。
 >
-> 调搜用 MCP `fofa`（`fofa__get_alerts`），不要自己 curl。Key 在 `~/.grok/config.toml` `[mcp_servers.fofa.env]`：主号 → backup → backup2，`fofa.py` 遇 429/820041 自动切。限流闸认 `dig-scope` §2.1.4。**禁止**把 email / key 写进本文件或对话。
+> 调搜用 MCP `fofa`（`get_alerts_onefox` / `get_alerts`），不要自己 curl。凭据通过平台 `.env` / 运行时环境注入（`FOFA_EMAIL`/`FOFA_KEY` 或 `ONEFOX_PASSWORD`），限流闸认 `../rules/dig-scope-workflow.md` §2.1.4。**禁止**把凭据写进本文件或对话。
 
-### FOFA 最短语法（备忘，不是开场）
+## FOFA 最短语法（备忘，不是开场）
 
 ```
 qbase64：查询语句 UTF-8 再 Base64
@@ -132,8 +132,9 @@ curl -sI https://target.com | grep -i "server\|x-powered-by\|x-generator\|cf-ray
 
 ### Directory Brute Force
 ```bash
+# 字典路径优先使用平台 payload_corpus_wordlists 或 ${ARTEX_WORDLIST_DIR}，不写死系统绝对路径
 # ffuf (fastest):
-ffuf -u https://target.com/FUZZ -w /usr/share/seclists/Discovery/Web-Content/raft-medium-files.txt \
+ffuf -u https://target.com/FUZZ -w "${ARTEX_WORDLIST_DIR}/Discovery/Web-Content/raft-medium-files.txt" \
   -mc 200,301,302,403 -t 50 -o dirs.txt
 
 # Gobuster:
@@ -171,7 +172,7 @@ waybackurls target.com | sort -u > wayback_urls.txt
 ### API Endpoint Discovery
 ```bash
 # Common API paths:
-ffuf -u https://target.com/FUZZ -w /SecLists/Discovery/Web-Content/api/api-endpoints.txt
+ffuf -u https://target.com/FUZZ -w "${ARTEX_WORDLIST_DIR}/Discovery/Web-Content/api/api-endpoints.txt"
 
 # Swagger/OpenAPI:
 test: /swagger.json /api-docs /openapi.json /v2/api-docs /.well-known/ /docs/
@@ -284,8 +285,8 @@ Priority 5: Import/export, template rendering → XXE, SSTI
 平台配了出口代理时（Bash 里 `$EGRESS_PROXY` 非空），手工 `nuclei` 命令必须带 `-proxy "$EGRESS_PROXY"`，否则直连会暴露真实 IP；`scan_with_nuclei` 已自动带，不要重复加。示例用 `${EGRESS_PROXY:+-proxy "$EGRESS_PROXY"}`：未配置代理时整段自动省略，避免空 `-proxy` 让 nuclei 报错。
 
 ```bash
-# 收窄：已知 CVE / 暴露面，不要当开场全量
-nuclei -u https://target.com -t cves/ -severity critical,high ${EGRESS_PROXY:+-proxy "$EGRESS_PROXY"}
+# 按目标场景与 RoE 选用模板范围（保留 medium/low 信息泄露线索以辅助串联高危链）
+nuclei -u https://target.com -t cves/ -severity medium,high,critical ${EGRESS_PROXY:+-proxy "$EGRESS_PROXY"}
 nuclei -u https://target.com -t exposures/ ${EGRESS_PROXY:+-proxy "$EGRESS_PROXY"}
 nuclei -u https://target.com -t misconfiguration/ ${EGRESS_PROXY:+-proxy "$EGRESS_PROXY"}
 

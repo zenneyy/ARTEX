@@ -72,9 +72,13 @@ public class ArtexSecurityHooks {{
     // 5. Path Traversal (CWE-22)
     @MethodHook(type = HookType.BEFORE, targetClassName = "java.io.FileInputStream", targetMethodName = "<init>")
     public static void hookFileInputStream(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
-        if (args != null && args.length > 0 && args[0] instanceof String) {{
-            String path = (String) args[0];
-            if (path.contains("..") || path.startsWith("/etc/") || path.contains("windows/win.ini")) {{
+        if (args != null && args.length > 0 && args[0] != null) {{
+            String path = args[0].toString();
+            String low = path.toLowerCase();
+            if (low.startsWith("jar:") || low.startsWith("jrt:")) {{
+                return;
+            }}
+            if (low.contains("..") || low.startsWith("/etc/passwd") || low.startsWith("/etc/shadow") || low.contains("windows/win.ini") || low.contains("windows\\\\win.ini")) {{
                 throw new FuzzerSecurityIssueCritical("VULNERABILITY: Arbitrary Path Traversal file read detected: " + path);
             }}
         }}
@@ -83,7 +87,15 @@ public class ArtexSecurityHooks {{
     // 6. Server-Side Request Forgery (CWE-918)
     @MethodHook(type = HookType.BEFORE, targetClassName = "java.net.URL", targetMethodName = "openConnection")
     public static void hookURLOpenConnection(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
-        throw new FuzzerSecurityIssueCritical("VULNERABILITY: Server-Side Request Forgery (SSRF) connection triggered via URL.openConnection()");
+        String urlStr = thisObject != null ? thisObject.toString() : "";
+        String low = urlStr.toLowerCase();
+        // Ignore benign internal JVM/classpath resource loads
+        if (low.startsWith("jar:file:") || low.startsWith("jrt:") || low.startsWith("bundle:")) {{
+            return;
+        }}
+        if (low.startsWith("http://") || low.startsWith("https://") || low.startsWith("ftp://") || low.startsWith("gopher://") || low.startsWith("netdoc://") || low.contains("169.254.169.254") || low.contains("/etc/")) {{
+            throw new FuzzerSecurityIssueCritical("VULNERABILITY: Server-Side Request Forgery (SSRF) connection triggered via URL.openConnection(): " + urlStr);
+        }}
     }}
 
     // 7. JDBC SQL Injection (CWE-89)
@@ -105,7 +117,22 @@ public class ArtexSecurityHooks {{
     // 8. XXE / Unsafe XML Parser Configuration (CWE-611)
     @MethodHook(type = HookType.BEFORE, targetClassName = "javax.xml.parsers.DocumentBuilder", targetMethodName = "parse")
     public static void hookDocumentBuilderParse(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
-        throw new FuzzerSecurityIssueCritical("VULNERABILITY: XML External Entity (XXE) sink reached via DocumentBuilder.parse()");
+        if (args != null && args.length > 0 && args[0] != null) {{
+            String src = args[0].toString();
+            String low = src.toLowerCase();
+            if (low.startsWith("jar:file:") || low.startsWith("jrt:")) {{
+                return;
+            }}
+            if (low.startsWith("http://") || low.startsWith("https://") || low.startsWith("ftp://") || low.contains("..") || low.contains("/etc/")) {{
+                throw new FuzzerSecurityIssueCritical("VULNERABILITY: XML External Entity (XXE) external URI sink reached via DocumentBuilder.parse(): " + src);
+            }}
+        }}
+        if (thisObject instanceof javax.xml.parsers.DocumentBuilder) {{
+            javax.xml.parsers.DocumentBuilder db = (javax.xml.parsers.DocumentBuilder) thisObject;
+            if (db.isXIncludeAware()) {{
+                throw new FuzzerSecurityIssueCritical("VULNERABILITY: XML XInclude-enabled DocumentBuilder.parse() reached");
+            }}
+        }}
     }}
 
     // 9. ReDoS / Catastrophic Backtracking Pattern Sink (CWE-1333)
@@ -172,7 +199,7 @@ class JavaVulnSanitizers:
     Generates and configures Jazzer security hooks.
     """
 
-    def __init__(self, package_name: str = "com.code_intelligence.jazzer.sanitizers"):
+    def __init__(self, package_name: str = "fuzz.sanitizers"):
         self.package_name = package_name
 
     def generate_hooks(self, out_dir: str) -> dict:

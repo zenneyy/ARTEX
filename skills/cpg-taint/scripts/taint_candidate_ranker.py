@@ -11,6 +11,33 @@ import json
 import argparse
 from pathlib import Path
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+try:
+    from interprocedural_taint import SINKS_TAXONOMY, SOURCES_TAXONOMY
+    _NON_TARGET_FUNCS = {
+        fn.split(".")[-1].split("::")[-1]
+        for funcs in SINKS_TAXONOMY.values()
+        for fn in funcs
+    } | {fn.split(".")[-1].split("::")[-1] for fn in SOURCES_TAXONOMY}
+except Exception:
+    _NON_TARGET_FUNCS = {
+        "memcpy", "memmove", "strcpy", "strcat", "sprintf", "vsprintf", "gets", "bcopy",
+        "system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execvpe", "execve",
+        "free", "malloc", "calloc", "realloc", "printf", "fprintf", "recv", "read", "fgets", "getenv",
+    }
+_NON_TARGET_FUNCS.update({"main", "LLVMFuzzerTestOneInput", "fuzzerTestOneInput"})
+
+
+def _strip_node_qualifier(node_name: str) -> str:
+    s = str(node_name or "").strip()
+    if "::" in s:
+        s = s.split("::")[-1]
+    return s
+
+
 def extract_source_slice(file_path: str, line_no: int, window: int = 2) -> list:
     """Reads lines around line_no from file_path."""
     if not os.path.exists(file_path) or line_no <= 0:
@@ -34,6 +61,7 @@ def extract_source_slice(file_path: str, line_no: int, window: int = 2) -> list:
         })
     return slice_lines
 
+
 def enrich_candidate_with_slices(candidate: dict) -> dict:
     """Enriches candidate with actual source code lines across all hops."""
     call_trace = candidate.get("call_trace", [])
@@ -47,29 +75,33 @@ def enrich_candidate_with_slices(candidate: dict) -> dict:
         enriched_hop["source_slice"] = source_slice
         enriched_trace.append(enriched_hop)
 
-    # Determine recommended fuzzing target
-    # If call chain is [main, parse_header, decode_chunk, memcpy]
-    # The optimal fuzz target is parse_header or decode_chunk (closest reachable intermediary)
+    # Determine recommended fuzzing target: strip file:: prefix and never select leaf sinks/sources
     chain = candidate.get("call_chain", [])
     recommended_fuzz_func = ""
-    if len(chain) >= 2:
-        # Pick the first non-main function in chain
-        for f in chain:
-            if f != "main" and f not in ["memcpy", "free", "system", "strcpy"]:
-                recommended_fuzz_func = f
-                break
+    for f in chain:
+        clean_fn = _strip_node_qualifier(f)
+        leaf = clean_fn.split(".")[-1]
+        if clean_fn and clean_fn not in _NON_TARGET_FUNCS and leaf not in _NON_TARGET_FUNCS:
+            recommended_fuzz_func = clean_fn
+            break
     if not recommended_fuzz_func and chain:
-        recommended_fuzz_func = chain[0]
+        for f in chain:
+            clean_fn = _strip_node_qualifier(f)
+            leaf = clean_fn.split(".")[-1]
+            if clean_fn and leaf not in _NON_TARGET_FUNCS - {"main"}:
+                recommended_fuzz_func = clean_fn
+                break
 
     enriched = dict(candidate)
     enriched["call_trace"] = enriched_trace
     enriched["recommended_fuzz_target"] = recommended_fuzz_func
     return enriched
 
+
 def main():
     parser = argparse.ArgumentParser(description="Taint Candidate Slicer & Target Exporter")
     parser.add_argument("--taint-json", required=True, help="Path to taint_candidates.json")
-    parser.add_argument("--top-n", type=int, default=5, help="Number of top candidates to slice")
+    parser.add_argument("--top-n", type=int, default=5, help="Number of top candidates to slice (0 = unlimited)")
     parser.add_argument("--out-json", default="./ranked_taint_slices.json", help="Path to output JSON")
 
     args = parser.parse_args()
@@ -78,13 +110,13 @@ def main():
         sys.stderr.write(f"File not found: {args.taint_json}\n")
         sys.exit(1)
 
-    with open(args.taint_json, "r", encoding="utf-8") as f:
+    with open(args.taint_json, "r", encoding="utf-8", errors="replace") as f:
         data = json.load(f)
 
     candidates = data.get("candidates", [])
     unmitigated = [c for c in candidates if not c.get("is_sanitized", False)]
-    
-    selected = unmitigated[:args.top_n] if unmitigated else candidates[:args.top_n]
+    pool = unmitigated if unmitigated else candidates
+    selected = pool if args.top_n <= 0 else pool[:args.top_n]
 
     enriched_candidates = []
     fuzzing_targets = []

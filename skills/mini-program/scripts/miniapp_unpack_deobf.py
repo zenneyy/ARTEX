@@ -18,28 +18,88 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+_COMMON_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "_common"))
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+
 import wxapkg_safe  # noqa: E402
+from artex_guard import (  # noqa: E402
+    resolve_max_js_bytes as _resolve_max_js_bytes,
+    scale_timeout as _scale_timeout,
+    truncate_text as _truncate_text,
+)
+
+try:
+    import tree_sitter as _ts  # type: ignore
+    import tree_sitter_javascript as _ts_js  # type: ignore
+    _TS_LANG = _ts.Language(_ts_js.language())
+    _TS_PARSER = _ts.Parser(_TS_LANG)
+except Exception:
+    _TS_LANG = None
+    _TS_PARSER = None
 
 HEX_ESC_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
 UNI_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 CONCAT_STR_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"\s*\+\s*"([^"\\]*(?:\\.[^"\\]*)*)"')
 ARR_DEF_RE = re.compile(r"(?:var|let|const)\s+(_0x[A-Za-z0-9_$]+|[A-Za-z_][A-Za-z0-9_$]*)\s*=\s*\[([^\]]{4,8192})\]\s*;")
 STR_LIT_RE = re.compile(r"""(['"])((?:\\.|(?!\1).)*)\1""")
+ROTATE_RE = re.compile(
+    r"\(\s*function\s*\([^)]*\)\s*\{[^}]*push\s*\([^)]*shift\s*\(\s*\)\s*\)[^}]*\}\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*,\s*(0x[0-9a-fA-F]+|\d+)\s*\)\s*\)"
+)
+
+MINIAPP_SINK_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
+    ("wx_request", "high", re.compile(r"""\bwx\.request\s*\(""")),
+    ("wx_upload_download", "high", re.compile(r"""\bwx\.(?:uploadFile|downloadFile)\s*\(""")),
+    ("wx_websocket", "medium", re.compile(r"""\bwx\.(?:connectSocket|sendSocketMessage)\s*\(""")),
+    ("webview_bridge", "critical", re.compile(r"""<web-view\b[^>]*\bsrc=|wx\.miniProgram\.(?:postMessage|navigateTo)|WeixinJSBridge\.(?:invoke|call)|bindmessage\s*=""")),
+    ("dynamic_code_exec", "critical", re.compile(r"""\b(?:eval|Function)\s*\(""")),
+    ("miniprogram_nav_pivot", "medium", re.compile(r"""\bwx\.(?:navigateToMiniProgram|openEmbeddedMiniProgram)\s*\(""")),
+    ("storage_sensitive", "medium", re.compile(r"""\bwx\.(?:setStorageSync|setStorage|getStorageSync)\s*\(""")),
+    ("cloudbase_call", "high", re.compile(r"""\bwx\.cloud\.(?:callFunction|database)\s*\(""")),
+    ("auth_payment_api", "high", re.compile(r"""\bwx\.(?:login|getPhoneNumber|getUserProfile|requestPayment)\s*\(""")),
+]
+
+
+def _cap_list(items: list, default_cap: int) -> list:
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    if raw:
+        try:
+            lim = max(0, int(raw))
+            return items if lim == 0 else items[:lim]
+        except Exception:
+            pass
+    return items if default_cap <= 0 else items[:default_cap]
+
+
+def _decode_js_str_inner(raw_lit: str) -> str | None:
+    """Safely unescape JS string literal content without breaking quotes or regexes."""
+    if len(raw_lit) < 2:
+        return None
+    q = raw_lit[0]
+    inner = raw_lit[1:-1]
+    if q == '"':
+        return inner.replace('\\"', '"').replace("\\'", "'")
+    return inner.replace("\\'", "'")
+
+
+def _encode_js_double_quoted(inner_text: str) -> str:
+    escaped = inner_text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+    return f'"{escaped}"'
 
 
 def _ast_deobfuscate_js(code: str) -> tuple[str, dict] | None:
-    """Resolve binary string concats, numeric arithmetic, and flat array lookups via Tree-sitter JS AST."""
+    """Resolve binary string concats, numeric arithmetic, and flat array lookups via cached Tree-sitter JS AST."""
+    if _TS_PARSER is None:
+        return None
     try:
-        import tree_sitter
-        import tree_sitter_javascript
-        parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_javascript.language()))
         src_bytes = (code or "").encode("utf-8", errors="replace")
-        tree = parser.parse(src_bytes)
+        tree = _TS_PARSER.parse(src_bytes)
     except Exception:
         return None
 
@@ -59,9 +119,9 @@ def _ast_deobfuscate_js(code: str) -> tuple[str, dict] | None:
                 items = []
                 for ch in val_n.children:
                     if ch.type == "string":
-                        raw = txt(ch)
-                        if len(raw) >= 2:
-                            items.append(raw[1:-1])
+                        unq = _decode_js_str_inner(txt(ch))
+                        if unq is not None:
+                            items.append(unq)
                 if 2 <= len(items) <= 512:
                     tables[txt(name_n)] = items
         elif nt == "subscript_expression":
@@ -73,8 +133,7 @@ def _ast_deobfuscate_js(code: str) -> tuple[str, dict] | None:
                     try:
                         idx = int(txt(idx_n), 0)
                         if 0 <= idx < len(tables[tname]):
-                            esc = tables[tname][idx].replace('"', '\\"')
-                            edits.append((node.start_byte, node.end_byte, f'"{esc}"'))
+                            edits.append((node.start_byte, node.end_byte, _encode_js_double_quoted(tables[tname][idx])))
                             stats["array_lookups"] += 1
                             return
                     except Exception:
@@ -85,11 +144,12 @@ def _ast_deobfuscate_js(code: str) -> tuple[str, dict] | None:
             if left_n and right_n and left_n.type == "string" and right_n.type == "string":
                 op = src_bytes[left_n.end_byte:right_n.start_byte].decode("utf-8", errors="replace").strip()
                 if op == "+":
-                    lv = txt(left_n)[1:-1]
-                    rv = txt(right_n)[1:-1]
-                    edits.append((node.start_byte, node.end_byte, f'"{lv}{rv}"'))
-                    stats["string_folds"] += 1
-                    return
+                    lv = _decode_js_str_inner(txt(left_n))
+                    rv = _decode_js_str_inner(txt(right_n))
+                    if lv is not None and rv is not None:
+                        edits.append((node.start_byte, node.end_byte, _encode_js_double_quoted(lv + rv)))
+                        stats["string_folds"] += 1
+                        return
         for ch in node.children:
             _walk(ch)
 
@@ -103,7 +163,7 @@ def _ast_deobfuscate_js(code: str) -> tuple[str, dict] | None:
         for s_b, e_b, rep in edits:
             buf[s_b:e_b] = rep.encode("utf-8", errors="replace")
         src_bytes = bytes(buf)
-        tree = parser.parse(src_bytes)
+        tree = _TS_PARSER.parse(src_bytes)
 
     return src_bytes.decode("utf-8", errors="replace"), stats
 
@@ -120,11 +180,13 @@ def deobfuscate_js_source(code: str) -> tuple[str, dict]:
         stats["array_lookups"] += ast_stats.get("array_lookups", 0)
 
     def _repl_hex(m):
-        stats["hex_escapes"] += 1
-        ch = chr(int(m.group(1), 16))
-        if ch in ('"', "'", "\\", "\n", "\r"):
-            return m.group(0)
-        return ch
+        val = int(m.group(1), 16)
+        if 32 <= val <= 126:
+            ch = chr(val)
+            if ch not in ('"', "'", "\\", "`", "/", "\n", "\r"):
+                stats["hex_escapes"] += 1
+                return ch
+        return m.group(0)
 
     text = HEX_ESC_RE.sub(_repl_hex, text)
 
@@ -132,7 +194,7 @@ def deobfuscate_js_source(code: str) -> tuple[str, dict]:
         val = int(m.group(1), 16)
         if 32 <= val <= 126:
             ch = chr(val)
-            if ch not in ('"', "'", "\\"):
+            if ch not in ('"', "'", "\\", "`", "/"):
                 stats["unicode_escapes"] += 1
                 return ch
         return m.group(0)
@@ -147,13 +209,19 @@ def deobfuscate_js_source(code: str) -> tuple[str, dict]:
         else:
             break
 
-    # Resolve flat literal string-table lookups (e.g. _0xabc[0x2])
+    # Resolve flat literal string-table lookups (e.g. _0xabc[0x2]), including simple rotated tables
     tables = {}
     for m in ARR_DEF_RE.finditer(text):
         tname = m.group(1)
         items = [sm.group(2) for sm in STR_LIT_RE.finditer(m.group(2))]
         if 2 <= len(items) <= 256:
             tables[tname] = items
+
+    for rm in ROTATE_RE.finditer(text):
+        tname = rm.group(1)
+        if tname in tables and tables[tname]:
+            rot = int(rm.group(2), 0) % len(tables[tname])
+            tables[tname] = tables[tname][rot:] + tables[tname][:rot]
 
     for tname, items in tables.items():
         lookup_re = re.compile(rf"\b{re.escape(tname)}\s*\[\s*(0x[0-9a-fA-F]+|\d+)\s*\]")
@@ -169,6 +237,45 @@ def deobfuscate_js_source(code: str) -> tuple[str, dict]:
         text = lookup_re.sub(_repl_idx, text)
 
     return text, stats
+
+
+def scan_miniapp_sinks(raw_dir: str) -> dict:
+    """Detect wx.request, JS-bridge, WebView, CloudBase, and storage offensive sinks."""
+    sinks: list[dict] = []
+    counts: dict[str, int] = {}
+    root_abs = os.path.abspath(raw_dir)
+    max_js_bytes = _resolve_max_js_bytes(0)
+    for dp, _, fns in os.walk(root_abs):
+        for fn in sorted(fns):
+            ext = os.path.splitext(fn)[1].lower()
+            if ext not in (".js", ".wxs", ".wxml", ".html"):
+                continue
+            fp = os.path.join(dp, fn)
+            if max_js_bytes > 0 and os.path.getsize(fp) > max_js_bytes:
+                continue
+            try:
+                with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+                    txt = fh.read()
+            except OSError:
+                continue
+            rel = os.path.relpath(fp, root_abs).replace("\\", "/")
+            for s_kind, sev, pat in MINIAPP_SINK_PATTERNS:
+                matches = list(pat.finditer(txt))
+                if not matches:
+                    continue
+                counts[s_kind] = counts.get(s_kind, 0) + len(matches)
+                first = matches[0]
+                line_no = txt.count("\n", 0, first.start()) + 1
+                snip = txt[max(0, first.start() - 24) : min(len(txt), first.end() + 80)].replace("\n", " ").strip()
+                sinks.append({
+                    "kind": s_kind,
+                    "severity": sev,
+                    "file": rel,
+                    "line": line_no,
+                    "count": len(matches),
+                    "snippet": _truncate_text(snip, 160),
+                })
+    return {"sinks": _cap_list(sinks, 200), "summary": counts, "total": len(sinks)}
 
 
 def _recover_wxml_fallback(raw_dir: str) -> int:
@@ -258,10 +365,11 @@ def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfus
 
     deobf_files = 0
     total_transforms = {"hex_escapes": 0, "unicode_escapes": 0, "string_folds": 0, "array_lookups": 0}
-    ast_backend = "regex_fallback"
+    ast_backend = "tree_sitter" if _TS_PARSER is not None else "regex_fallback"
     external_tool = ""
+    max_js_bytes = _resolve_max_js_bytes(0)
     if deobfuscate:
-        # Optional external JS deobfuscator CLIs across ALL files when present
+        # Optional external JS deobfuscator CLIs writing to a temp output file (never stdout banners!)
         webcrack = shutil.which("webcrack")
         synchrony = shutil.which("synchrony")
         for dp, _, fns in os.walk(raw_dir):
@@ -269,19 +377,40 @@ def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfus
                 if not fn.endswith(".js"):
                     continue
                 fp = os.path.join(dp, fn)
-                if os.path.getsize(fp) > 4 * 1024 * 1024:
+                if max_js_bytes > 0 and os.path.getsize(fp) > max_js_bytes:
                     continue
                 if webcrack or synchrony:
                     cli_bin = webcrack or synchrony
                     cli_name = "webcrack" if webcrack else "synchrony"
                     try:
-                        res = subprocess.run([cli_bin, fp], capture_output=True, text=True, timeout=10)
-                        if res.returncode == 0 and len(res.stdout) > 20:
-                            with open(fp, "w", encoding="utf-8") as wf:
-                                wf.write(res.stdout)
-                            external_tool = cli_name
-                            deobf_files += 1
-                            continue
+                        with tempfile.TemporaryDirectory(prefix="artex_deobf_") as tmp_d:
+                            if cli_name == "synchrony":
+                                out_fp = os.path.join(tmp_d, "out.js")
+                                cli_cmd = [cli_bin, fp, "-o", out_fp]
+                            else:
+                                cli_cmd = [cli_bin, fp, "-o", tmp_d]
+                            res = subprocess.run(
+                                cli_cmd,
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=_scale_timeout(10),
+                            )
+                            cand_files = [
+                                os.path.join(tmp_d, cf)
+                                for cf in os.listdir(tmp_d)
+                                if cf.endswith(".js") and os.path.getsize(os.path.join(tmp_d, cf)) > 0
+                            ]
+                            if res.returncode == 0 and cand_files:
+                                with open(cand_files[0], "r", encoding="utf-8", errors="replace") as cfh:
+                                    ext_clean = cfh.read()
+                                if ext_clean.strip():
+                                    with open(fp, "w", encoding="utf-8") as wf:
+                                        wf.write(ext_clean)
+                                    external_tool = cli_name
+                                    deobf_files += 1
+                                    continue
                     except Exception:
                         pass
                 try:
@@ -300,6 +429,8 @@ def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfus
                 except Exception:
                     continue
 
+    sink_report = scan_miniapp_sinks(raw_dir)
+
     return {
         "ok": True,
         "package": pkg_abs,
@@ -311,6 +442,8 @@ def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfus
         "deobfuscation_stats": total_transforms,
         "ast_backend": ast_backend,
         "external_tool": external_tool,
+        "offensive_sinks": sink_report["sinks"],
+        "sink_summary": sink_report["summary"],
     }
 
 

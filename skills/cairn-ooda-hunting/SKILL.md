@@ -2,6 +2,7 @@
 name: cairn-ooda-hunting
 description: Cairn 级自主持续 0-Day 挖掘工作流：基于 OODA（Observe-Orient-Decide-Act）持续变异循环，挖掘未知逻辑缺陷、未授权状态越界、内存/解析异常与全攻击链突破。
 tags:
+  cwe: [CWE-284, CWE-639, CWE-841, CWE-20, CWE-119]
   attack: [T1190, T1203, T1212]
   class: [0day, ooda, mutation-fuzz, logic-flaws, exploit-chain]
 ---

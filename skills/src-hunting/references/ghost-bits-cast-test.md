@@ -156,12 +156,9 @@ candidates = [ghost(0x2E, k) for k in range(1, 256)]
 # 阮(U+962E), Ⱦ?-prefixed-..., etc.
 ```
 
-```yak
-// Yaklang (for poc.HTTP / fuzz)
-func ghost(targetByte, k) {
-    return string(rune(((k & 0xFF) << 8) | (targetByte & 0xFF)))
-}
-ghostJ = ghost(0x6A, 0x96)   // returns "陪"
+```text
+# 配合 ARTEX listener_start / oast_token 或 intruder 生成变体载荷后直接重放验证
+# 例：在 OOB 载荷中插入 ${OAST_DOMAIN}，再通过 listener_sessions 检索回连
 ```
 
 Selection guidance:
@@ -397,8 +394,8 @@ hacker@evil.com瘍瘊Subject: Password reset code瘍瘊To: target@victim.com瘍�
 | SMTP server            | five separate header lines + body, fully spoofed |
 
 Real impact pattern: Jira-style (CVE-2025-57733) password-reset hijacking,
-Confluence domain allowlist bypass — pair with
-非邮件 CRLF 现场按协议打（`crlf-injection-test.md` 已收成一行）。
+Confluence domain allowlist bypass — pair with protocol-level CRLF injection
+(see [crlf-injection-test.md](crlf-injection-test.md)).
 
 ### 5.7 Apache HttpClient `<= 4.5.9` — request smuggling (Family A)
 

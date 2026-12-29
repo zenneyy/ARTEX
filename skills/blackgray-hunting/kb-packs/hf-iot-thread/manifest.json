@@ -2,12 +2,12 @@
   "id": "hf-iot-thread",
   "name": "HF · IoT Thread/Matter 专项（draft）",
   "version": "1.0.0",
-  "schema": 1,
+  "schema": 2,
   "license": "Apache-2.0（上游数据集 Vyber07/cyber-security）；条目为派生抽取",
   "review_status": "draft",
   "sources": [
     "https://huggingface.co/datasets/Vyber07/cyber-security"
   ],
   "entry_count": 6,
-  "sha256": "b7fe169bba1df34d64eca0d5b8262384c172a15d98f8ac0aeda769f5040929c3"
+  "sha256": "5a2a3103f417b66e0c4de483674c2ce3284fd3889223561ff63ea6e790f31319"
 }

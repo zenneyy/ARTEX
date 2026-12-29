@@ -15,8 +15,18 @@ import argparse
 from pathlib import Path
 
 
+def _resolve_sym_limit(default_limit: int = 120) -> int:
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    if not raw:
+        return max(0, int(default_limit))
+    try:
+        return max(0, int(raw))
+    except Exception:
+        return max(0, int(default_limit))
+
+
 def inspect_binary_metadata(binary_path: str) -> dict:
-    """Parse ELF/PE sections, arch, security mitigations, and dynamic imports using pyelftools/pefile."""
+    """Parse ELF/PE sections, entry point, arch, security mitigations, and dynamic imports/exports."""
     meta = {
         "format": "unknown",
         "arch": "x86_64",
@@ -32,14 +42,18 @@ def inspect_binary_metadata(binary_path: str) -> dict:
     except Exception:
         return meta
 
+    sym_limit = _resolve_sym_limit(120)
+
     if raw[:4] == b"\x7fELF":
         meta["format"] = "ELF"
+        parsed_elf = False
         try:
             from elftools.elf.elffile import ELFFile
             elf = ELFFile(io.BytesIO(raw))
             em = str(elf.header.get("e_machine", "")).upper()
             meta["bits"] = elf.elfclass
             meta["endian"] = "little" if elf.little_endian else "big"
+            meta["entry_point"] = hex(int(elf.header.get("e_entry", 0)))
             if "386" in em:
                 meta["arch"] = "x86"
             elif "AARCH64" in em:
@@ -58,6 +72,8 @@ def inspect_binary_metadata(binary_path: str) -> dict:
                     meta["mitigations"]["nx"] = True
                 elif st == "PT_GNU_RELRO":
                     has_relro = True
+            seen_imports = set()
+            seen_exports = set()
             for sec in elf.iter_sections():
                 sh_flags = int(sec.header.get("sh_flags", 0))
                 if sh_flags & 0x4:  # SHF_EXECINSTR
@@ -73,17 +89,68 @@ def inspect_binary_metadata(binary_path: str) -> dict:
                             has_bind_now = True
                 if sec.name in (".dynsym", ".symtab"):
                     for sym in sec.iter_symbols():
-                        if sym.name:
-                            if "__stack_chk_fail" in sym.name:
-                                meta["mitigations"]["canary"] = True
-                            if sym.entry.st_shndx == "SHN_UNDEF" and len(meta["imports"]) < 120:
+                        if not sym.name:
+                            continue
+                        if "__stack_chk_fail" in sym.name:
+                            meta["mitigations"]["canary"] = True
+                        if sym.entry.st_shndx == "SHN_UNDEF":
+                            if sym.name not in seen_imports and (sym_limit == 0 or len(meta["imports"]) < sym_limit):
+                                seen_imports.add(sym.name)
                                 meta["imports"].append(sym.name)
-                            elif sym.entry.st_info.bind == "STB_GLOBAL" and len(meta["exports"]) < 120:
+                        elif str(sym.entry.st_info.bind) in ("STB_GLOBAL", "STB_WEAK"):
+                            if sym.name not in seen_exports and (sym_limit == 0 or len(meta["exports"]) < sym_limit):
+                                seen_exports.add(sym.name)
                                 meta["exports"].append(sym.name)
             if has_relro:
                 meta["mitigations"]["relro"] = "full" if has_bind_now else "partial"
+            parsed_elf = True
         except Exception:
             pass
+        if not parsed_elf and len(raw) >= 52:
+            try:
+                import struct
+                ei_class = raw[4]
+                endian = "big" if raw[5] == 2 else "little"
+                ech = ">" if endian == "big" else "<"
+                meta["bits"] = 64 if ei_class == 2 else 32
+                meta["endian"] = endian
+                e_type, e_machine = struct.unpack_from(ech + "HH", raw, 16)
+                meta["mitigations"]["pie"] = (e_type == 3)
+                if e_machine == 0x03:
+                    meta["arch"] = "x86"
+                elif e_machine == 0xB7:
+                    meta["arch"] = "arm64"
+                elif e_machine == 0x28:
+                    meta["arch"] = "arm"
+                elif e_machine == 0x08:
+                    meta["arch"] = "mips"
+                else:
+                    meta["arch"] = "x86_64"
+                if ei_class == 2 and len(raw) >= 64:
+                    e_entry = struct.unpack_from(ech + "Q", raw, 24)[0]
+                    e_shoff = struct.unpack_from(ech + "Q", raw, 40)[0]
+                    e_shentsize, e_shnum = struct.unpack_from(ech + "HH", raw, 58)
+                else:
+                    e_entry = struct.unpack_from(ech + "I", raw, 24)[0]
+                    e_shoff = struct.unpack_from(ech + "I", raw, 32)[0]
+                    e_shentsize, e_shnum = struct.unpack_from(ech + "HH", raw, 46)
+                meta["entry_point"] = hex(e_entry)
+                if e_shoff and e_shentsize and e_shoff + e_shnum * e_shentsize <= len(raw):
+                    for i in range(e_shnum):
+                        sh = e_shoff + i * e_shentsize
+                        if ei_class == 2:
+                            sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from(ech + "QQQQ", raw, sh + 8)
+                        else:
+                            sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from(ech + "IIII", raw, sh + 8)
+                        if sh_flags & 0x4:
+                            meta["exec_sections"].append({
+                                "name": f"sec_{i}",
+                                "vaddr": sh_addr,
+                                "offset": sh_offset,
+                                "size": sh_size,
+                            })
+            except Exception:
+                pass
     elif raw[:2] == b"MZ":
         meta["format"] = "PE"
         parsed_pe = False
@@ -115,6 +182,22 @@ def inspect_binary_metadata(binary_path: str) -> dict:
                         "offset": int(sec.PointerToRawData),
                         "size": int(sec.SizeOfRawData),
                     })
+            if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
+                for entry in pe.DIRECTORY_ENTRY_IMPORT:
+                    dll_name = entry.dll.decode("utf-8", "replace") if entry.dll else ""
+                    for imp in entry.imports:
+                        if sym_limit > 0 and len(meta["imports"]) >= sym_limit:
+                            break
+                        imp_name = imp.name.decode("utf-8", "replace") if imp.name else f"ord#{imp.ordinal}"
+                        meta["imports"].append(f"{dll_name}!{imp_name}" if dll_name else imp_name)
+                    if sym_limit > 0 and len(meta["imports"]) >= sym_limit:
+                        break
+            if hasattr(pe, "DIRECTORY_ENTRY_EXPORT") and getattr(pe.DIRECTORY_ENTRY_EXPORT, "symbols", None):
+                for exp in pe.DIRECTORY_ENTRY_EXPORT.symbols:
+                    if sym_limit > 0 and len(meta["exports"]) >= sym_limit:
+                        break
+                    exp_name = exp.name.decode("utf-8", "replace") if exp.name else f"ord#{exp.ordinal}"
+                    meta["exports"].append(exp_name)
             parsed_pe = True
         except Exception:
             pass
@@ -205,10 +288,12 @@ def disassemble_with_capstone(binary_path: str, target_addr: int, window: int = 
 
     # Map virtual address -> file offset (supporting PIE runtime VA rebasing via section offsets)
     offset = None
+    sec_bounds = (0, len(data))
     for sec in meta["exec_sections"]:
         va, off, sz = sec["vaddr"], sec["offset"], sec["size"]
         if va <= target_addr < va + sz:
             offset = off + (target_addr - va)
+            sec_bounds = (max(0, off), min(len(data), off + sz))
             break
     if offset is None and meta["mitigations"].get("pie") and meta["exec_sections"]:
         for runtime_base in (0x555555554000, 0x7ff600000000, 0x400000):
@@ -218,6 +303,7 @@ def disassemble_with_capstone(binary_path: str, target_addr: int, window: int = 
                     va, off, sz = sec["vaddr"], sec["offset"], sec["size"]
                     if va <= rel_va < va + sz:
                         offset = off + (rel_va - va)
+                        sec_bounds = (max(0, off), min(len(data), off + sz))
                         break
                 if offset is not None:
                     break
@@ -229,12 +315,40 @@ def disassemble_with_capstone(binary_path: str, target_addr: int, window: int = 
                     offset = target_addr - base
                     break
 
-    start_offset = max(0, offset - (window * 4))
-    chunk_len = min(len(data) - start_offset, window * 12)
-    chunk = data[start_offset:start_offset + chunk_len]
+    sec_lo, sec_hi = sec_bounds
+    offset = max(sec_lo, min(offset, max(sec_lo, sec_hi - 1)))
+    fwd_end = min(sec_hi, offset + max(16, window * 15))
+    selected_insns = None
+
+    if arch in ("arm64", "mips") or (arch == "arm" and not (target_addr & 1)):
+        start_offset = max(sec_lo, offset - (window * 4))
+        start_offset = offset - ((offset - start_offset) & ~3)
+        chunk = data[start_offset:fwd_end]
+        current_addr = target_addr - (offset - start_offset)
+        selected_insns = list(md.disasm(chunk, current_addr))
+    else:
+        # Variable-length x86/x86_64/Thumb: find start alignment whose stream lands directly on target_addr
+        ideal_back = window * 5
+        anchor_lo = max(sec_lo, offset - ideal_back)
+        for slide in range(0, min(16, offset - anchor_lo + 1)):
+            cand_start = anchor_lo + slide
+            chunk = data[cand_start:fwd_end]
+            cand_addr = target_addr - (offset - cand_start)
+            stream = list(md.disasm(chunk, cand_addr))
+            if any(i.address == target_addr for i in stream):
+                selected_insns = stream
+                break
+        if selected_insns is None:
+            chunk = data[offset:fwd_end]
+            selected_insns = list(md.disasm(chunk, target_addr))
+
+    target_idx = next((idx for idx, i in enumerate(selected_insns) if i.address == target_addr), None)
+    if target_idx is not None:
+        lo_idx = max(0, target_idx - window)
+        hi_idx = min(len(selected_insns), target_idx + window + 1)
+        selected_insns = selected_insns[lo_idx:hi_idx]
 
     instructions = []
-    current_addr = target_addr - (offset - start_offset)
 
     cs_ac_write = getattr(capstone, "CS_AC_WRITE", 2)
     cs_ac_read = getattr(capstone, "CS_AC_READ", 1)
@@ -243,7 +357,7 @@ def disassemble_with_capstone(binary_path: str, target_addr: int, window: int = 
     cs_grp_ret = getattr(capstone, "CS_GRP_RET", 3)
     cs_grp_branch_rel = getattr(capstone, "CS_GRP_BRANCH_RELATIVE", 7)
 
-    for insn in md.disasm(chunk, current_addr):
+    for insn in selected_insns:
         is_target = (insn.address == target_addr)
         mnemonic = insn.mnemonic.lower()
         groups = set(getattr(insn, "groups", []) or [])
@@ -399,13 +513,25 @@ def main():
 
     args = parser.parse_args()
 
+    if not os.path.isfile(args.binary):
+        print(json.dumps({
+            "status": "error",
+            "binary": args.binary,
+            "error": f"Target binary not found: {args.binary}",
+        }, indent=2))
+        sys.exit(1)
+
     meta = inspect_binary_metadata(args.binary)
     if args.address:
-        target_addr = int(args.address, 16) if args.address.startswith("0x") else int(args.address)
+        try:
+            target_addr = int(args.address, 16) if args.address.lower().startswith("0x") else int(args.address)
+        except ValueError as exc:
+            print(json.dumps({"status": "error", "binary": args.binary, "error": f"Invalid --address: {exc}"}, indent=2))
+            sys.exit(2)
     else:
         entry_raw = meta.get("entry_point", "0x0")
         try:
-            target_addr = int(entry_raw, 16) if isinstance(entry_raw, str) and entry_raw.startswith("0x") else int(entry_raw or 0)
+            target_addr = int(entry_raw, 16) if isinstance(entry_raw, str) and entry_raw.lower().startswith("0x") else int(entry_raw or 0)
         except Exception:
             target_addr = 0
     try:
@@ -432,7 +558,9 @@ def main():
     }
 
     if args.out_json:
-        with open(args.out_json, "w", encoding="utf-8") as f:
+        out_p = os.path.abspath(args.out_json)
+        os.makedirs(os.path.dirname(out_p), exist_ok=True)
+        with open(out_p, "w", encoding="utf-8") as f:
             json.dump(result, f, indent=2)
 
     print(json.dumps(result, indent=2))

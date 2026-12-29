@@ -49,6 +49,10 @@ try:
                 _lang_obj = tree_sitter.Language(_lfn())
                 _p = tree_sitter.Parser(_lang_obj)
                 _TS_PARSERS[_l] = _p
+                if _l == "typescript":
+                    _tsx_fn = getattr(_m, "language_tsx", None)
+                    if _tsx_fn is not None:
+                        _TS_PARSERS["tsx"] = tree_sitter.Parser(tree_sitter.Language(_tsx_fn()))
             except Exception:
                 pass
 except ImportError:
@@ -112,7 +116,75 @@ LANGUAGE_EXTENSIONS = {
 
 def detect_language(file_path: str) -> str:
     ext = os.path.splitext(file_path)[1].lower()
+    if ext == ".tsx" and "tsx" in _TS_PARSERS:
+        return "tsx"
     return LANGUAGE_EXTENSIONS.get(ext, "unknown")
+
+
+def _split_top_level_args(args_str: str) -> list:
+    """Splits comma-separated arguments while respecting (), [], {}, and string literals."""
+    args = []
+    cur = []
+    depth = 0
+    in_quote = ""
+    i = 0
+    while i < len(args_str):
+        ch = args_str[i]
+        if in_quote:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < len(args_str):
+                i += 1
+                cur.append(args_str[i])
+            elif ch == in_quote:
+                in_quote = ""
+        elif ch in ('"', "'", "`"):
+            in_quote = ch
+            cur.append(ch)
+        elif ch in ("(", "[", "{"):
+            depth += 1
+            cur.append(ch)
+        elif ch in (")", "]", "}"):
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            tok = "".join(cur).strip()
+            if tok:
+                args.append(tok)
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def _extract_balanced_parens(text: str, open_idx: int) -> str:
+    """Extracts substring inside balanced (...) starting at open_idx."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "(":
+        return ""
+    depth = 0
+    in_quote = ""
+    i = open_idx
+    while i < len(text):
+        ch = text[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < len(text):
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = ""
+        elif ch in ('"', "'", "`"):
+            in_quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1:i]
+        i += 1
+    return text[open_idx + 1:]
 
 def find_matching_brace(code: str, open_idx: int) -> int:
     """Brace matcher that ignores braces inside string/char/backtick literals."""
@@ -232,6 +304,8 @@ class SemanticASTParser:
     def _parse_with_tree_sitter(self, code: str):
         """Parse source via native tree_sitter parser bindings when installed."""
         ts_parser = _TS_PARSERS.get(self.language)
+        if ts_parser is None and self.language == "tsx":
+            ts_parser = _TS_PARSERS.get("typescript")
         if ts_parser is None:
             return None
         try:
@@ -271,6 +345,19 @@ class SemanticASTParser:
                         return sub_name
                 if ch.type == "qualified_identifier":
                     return node_text(ch).split("::")[-1].strip()
+            # Resolve arrow/anonymous function name from parent variable_declarator / pair / assignment
+            parent = getattr(fn_node, "parent", None)
+            if parent is not None:
+                if parent.type in ("variable_declarator", "pair", "assignment_expression", "public_field_definition"):
+                    for ch in parent.children:
+                        if ch == fn_node:
+                            break
+                        if ch.type in ("identifier", "property_identifier", "string", "member_expression"):
+                            raw_n = node_text(ch).strip().strip("\"'")
+                            if raw_n:
+                                return raw_n.split(".")[-1]
+            if fn_node.type == "arrow_function":
+                return f"arrow_L{fn_node.start_point[0] + 1}"
             return ""
 
         def extract_params(fn_node):
@@ -310,6 +397,8 @@ class SemanticASTParser:
 
             def walk_body(node):
                 nonlocal complexity
+                if node != fn_node and node.type in FUNC_NODE_TYPES:
+                    return
                 nt = node.type
                 ln = node.start_point[0] + 1
                 if nt in BRANCH_NODE_TYPES:
@@ -321,7 +410,7 @@ class SemanticASTParser:
                     callee_short = callee.split("->")[-1].split(".")[-1].split("::")[-1]
                     if callee and callee_short not in ("if", "while", "for", "switch", "return", "sizeof", "typeof"):
                         args_part = raw_c[raw_c.find("(") + 1:raw_c.rfind(")")] if "(" in raw_c and ")" in raw_c else ""
-                        args = [a.strip() for a in args_part.split(",") if a.strip()]
+                        args = _split_top_level_args(args_part)
                         is_sink = callee in CRITICAL_SINKS or callee_short in CRITICAL_SINKS
                         sclass = CRITICAL_SINKS.get(callee) or CRITICAL_SINKS.get(callee_short, "")
                         calls.append({
@@ -372,7 +461,6 @@ class SemanticASTParser:
         def collect(node):
             if node.type in FUNC_NODE_TYPES:
                 walk_fn(node)
-                return
             for ch in node.children:
                 collect(ch)
 
@@ -422,10 +510,10 @@ class SemanticASTParser:
         functions = []
         pattern = re.compile(
             r'(?P<mods>(?:(?:public|protected|private|static|final|abstract|synchronized|native)\s+)*)'
-            r'(?P<ret>[a-zA-Z0-9_<>[\]]+)\s+'
+            r'(?P<ret>[a-zA-Z_?][a-zA-Z0-9_.<>\[\],\s?]*?)\s+'
             r'(?P<name>[a-zA-Z_][a-zA-Z0-9_]*)\s*'
             r'\((?P<params>[^)]*)\)\s*'
-            r'(?:throws\s+[a-zA-Z0-9_,\s]+)?\s*\{',
+            r'(?:throws\s+[a-zA-Z0-9_.,\s]+)?\s*\{',
             re.MULTILINE
         )
 
@@ -679,8 +767,8 @@ class SemanticASTParser:
         call_re = re.compile(r'\b(?P<callee>[a-zA-Z_][a-zA-Z0-9_.:]*)\s*\((?P<args>[^;{}]*)\)')
         # Pointer arithmetic: ptr + idx, ptr - idx, *(p++), *p, p->member
         ptr_arith_re = re.compile(r'(?:\*\s*\([a-zA-Z_][a-zA-Z0-9_]*\s*[\+\-]\s*[^)]+\)|\b[a-zA-Z_][a-zA-Z0-9_]*\s*[\+\-]=\s*[a-zA-Z0-9_]+|\b[a-zA-Z_][a-zA-Z0-9_]*\s*[\+\-]\s*[a-zA-Z0-9_]+|\b[a-zA-Z_][a-zA-Z0-9_]*\[[^\]]+\])')
-        # Branch detection
-        branch_re = re.compile(r'\b(?P<type>if|while|for|switch|elif)\s*\((?P<cond>[^)]*)\)|\bfor\s+.*\bin\b')
+        # Branch detection (balanced parens to support nested calls like `if ((a = f(x)) != NULL)`)
+        branch_re = re.compile(r'\b(?P<type>if|while|for|switch|elif)\s*\(|\bfor\s+.*\bin\b')
         # Assignment detection: var = expr
         assign_re = re.compile(
             r'^\s*(?:(?:const|static|auto|var|let|struct)\s+)?'
@@ -699,12 +787,13 @@ class SemanticASTParser:
             b_match = branch_re.search(stripped)
             if b_match:
                 cyclomatic_complexity += 1
-                b_type = b_match.group('type') if 'type' in b_match.groupdict() else "for"
-                b_cond = b_match.group('cond') if 'cond' in b_match.groupdict() and b_match.group('cond') else stripped
+                b_type = b_match.group('type') if b_match.groupdict().get('type') else "for"
+                paren_pos = stripped.find("(", b_match.start())
+                b_cond = _extract_balanced_parens(stripped, paren_pos) if paren_pos >= 0 else stripped
                 branches.append({
                     "line": abs_line,
                     "type": b_type,
-                    "condition": b_cond.strip()
+                    "condition": (b_cond or stripped).strip()
                 })
             # Count logical AND/OR inside conditions
             cyclomatic_complexity += stripped.count('&&') + stripped.count('||')
@@ -714,8 +803,9 @@ class SemanticASTParser:
                 callee = c_match.group('callee')
                 if callee in ["if", "while", "for", "switch", "return", "sizeof", "typeof"]:
                     continue
-                args_str = c_match.group('args').strip()
-                args = [a.strip() for a in args_str.split(',') if a.strip()]
+                paren_idx = stripped.find("(", c_match.start())
+                args_str = _extract_balanced_parens(stripped, paren_idx).strip()
+                args = _split_top_level_args(args_str)
                 short_callee = callee.split(".")[-1].split("::")[-1]
                 is_sink = callee in CRITICAL_SINKS or short_callee in CRITICAL_SINKS
                 sink_class = CRITICAL_SINKS.get(callee) or CRITICAL_SINKS.get(short_callee, "")
@@ -724,7 +814,7 @@ class SemanticASTParser:
                     "callee": callee,
                     "line": abs_line,
                     "args": args,
-                    "raw_call": c_match.group(0),
+                    "raw_call": f"{callee}({args_str})",
                     "is_critical_sink": is_sink,
                     "sink_class": sink_class
                 })
@@ -740,23 +830,50 @@ class SemanticASTParser:
                         "type": op_type
                     })
 
-            # 4. Assignments & def-use tracking (multi-statement split on same line)
-            for stmt_part in re.split(r';(?=(?:[^"\']*["\'][^"\']*["\'])*[^"\']*$)', stripped):
-                stmt_s = stmt_part.strip()
-                if not stmt_s:
-                    continue
-                a_match = assign_re.search(stmt_s)
-                if a_match:
-                    raw_tgt = a_match.group('var').strip()
-                    root_ids = re.findall(r'[a-zA-Z_][a-zA-Z0-9_]*', raw_tgt)
-                    root_var = root_ids[0] if root_ids else raw_tgt
-                    assignments.append({
-                        "line": abs_line,
-                        "target": root_var,
-                        "raw_target": raw_tgt,
-                        "is_compound": a_match.group('op') not in ("=", ":="),
-                        "expr": a_match.group('expr').strip()
-                    })
+            # 4. Assignments & def-use tracking (split statements outside parens/quotes so `for (int i=0; ...)` stays intact)
+            if not re.match(r"^\s*for\s*\(", stripped):
+                stmt_parts = []
+                cur_s = []
+                p_dep = 0
+                in_q = ""
+                for ch_s in stripped:
+                    if in_q:
+                        cur_s.append(ch_s)
+                        if ch_s == in_q:
+                            in_q = ""
+                    elif ch_s in ('"', "'"):
+                        in_q = ch_s
+                        cur_s.append(ch_s)
+                    elif ch_s == "(":
+                        p_dep += 1
+                        cur_s.append(ch_s)
+                    elif ch_s == ")":
+                        p_dep = max(0, p_dep - 1)
+                        cur_s.append(ch_s)
+                    elif ch_s == ";" and p_dep == 0:
+                        stmt_parts.append("".join(cur_s))
+                        cur_s = []
+                    else:
+                        cur_s.append(ch_s)
+                if cur_s:
+                    stmt_parts.append("".join(cur_s))
+
+                for stmt_part in stmt_parts:
+                    stmt_s = stmt_part.strip()
+                    if not stmt_s:
+                        continue
+                    a_match = assign_re.search(stmt_s)
+                    if a_match:
+                        raw_tgt = a_match.group('var').strip()
+                        root_ids = re.findall(r'[a-zA-Z_][a-zA-Z0-9_]*', raw_tgt)
+                        root_var = root_ids[0] if root_ids else raw_tgt
+                        assignments.append({
+                            "line": abs_line,
+                            "target": root_var,
+                            "raw_target": raw_tgt,
+                            "is_compound": a_match.group('op') not in ("=", ":="),
+                            "expr": a_match.group('expr').strip()
+                        })
 
         is_entrypoint = name in ["main", "LLVMFuzzerTestOneInput", "fuzzerTestOneInput"] or name.startswith("Test")
         uid = f"{self.file_path}::::{name}:{start_line}"

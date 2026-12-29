@@ -1,6 +1,6 @@
 ---
 name: rea-app-behavior-analysis
-description: 需要观察目标 App 的运行时行为时使用——进程/文件/网络/调用行为、动态 Hook 与插桩、Android/iOS App 运行观察、Electron/浏览器 JS 运行行为、桌面端进程行为，以及「静态结论」与「运行事实」的对照验证。覆盖 frida/objection 动态插桩、流量捕获（平台 traffic/mitmproxy）、进程与系统调用观察（strace/gdb）、浏览器与 Electron 运行时观察（playwright-cli/--inspect）。静态解释不了的问题（真分支、密钥运行值、域名真实调用）必须走本技能拿运行事实，不猜。
+description: "需要观察目标 App 的运行时行为时使用——进程/文件/网络/调用行为、动态 Hook 与插桩、Android/iOS App 运行观察、Electron/浏览器 JS 运行行为、桌面端进程行为，以及「静态结论」与「运行事实」的对照验证。覆盖 frida/objection 动态插桩、流量捕获（平台 traffic/mitmproxy）、进程与系统调用观察（strace/gdb）、浏览器与 Electron 运行时观察（web_crawl_spa / playwright-cli / --inspect）。静态解释不了的问题（真分支、密钥运行值、域名真实调用）必须走本技能拿运行事实，不猜。"
 tags:
   cwe: [CWE-321, CWE-312, CWE-295, CWE-798]
   attack: [T1059, T1120, T1518, T1409]
@@ -80,8 +80,8 @@ Java.perform(function () {
 });
 ```
 
-- **证书/root 校验**：只对自有测试包做 hook 绕过（frida 脚本或 objection `ssl pinning`），
-  目的是「能读到流量」的最小证明，不用于第三方生产。
+- **证书/root 校验**：在 `task_scope` 授权范围内按需做 hook 绕过（frida 脚本或 objection `ssl pinning`，亦可用 `mobile_frida_hook` / `mobile_dynamic_crawl_and_fuzz`），
+  目的是读取授权流量并验证接口/漏洞影响，不得用于非授权破坏或分发。
 - **无设备**：回到静态 + 流量模拟（`binary-mobile-reversing` 的替代路径），明确写
   「动态行为未确认，需设备」。
 
@@ -95,7 +95,7 @@ frida -f ./target -l hook.js                             # 原生函数 hook（�
 
 ### 4. 浏览器 / Electron
 
-- SPA/登录态场景：`playwright-cli`（平台已装）做点击/导航/输入回放，配合平台流量
+- SPA/登录态场景：优先使用 ARTEX 原生浏览器工具（`web_crawl_spa`、`web_crawl_state_graph`、`request_human_browser_clearance`）或 `playwright-cli` 做点击/导航/输入回放，配合平台流量
   捕获拿行为 + 接口两路证据；
 - Electron：`--inspect` 或 CDP 读主进程 JS 行为；js_audit 拿静态面，运行行为用本链
   路确认（如 preload 里 IPC 是否真被调用）；
@@ -124,7 +124,14 @@ frida -f ./target -l hook.js                             # 原生函数 hook（�
 | frida 插桩（bridge/android） | Bash `frida`/`objection`（宿主环境，apk-reverse 自带脚本复用） | 直接映射 |
 | mitmproxy 流量（bridge/mitmproxy） | 平台 traffic 捕获 / mitmproxy 宿主 | 直接映射，平台优先 |
 | 进程捕获（bridge/process） | `strace`/`gdb`/`frida attach` | 直接映射 |
-| 浏览器场景回放（capture_browser_scenario） | `playwright-cli` skill | 直接映射 |
-| Electron 运行观察（list_electron_targets） | `--inspect` + CDP + js_audit | 直接映射 |
+| 浏览器场景回放（`web_crawl_spa` / `capture_browser_scenario`） | `web_crawl_spa` / `web_crawl_state_graph` / `playwright-cli` skill | 平台工具优先，`playwright-cli` 补充 |
+| Electron 运行观察（`list_electron_targets`） | `--inspect` + CDP + `js_audit` | 直接映射 |
 | pwndbg/pwntools（bridge） | 宿主 gdb/pwntools，`rea-vuln-verification` 引用 | 复用宿主 |
-| AgentEnv 环境打包（environments/desktop-build） | 不搬（rea 独有产品形态，平台无对应概念） | 不搬，见 docs |
+| AgentEnv 环境打包（environments/desktop-build） | 不搬（rea 独有产品形态，平台无对应概念） | 不搬 |
+
+## 参考索引
+
+- [`references/runtime-observation.zh.md`](references/runtime-observation.zh.md)：运行时观察中文速查（Frida / 进程捕获 / 浏览器与 Electron / 静态↔动态对照）
+- [`references/upstream/runtime-observation.md`](references/upstream/runtime-observation.md)：上游运行时观察原文镜像
+- [`references/upstream/android-applications.md`](references/upstream/android-applications.md)：上游 Android 静态/JNI/JADX 观察原文镜像（平台工具映射见 `apk-reverse`）
+- [`references/upstream/javascript-applications.md`](references/upstream/javascript-applications.md)：上游 JS / Electron / ASAR 分析原文镜像（平台工具映射见 `js_audit_*` 与 `web_crawl_spa`）

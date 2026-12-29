@@ -1,8 +1,10 @@
 ---
-name: scopesentry-mcp
+name: scopesentry
 description: 通过 ScopeSentry MCP 管理安全扫描平台（项目、任务、模板、资产、节点）。在用户提到 ScopeSentry、MCP、API Key、扫描任务、资产查询时使用。
 mcps: ScopeSentry
 tags:
+  cwe: [CWE-200, CWE-1188]
+  attack: [T1595, T1590]
   class: [platform-integration, helper]
 ---
 
@@ -23,15 +25,15 @@ tags:
 2. 进入 **API Key** 管理页创建密钥（或通过管理员提供的接口创建）
 3. 保存返回的 `ssk_...` 字符串（**仅显示一次**）
 
-### 1.3 配置 Cursor MCP
+### 1.3 ARTEX MCP 接入配置
 
-Cursor → Settings → MCP → 添加服务器：
+在 ARTEX MCP 管理页配置 ScopeSentry 服务（`ARTEX_SCOPESENTRY_MCP_URL`，例如 `http://<你的主机>:<端口>/mcp`），并通过请求头传入 API Key：
 
 ```json
 {
   "mcpServers": {
     "scopesentry": {
-      "url": "http://<你的主机>:8082/mcp",
+      "url": "http://<你的主机>:<ScopeSentry_MCP_端口>/mcp",
       "headers": {
         "X-API-Key": "ssk_你的密钥"
       }
@@ -42,7 +44,7 @@ Cursor → Settings → MCP → 添加服务器：
 
 也可使用：`Authorization: Bearer ssk_你的密钥`
 
-配置完成后重启 MCP 或重载 Cursor，确认工具列表中出现 `list_projects`、`list_assets` 等。
+在 ARTEX 中激活 `ScopeSentry` MCP 后，工具列表中会出现 `list_projects`、`list_assets` 等工具。
 
 ---
 

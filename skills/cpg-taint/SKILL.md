@@ -2,6 +2,8 @@
 name: cpg-taint
 description: Whole-Program Static Code Property Graph (CPG) construction, interprocedural call-graph resolution, semantic AST slicing, and source-to-sink taint reachability analysis.
 tags:
+  cwe: [CWE-89, CWE-78, CWE-120, CWE-787, CWE-416, CWE-134]
+  attack: [T1190, T1203]
   class: [cpg, static-analysis, taint, call-graph, ast]
 ---
 

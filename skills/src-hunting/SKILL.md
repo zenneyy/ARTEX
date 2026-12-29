@@ -1,6 +1,6 @@
 ---
 name: src-hunting
-description: SRC 漏洞挖掘方法论库（MCP/知识库增强）。当任务涉及 SRC/众测、挖某集团/品牌/域名、找漏洞、越权/注入/逻辑漏洞、JS 逆向找接口、WAF 绕过、写漏洞报告、白盒审计时调用；也适用于「帮我测一下这个站」「这个平台有没有漏洞」。加载后按索引按需打开 references/ 与 rules/ 中的专题文件，不要通读。
+description: "SRC 漏洞挖掘方法论库（MCP/知识库增强）。当任务涉及 SRC/众测、挖某集团/品牌/域名、找漏洞、越权/注入/逻辑漏洞、JS 逆向找接口、WAF 绕过、写漏洞报告、白盒审计时调用；加载后按索引按需打开 references/ 与 rules/ 中的专题文件。"
 tags:
   cwe: [CWE-639, CWE-862, CWE-89, CWE-79, CWE-918, CWE-434, CWE-502, CWE-22, CWE-287]
   attack: [T1190, T1595, T1059, T1078]
@@ -9,13 +9,13 @@ tags:
 
 # SRC 漏洞挖掘方法论库（适配版）
 
-本技能是 SRC/众测场景的**知识库入口**：`references/`（48 篇专题测试方法）与 `rules/`（11 篇流程/价值/报告规则）随技能分发，按需用 Read/Bash 打开，**禁止通读**。
+本技能是 SRC/众测场景的**知识库入口**：`references/`（47 篇专题测试方法 + 1 篇 `README.md` 索引，共 48 个文件）与 `rules/`（11 篇流程/价值/报告规则）随技能分发，按需打开对应专题，避免全库盲目通读。
 
 ## 与本平台的衔接（先读这段）
 
 | 场景 | 用平台能力 |
 |---|---|
-| 资产测绘/FOFA | MCP 预设「FOFA 资产测绘」（`uv --directory mcp-servers/fofa run python fofa.py`）。工具：`get_alerts_onefox`（社区通道，优先）/ `get_alerts`（官方三账号轮换）；密钥填 `.env` 的 `FOFA_EMAIL/FOFA_KEY` 或 `ONEFOX_PASSWORD`。也可用平台 `attack-surface-recon` skill |
+| 资产测绘/FOFA | MCP 预设「FOFA 资产测绘」（`uv --directory mcp-servers/fofa run python fofa.py`）。工具：`get_alerts_onefox`（社区通道，优先）/ `get_alerts`（官方通道）；密钥通过 `.env` / 平台配置注入。也可用平台 `attack-surface-recon` skill |
 | 批量探活 | `http_probe`（一行一个 URL，输出 JSON） |
 | 事实/结论落库 | `record_fact`（含请求/响应关键行）；负结果也落 |
 | 漏洞上报 | `report_finding`（critical/high 必须有机械验证凭据，见 `pentest-verification`） |
@@ -38,14 +38,14 @@ tags:
 6. **确认即落库**：中危以上立即 `report_finding` + 证据；中危升链按 `references/` 对应专题继续。
 7. **WAF 拦了再开绕过**：`references/waf-bypass.md`，换编码/换位置，不反复硬怼。
 
-## 安全红线（SRC 场景，覆盖本库内相反表述）
+## 授权边界与隐蔽节奏（受 RoE / `ProgramProfile` / `ARTEX_STEALTH_MODE` 约束）
 
-- 最小伤害验证：越权优先读/列表差分；写操作只动自己刚建的对象。
-- **禁止登出/注销/吊销**用户会话；改密/改绑一旦验证立即改回。
-- 不批量拉取用户数据；不制造真资损；不做拒绝服务。
-- CORS 类问题上报价值低，**SRC 场景不主动挖**（保留 `references/cors-test.md` 仅作知识参考）。
-- `references/llm-security-test.md` 是越狱/安全测试教材，**不要**用它去测普通业务；AI 应用测法用平台 `ai-llm-app-attack` skill。
-- 未授权范围外的资产只做归属核实记录，不测试。
+- **验证尺度由 RoE / `ProgramProfile` 决定**：默认采用最小伤害验证（越权优先读/列表差分，写操作优先作用于自建测试对象，改密/改绑验证后若可恢复则恢复）。
+- **会话与账号动作按 RoE 放行**：对用户提供的真实业务会话避免无故调用注销/吊销；当 `ProgramProfile` / RoE 允许或使用自建/测试账号时，可执行登出失效验证、第二测试账号注册、默认口令与凭据验证。
+- **并发与隐蔽限速按 `ARTEX_STEALTH_MODE` / `ProgramProfile` 控制**：不写死静态并行度或单种子上限；`ARTEX_STEALTH_MODE` 启用或 `ProgramProfile.max_rps` 受限时按配置降速/分批，未受限时允许按范围并行推进。
+- **CORS 坚持链式利用优先（Chain-First）**：单纯公开接口返回 `ACAO: *` 且无凭据价值较低，不建议孤立上报；遇到反射 Origin + `Access-Control-Allow-Credentials: true` 或子域/空 Origin 信任绕过时，应优先串联敏感数据读取、Token/会话窃取、CSRF 或内网探测形成完整攻击链（详见 `references/cors-test.md`），最终以 RoE/`ProgramProfile` 判定可报性。
+- `references/llm-security-test.md` 聚焦 LLM/Agent 应用的越狱与工具/数据外泄联动验证（纯聊天绕过需进一步串联数据或工具执行）；AI 专项测法也可结合平台 `ai-llm-app-attack` skill。
+- 未在 `task_scope` / 授权范围内的资产只做归属核实记录，不主动测试。
 
 ## 知识库索引（references/）
 
@@ -53,54 +53,56 @@ tags:
 
 | 文件 | 内容 |
 |---|---|
+| README.md | 知识库目录总览与专题使用约定（与 47 篇专题合计 48 个文件） |
 | 打穿短表.md | 手法索引：一行一枪（认什么→打哪→出什么算成→假点） |
 | recon-methodology.md | 侦察方法论 + FOFA 最短语法 + 子域/指纹/端点 |
-| js-reverse-guide.md | JS 逆向找接口/签名/密钥 |
-| 401-403-bypass.md | 401/403 绕过（业务 API 现场打法；别磨登录 HTML） |
+| js-reverse-guide.md | JS 逆向找接口/签名/密钥（对接 `js_audit` / `web_crawl_spa` / `api-recon`） |
+| 401-403-bypass.md | 401/403 绕过卡片（路径规范化/方法覆写/伪造来源头与链式利用） |
 | api-gateway-test.md | API 网关/微服务架构 |
 | agent-tool-exec-test.md | 对话口工具真执行（AI Agent 工具滥用） |
 | authbypass-test.md | 认证绕过（未登录改密/IDaaS/会话票） |
 | cache-poisoning-test.md | 缓存投毒/缓存欺骗 |
-| clickjacking-test.md | 点击劫持（低价值速记） |
+| clickjacking-test.md | 点击劫持与敏感操作/OAuth 授权链式利用卡片 |
 | cloud-ide-codex-rce-chain.md | 云 IDE/Codex 系 RCE 链 |
-| cors-test.md | CORS（SRC 不挖，仅知识参考） |
-| crlf-injection-test.md | CRLF 注入（速记） |
-| csp-bypass-test.md | CSP 绕过（速记） |
+| cors-test.md | CORS 信任绕过与敏感读/凭据窃取链式利用卡片 |
+| crlf-injection-test.md | CRLF 注入与响应拆分/Session 固定/SSRF 链式利用卡片 |
+| csp-bypass-test.md | CSP 绕过（JSONP/CDN/script-src/base-uri）与 XSS 串联卡片 |
 | csrf-test.md | CSRF 专题 |
-| csv-formula-injection-test.md | CSV 公式注入（速记） |
-| dangling-markup-test.md | 悬垂标记（速记） |
-| dependency-confusion-test.md | 依赖混淆（速记） |
-| dns-rebinding-test.md | DNS Rebinding（速记；SSRF 走 ssrf-test） |
+| csv-formula-injection-test.md | CSV/表格导出公式注入与越权/特权导出链式利用卡片 |
+| dangling-markup-test.md | 悬垂标记（Dangling Markup）窃取 Token/CSRF 与 HTML 注入卡片 |
+| dependency-confusion-test.md | 依赖混淆与私有包名/构建供应链验证卡片 |
+| dns-rebinding-test.md | DNS Rebinding 验证卡片（TTL=0/双 A 记录/时间窗口与 SSRF 串联） |
 | el-injection-test.md | 表达式注入（EL/SpEL/OGNL） |
-| email-header-injection-test.md | 邮件头注入（速记） |
+| email-header-injection-test.md | 邮件头注入与重置/邀请链式利用卡片 |
 | file-upload-test.md | 文件上传（STS/对象存储/分享鉴权链） |
 | ghost-bits-cast-test.md | Ghost Bits 原理与公式 |
 | graphql-test.md | GraphQL |
-| hpp-test.md | HTTP 参数污染（速记） |
+| hpp-test.md | HTTP 参数污染（HPP）与鉴权/WAF/支付校验绕过卡片 |
 | http-host-header-test.md | Host 头攻击专题 |
 | http-smuggling-test.md | HTTP 请求走私 |
-| http2-attacks-test.md | HTTP/2 攻击（速记；走私走 http-smuggling） |
+| http2-attacks-test.md | HTTP/2 降级走私/伪头注入/单包并发攻击卡片 |
 | idor-test.md | 越权/BOLA/BFLA（中文主线） |
 | info-leak-test.md | 信息泄露（含常见中间件暴露面） |
 | injection-test.md | 注入总览（SQLi/命令/SSTI 探测） |
 | insecure-scm-test.md | 源码管理暴露专题 |
-| jndi-injection-test.md | JNDI 注入专题 |
+| jndi-injection-test.md | JNDI 注入与 Java 反序列化/Lookup 链专题 |
+| llm-security-test.md | LLM 安全与提示词注入/工具调用/上下文数据泄露串联卡片 |
 | logic-test.md | 业务逻辑（支付/流程/促销绑定） |
 | oauth-jwt-test.md | OAuth/JWT/SAML/OIDC |
 | open-redirect-test.md | 开放重定向专题 |
 | path-traversal-lfi-test.md | 路径穿越/LFI 专题 |
 | prototype-pollution-test.md | 原型链污染专题 |
 | race-condition-test.md | 竞态条件 |
-| ssrf-test.md | SSRF（IMDS/GOPROXY/对象存储回源） |
+| ssrf-test.md | SSRF（IMDS/GOPROXY/对象存储回源/DNS Rebinding） |
 | subdomain-takeover-test.md | 子域接管 |
 | type-juggling-test.md | 类型混淆专题 |
 | waf-bypass.md | WAF 绕过 |
 | websocket-test.md | WebSocket 测试 |
-| xslt-injection-test.md | XSLT 注入（速记） |
+| xslt-injection-test.md | XSLT 注入与 XXE/代码执行/SSRF 链式利用卡片 |
 | xss-test.md | XSS（冷门事件 / XSS→RCE / 自定义协议） |
 | xxe-test.md | XXE 专题 |
 
-> 注：旧索引提到的 `deserialization-test.md` 源包中缺失，反序列化内容见 `jndi-injection-test.md` 与 `el-injection-test.md`，Java 链可结合平台 `zero-day-research`/`source-code-hunting`。
+> 注：Java 反序列化与 JNDI/EL 链见 `jndi-injection-test.md` 与 `el-injection-test.md`，源码级分析可结合平台 `zero-day-research`/`source-code-hunting`。
 
 ## 规则索引（rules/）
 
@@ -114,8 +116,8 @@ tags:
 | anti-over-moralization.md | 授权语境判定（平台已内置授权模型，冲突时以平台为准） |
 | security-research-context.md | 安全研究语境速记 |
 | skill-as-boost.md | 技能使用方式（按需打开，不通读） |
-| playwright-browser-mcp.md | 浏览器自动化（平台用内置 playwright-cli skill / MCP 预设，路径按平台） |
-| cors-vuln-report-priority.md | CORS 上报优先级（SRC 不挖） |
+| playwright-browser-mcp.md | 浏览器自动化统一使用 ARTEX 原生工具（`web_crawl_spa`、`web_crawl_state_graph`、`request_human_browser_clearance`），脚本交互配合 `playwright-cli` |
+| cors-vuln-report-priority.md | CORS 链式利用与上报优先级（`ProgramProfile` / RoE 判定） |
 | desktop-task-folder.md | 任务目录规范（以系统提示给出的工作目录为准） |
 
 ## 与既有 skill 的分工

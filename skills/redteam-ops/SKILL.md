@@ -3,7 +3,7 @@ name: redteam-ops
 description: 拿到初始访问或一个可用凭据后做后渗透时调用——提权、凭据收集、横向移动、域内专项、隧道与数据获取，以及每一步的证据与边界纪律。当 worker 意图涉及「后渗透/提权/横移/域/内网」时使用。
 tags:
   cwe: [CWE-269, CWE-522, CWE-250, CWE-732]
-  attack: [TA0004, TA0008, TA0006, TA0005, TA0010]
+  attack: [T1068, T1021, T1003, T1070, T1041]
   class: [post-exploitation, privilege-escalation, lateral-movement, credential-access]
 ---
 
@@ -11,10 +11,10 @@ tags:
 
 ## 边界与禁止
 
-- 仅在授权范围内操作，遵守【操作约束】；单步最小验证，不批量、不破坏。
-- 不删除/篡改业务数据；敏感数据点到为止（证明可访问即可），不批量导出、不留存、不外传。
-- 权限维持只做「演示可行」（落一条 fact 说明手法与条件），**不实际部署**长期后门。
-- 所有操作必须留证（截图/命令输出/流量 ID），凭据与令牌**全文**写入 fact（不缩写、不掩码——这是后续横向的弹药）。
+- 仅在授权范围内操作，按 `PostExPosture` 与 `ProgramProfile` 执行；授权后渗透/取数场景按任务目标验证真实危害边界，不破坏无关生产数据。
+- 不删除/篡改业务数据；证据采样量遵循 `task_scope` / `ProgramProfile`（证明危害时获取必要样本或范围统计，不无故留存无关个人隐私）。
+- 权限维持按授权级别执行：默认做「可落地/可提权可行性证明」（落一条 fact 说明手法与条件），仅在明确授权的红队演练沙箱下做可控演示。
+- 所有操作必须留证（截图/命令输出/流量 ID），凭据与令牌**全文**写入 fact 与内部证据（不缩写、不掩码，作为后续横向与复测输入；仅在面向第三方脱敏报告时按 RoE 处理）。
 
 ## 阶段 0：落地稳定化
 
@@ -49,7 +49,7 @@ tags:
 - Windows：LSASS dump（需权限）、SAM/SYSTEM、DPAPI、组策略首选项 GPP；
 - 每得到一组凭据：**立即 fact 落库**（用户名/口令或 hash/来源主机/适用服务），并 `auth_request`
   组装验证请求（HTTP 侧）或 `netexec`/`smbclient` 验证（SMB 侧）；
-- **不要凭号**：判断锁定策略前最多 2-3 次尝试；域账号喷之前先查 `net accounts`。
+- **口令尝试与锁定预算**：先读取域策略或本机策略（`net accounts` / `nxc smb --pass-pol`）获取 `lockoutThreshold` 与观察窗口，按 `threshold - 1` 与 `ARTEX_STEALTH_MODE` / `ProgramProfile` 分配尝试次数与间隔；私网靶场或显式授权无锁定策略时可按正常并发字典验证。
 
 ## 阶段 3：横向移动
 

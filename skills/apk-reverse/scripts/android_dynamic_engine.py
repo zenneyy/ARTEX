@@ -15,11 +15,13 @@ bridged over ADB_SERVER_SOCKET / ANDROID_SERIAL for authorized OWASP MASVS secur
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import urllib.parse
@@ -32,21 +34,25 @@ from typing import Any
 _COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
 if _COMMON_DIR not in sys.path:
     sys.path.insert(0, _COMMON_DIR)
-try:
-    from artex_guard import (
-        allow_internal_targets as _guard_allow_internal,
-        check_ssrf_url as _check_ssrf_url,
-        safe_urlopen as _safe_urlopen,
-    )
-except Exception:
-    def _guard_allow_internal() -> bool:
-        return os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS") == "1"
+from artex_guard import (  # noqa: E402
+    allow_internal_targets as _guard_allow_internal,
+    check_ssrf_url as _check_ssrf_url,
+    safe_urlopen as _safe_urlopen,
+    scale_timeout as _scale_timeout,
+    truncate_text as _truncate_text,
+)
 
-    def _check_ssrf_url(url: str, allow_internal: bool = False, skip_dns: bool = False):
-        return url
 
-    def _safe_urlopen(req, timeout=30, allow_internal=False):
-        return urllib.request.urlopen(req, timeout=timeout)
+def _cap_list(items: list[Any], default_cap: int) -> list[Any]:
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    if raw:
+        try:
+            lim = max(0, int(raw))
+            return items if lim == 0 else items[:lim]
+        except Exception:
+            pass
+    return items if default_cap <= 0 else items[:default_cap]
+
 
 MAX_APK_DOWNLOAD_BYTES = 512 * 1024 * 1024
 
@@ -82,8 +88,9 @@ def _adb_base() -> list[str]:
 
 def _run_adb(args: list[str], timeout: int = 15) -> tuple[int, str]:
     cmd = _adb_base() + args
+    eff_timeout = _scale_timeout(timeout)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=eff_timeout)
         out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
         return proc.returncode, out
     except subprocess.TimeoutExpired:
@@ -166,7 +173,7 @@ def fingerprint_apk_artifact(apk_path: str) -> dict[str, Any]:
         return {"error": f"invalid zip/APK archive: {apk_path}"}
 
     info["abis"] = sorted(abis)
-    info["native_libs"] = sorted(native_libs)[:60]
+    info["native_libs"] = _cap_list(sorted(native_libs), 60)
     info["frameworks_detected"] = frameworks
     if frameworks:
         info["framework"] = frameworks[0]
@@ -185,16 +192,15 @@ def parse_logcat_diagnostics(raw_logcat: str) -> dict[str, Any]:
         if not s:
             continue
         low = s.lower()
-        if SECRET_LINE_RE.search(s) and len(secret_hits) < 20:
+        if SECRET_LINE_RE.search(s):
             secret_hits.append(_mask_secret_line(s))
         if any(k in low for k in ("fatal signal", "sigsegv", "sigabrt", "fortify", "fatal exception", "backtrace:")):
-            if len(crash_lines) < 40:
-                crash_lines.append(s[:240])
+            crash_lines.append(_truncate_text(s, 240))
             for m in CRASH_LIB_RE.findall(s):
                 crash_libs.add(m)
     return {
-        "secret_leak_indicators": secret_hits,
-        "crash_lines": crash_lines,
+        "secret_leak_indicators": _cap_list(secret_hits, 20),
+        "crash_lines": _cap_list(crash_lines, 40),
         "crash_native_libs": sorted(crash_libs),
     }
 
@@ -378,7 +384,12 @@ def action_acquire_playstore(package: str, out_dir: str) -> dict[str, Any]:
             if not ln.startswith("package:"):
                 continue
             dev_path = ln.split("package:", 1)[1].strip()
-            local_file = str(out_p / Path(dev_path).name)
+            fname = Path(dev_path).name or "split.apk"
+            local_p = out_p / fname
+            if local_p.exists():
+                parent_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(dev_path).parent.name) or "alt"
+                local_p = out_p / f"{parent_tag}_{fname}"
+            local_file = str(local_p)
             prc, _ = _run_adb(["pull", dev_path, local_file], timeout=25)
             if prc == 0 and Path(local_file).exists():
                 pulled.append(local_file)
@@ -424,7 +435,7 @@ def action_acquire_playstore(package: str, out_dir: str) -> dict[str, Any]:
 
 
 def _extract_split_bundle(bundle_path: Path, extract_dir: Path) -> list[Path]:
-    """Safely extract .xapk / .apkm / .zip split-APK bundles with ZIP-slip protection."""
+    """Safely extract .xapk / .apkm / .zip split-APK bundles with ZIP-slip & symlink protection."""
     extract_dir.mkdir(parents=True, exist_ok=True)
     resolved = extract_dir.resolve()
     apks: list[Path] = []
@@ -432,12 +443,15 @@ def _extract_split_bundle(bundle_path: Path, extract_dir: Path) -> list[Path]:
         for info in zf.infolist():
             if info.is_dir():
                 continue
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise ValueError(f"Symlink ZIP entry rejected: {info.filename}")
             norm = info.filename.replace("\\", "/").lstrip("/")
             if not norm.lower().endswith(".apk"):
                 continue
-            dest = (resolved / Path(norm).name).resolve()
-            if not str(dest).startswith(str(resolved) + os.sep):
+            dest = (resolved / norm).resolve()
+            if os.path.commonpath([str(resolved), str(dest)]) != str(resolved):
                 raise ValueError(f"ZIP-slip path rejected: {info.filename}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
                 shutil.copyfileobj(src_f, dst_f)
             apks.append(dest)
@@ -481,15 +495,19 @@ def action_download_and_prepare(
 
     req = urllib.request.Request(url, headers={"User-Agent": os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"})
     total = 0
-    with _safe_urlopen(req, timeout=90, allow_internal=allow_internal) as resp, open(local_path, "wb") as fh:
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_APK_DOWNLOAD_BYTES:
-                raise ValueError(f"APK download exceeds {MAX_APK_DOWNLOAD_BYTES} bytes limit")
-            fh.write(chunk)
+    try:
+        with _safe_urlopen(req, timeout=_scale_timeout(90), allow_internal=allow_internal) as resp, open(local_path, "wb") as fh:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_APK_DOWNLOAD_BYTES:
+                    raise ValueError(f"APK download exceeds {MAX_APK_DOWNLOAD_BYTES} bytes limit")
+                fh.write(chunk)
+    except Exception:
+        local_path.unlink(missing_ok=True)
+        raise
 
     resolved_target: Path = local_path
     base_apk = str(local_path)
@@ -525,7 +543,7 @@ def action_prepare_apk(apk_path: str, grant_perms: bool = True) -> dict[str, Any
         return {"error": f"APK/dir not found: {apk_path}"}
     apks: list[Path] = []
     if p.is_dir():
-        apks = _select_abi_compatible_apks(sorted(p.glob("*.apk")))
+        apks = _select_abi_compatible_apks(sorted(p.rglob("*.apk")))
         if not apks:
             return {"error": f"no .apk files in directory {apk_path}"}
     elif p.suffix.lower() in (".xapk", ".apkm", ".zip"):
@@ -586,7 +604,7 @@ def action_dynamic_audit(
             try:
                 p_res = subprocess.run(
                     [sys.executable, str(pipeline_py), "--mode", "apk", "--apk", apk_path, "--out-dir", str(out_p / "static")],
-                    capture_output=True, text=True, timeout=60,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_scale_timeout(60),
                 )
                 if p_res.returncode == 0 and p_res.stdout.strip():
                     sdata = json.loads(p_res.stdout)
@@ -644,46 +662,52 @@ def action_dynamic_audit(
             "output_snippet": lout[:300],
         })
         visited_labels: set[str] = set()
-        for step_idx in range(min(max(crawl_steps, 0), 8)):
-            _run_adb(["shell", "uiautomator", "dump", "/sdcard/artex_ui.xml"], timeout=10)
-            rc_xml, xml_txt = _run_adb(["shell", "cat", "/sdcard/artex_ui.xml"], timeout=6)
-            if rc_xml != 0 or "<hierarchy" not in xml_txt:
-                break
-            nodes = parse_uiautomator_nodes(xml_txt)
-            shot_path = out_p / f"screen_{step_idx + 1}.png"
-            try:
-                raw_png = subprocess.check_output(_adb_base() + ["exec-out", "screencap", "-p"], timeout=6)
-                if raw_png.startswith(b"\x89PNG"):
-                    shot_path.write_bytes(raw_png)
-            except Exception:
-                pass
-            ui_screens.append({"step": step_idx + 1, "interactive_nodes": len(nodes), "screenshot": str(shot_path) if shot_path.exists() else ""})
-            # Pick a safe non-destructive clickable button not yet visited
-            chosen = None
-            for nd in nodes:
-                lbl = (nd.get("text") or nd.get("desc") or nd.get("resource_id") or "").strip()
-                low_lbl = lbl.lower()
-                if not nd.get("clickable") or not lbl or lbl in visited_labels:
-                    continue
-                if mode != "maximum_destructive" and any(w in low_lbl for w in ("delete", "remove", "close account", "pay", "purchase", "transfer", "logout")):
-                    continue
-                chosen = nd
-                visited_labels.add(lbl)
-                break
-            if not chosen:
-                break
-            cx, cy = int(chosen["cx"]), int(chosen["cy"])
-            _run_adb(["shell", "input", "tap", str(cx), str(cy)], timeout=5)
-            steps.append({
-                "phase": "UI Crawl",
-                "title": f"Tapped UI element '{chosen['text'] or chosen['desc'] or chosen['resource_id']}'",
-                "what": f"UIAutomator crawled screen #{step_idx + 1} and tapped ({cx}, {cy}) to discover additional views and backend API calls.",
-                "why_learn_note": "Driving real UI transitions exercises authenticated client flows that static URL regexes miss, feeding live API requests into ARTEX Traffic and CRSRuntime.",
-                "command": f"adb shell input tap {cx} {cy}",
-                "status": "success",
-                "touch_x": cx,
-                "touch_y": cy,
-            })
+        try:
+            for step_idx in range(min(max(crawl_steps, 0), 8)):
+                _run_adb(["shell", "rm", "-f", "/sdcard/artex_ui.xml"], timeout=4)
+                dump_rc, dump_out = _run_adb(["shell", "uiautomator", "dump", "/sdcard/artex_ui.xml"], timeout=10)
+                if dump_rc != 0 and "dumped" not in dump_out.lower():
+                    break
+                rc_xml, xml_txt = _run_adb(["shell", "cat", "/sdcard/artex_ui.xml"], timeout=6)
+                if rc_xml != 0 or "<hierarchy" not in xml_txt:
+                    break
+                nodes = parse_uiautomator_nodes(xml_txt)
+                shot_path = out_p / f"screen_{step_idx + 1}.png"
+                try:
+                    raw_png = subprocess.check_output(_adb_base() + ["exec-out", "screencap", "-p"], timeout=_scale_timeout(6))
+                    if raw_png.startswith(b"\x89PNG"):
+                        shot_path.write_bytes(raw_png)
+                except Exception:
+                    pass
+                ui_screens.append({"step": step_idx + 1, "interactive_nodes": len(nodes), "screenshot": str(shot_path) if shot_path.exists() else ""})
+                # Pick a safe non-destructive clickable button not yet visited
+                chosen = None
+                for nd in nodes:
+                    lbl = (nd.get("text") or nd.get("desc") or nd.get("resource_id") or "").strip()
+                    low_lbl = lbl.lower()
+                    if not nd.get("clickable") or not lbl or lbl in visited_labels:
+                        continue
+                    if mode != "maximum_destructive" and any(w in low_lbl for w in ("delete", "remove", "close account", "pay", "purchase", "transfer", "logout")):
+                        continue
+                    chosen = nd
+                    visited_labels.add(lbl)
+                    break
+                if not chosen:
+                    break
+                cx, cy = int(chosen["cx"]), int(chosen["cy"])
+                _run_adb(["shell", "input", "tap", str(cx), str(cy)], timeout=5)
+                steps.append({
+                    "phase": "UI Crawl",
+                    "title": f"Tapped UI element '{chosen['text'] or chosen['desc'] or chosen['resource_id']}'",
+                    "what": f"UIAutomator crawled screen #{step_idx + 1} and tapped ({cx}, {cy}) to discover additional views and backend API calls.",
+                    "why_learn_note": "Driving real UI transitions exercises authenticated client flows that static URL regexes miss, feeding live API requests into ARTEX Traffic and CRSRuntime.",
+                    "command": f"adb shell input tap {cx} {cy}",
+                    "status": "success",
+                    "touch_x": cx,
+                    "touch_y": cy,
+                })
+        finally:
+            _run_adb(["shell", "rm", "-f", "/sdcard/artex_ui.xml"], timeout=4)
 
     # 5. Exported component & Deep Link access-control audit (scaled by mode)
     comp_results: list[dict[str, Any]] = []
@@ -716,9 +740,10 @@ def action_dynamic_audit(
     # 6. Private app storage hygiene audit (via Magisk root)
     storage_files: list[str] = []
     storage_secret_hits: list[str] = []
-    if dev.get("root_ok") and mode != "dry_run":
+    if dev.get("root_ok") and mode != "dry_run" and PKG_RE.match(package):
+        find_inner = f"find /data/data/{shlex.quote(package)}/shared_prefs /data/data/{shlex.quote(package)}/databases /data/data/{shlex.quote(package)}/files -maxdepth 3 -type f 2>/dev/null"
         src_rc, src_out = _run_adb(
-            ["shell", f"su -c 'find /data/data/{package}/shared_prefs /data/data/{package}/databases /data/data/{package}/files -maxdepth 3 -type f 2>/dev/null'"],
+            ["shell", f"su -c {shlex.quote(find_inner)}"],
             timeout=8,
         )
         if src_rc == 0 and src_out.strip():
@@ -728,7 +753,10 @@ def action_dynamic_audit(
             # Read-only hygiene scan over XML/JSON/PLIST/SQLite for cleartext tokens (masked!)
             scan_exts = (".xml", ".json", ".properties") if mode != "maximum_destructive" else (".xml", ".json", ".properties", ".db", ".sqlite")
             for sf in [f for f in storage_files if f.lower().endswith(scan_exts)][:scan_file_limit]:
-                frc, fout = _run_adb(["shell", f"su -c 'head -c 16384 {shlex.quote(sf)} 2>/dev/null'"], timeout=5)
+                if any(ch in sf for ch in ("\r", "\n", "\x00")):
+                    continue
+                head_inner = f"head -c 16384 {shlex.quote(sf)} 2>/dev/null"
+                frc, fout = _run_adb(["shell", f"su -c {shlex.quote(head_inner)}"], timeout=5)
                 if frc == 0 and fout:
                     for ln in fout.splitlines():
                         if SECRET_LINE_RE.search(ln):
@@ -755,7 +783,7 @@ def action_dynamic_audit(
             "what": f"Analyzed recent device logcat frames; native crash libs={diag['crash_native_libs']}.",
             "why_learn_note": "Native SIGSEGV/SIGABRT crashes in lib/*.so during IPC or UI fuzzing indicate memory safety bugs to escalate into JNI binary triage; tokens in logcat violate OWASP MASVS-STORAGE (CWE-532).",
             "cwe": "CWE-119" if diag["crash_lines"] else "CWE-532",
-            "command": f"adb logcat -d -v time -t 250",
+            "command": f"adb logcat -d -v time -t {logcat_tail}",
             "status": "crash" if diag["crash_lines"] else "vuln_signal",
             "output_snippet": "\n".join((diag["crash_lines"][:10] + diag["secret_leak_indicators"][:6])),
         })
@@ -819,10 +847,14 @@ def main() -> None:
             rc, txt = _run_adb(["shell", "settings", "put", "global", "http_proxy", ":0"], timeout=8)
             out = {"status": "cleared" if rc == 0 else "error", "output": txt}
         else:
-            addr = args.proxy_addr.strip() or f"127.0.0.1:{args.proxy_port}"
-            _run_adb(["reverse", f"tcp:{args.proxy_port}", f"tcp:{args.proxy_port}"], timeout=6)
+            raw_addr = args.proxy_addr.strip()
+            addr = raw_addr or f"127.0.0.1:{args.proxy_port}"
+            host_part = addr.rsplit(":", 1)[0].strip("[]").lower() if ":" in addr else addr.lower()
+            is_loopback = host_part in ("", "127.0.0.1", "localhost", "::1")
+            if is_loopback and 1 <= int(args.proxy_port) <= 65535:
+                _run_adb(["reverse", f"tcp:{args.proxy_port}", f"tcp:{args.proxy_port}"], timeout=6)
             rc, txt = _run_adb(["shell", "settings", "put", "global", "http_proxy", addr], timeout=8)
-            out = {"status": "configured" if rc == 0 else "error", "proxy": addr, "output": txt}
+            out = {"status": "configured" if rc == 0 else "error", "proxy": addr, "adb_reverse_used": is_loopback, "output": txt}
     elif args.action == "snapshot":
         if not _detect_is_emulator():
             if args.snapshot_op == "list":

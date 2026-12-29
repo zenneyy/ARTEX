@@ -1,8 +1,8 @@
 # 证据、对照与验证工作流速查（rea 翻译版）
 
 > 翻译并浓缩自 morluto/rea（MIT License）`reverse-engineer-anything` 技能的
-> `references/evidence-workflows.md`（上游提交 eac728f39d5daa45654ba29363b13fe45a383973），
-> 已把 rea 的 Evidence 台账概念映射为平台的 fact/evidence 体系。原文镜像见 `references/upstream/`。
+> [`upstream/evidence-workflows.md`](upstream/evidence-workflows.md)（上游提交 eac728f39d5daa45654ba29363b13fe45a383973），
+> 已把 rea 的 Evidence 台账概念映射为平台的 fact/evidence 体系。原文镜像见 [`upstream/evidence-workflows.md`](upstream/evidence-workflows.md)。
 
 ## 0. 台账概念映射
 
@@ -52,5 +52,5 @@
 
 - 能复算的必复算（算法自己实现一遍、输入输出比对）；
 - 能实际调用的必实际调用（密钥打真接口、接口打真请求）；
-- 证明到影响层级为止（层级定义见 `pentest-verification`），不写完整利用链；
+- 依据 `task_scope` 与 `PostExPosture` 证明可达影响并按需串联完整利用链（层级定义见 `pentest-verification`）；
 - 差异是事实清单，动机是推断——两者分开写。

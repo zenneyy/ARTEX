@@ -33,9 +33,8 @@ grep -r "new WebSocket" *.js
 grep -r "ws://" *.js
 grep -r "wss://" *.js
 
-# 从网络请求中查找（使用 js-reverse MCP）
-list_network_requests()
-# 查找 Upgrade: websocket 的请求
+# 从网络请求中查找（使用 ARTEX web_crawl_spa 或 Burp 代理历史）
+# 调用 web_crawl_spa / api-recon runtime_harvest.js（recordWs: true）或 burp_get_proxy_history 查找 Upgrade: websocket 的 101 请求
 ```
 
 ---
@@ -350,16 +349,13 @@ def monitor_ws_messages(ws_url, token):
     ws.close()
 ```
 
-### 6.2 使用 js-reverse MCP 分析
+### 6.2 使用 ARTEX WebSocket 套件与 Burp 历史分析
 
-```python
-# 使用 js-reverse MCP 的 get_websocket_messages
-# 获取所有 WebSocket 消息
-
-# 1. 打开目标页面
-# 2. 触发 WebSocket 连接
-# 3. 调用 get_websocket_messages()
-# 4. 分析消息内容
+```text
+# 使用平台原生能力捕获并 fuzz WebSocket 会话：
+# 1. 调用 api_protocol_suite（WebSocket fuzz / CSWSH 检测）或 api-recon runtime_harvest.js（recordWs: true）
+# 2. 调用 burp_get_websocket_history / burp_send_websocket_message 检视并重放双向帧
+# 3. 提取敏感凭据、隐藏操作指令与注入点
 ```
 
 ---
@@ -593,7 +589,7 @@ exploit_websocket()
 
 ---
 
-## 十二、参考资源
+## 十一、参考资源
 
 ```
 # WebSocket 安全
@@ -636,7 +632,7 @@ Connection: Upgrade
 Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
 ```
 
-**Routing note**: in Burp/browser DevTools, filter for `101` and `Upgrade: websocket`; for deeper API testing, align authn/authz models through `api-sec`.
+**Routing note**: in Burp/browser DevTools, filter for `101` and `Upgrade: websocket`; for deeper API testing, align authn/authz models through `api-security-testing`.
 
 ---
 
@@ -747,7 +743,7 @@ Prefer **Sec-WebSocket-Protocol**, **first-message auth**, or **cookie + CSRF to
 ---
 
 
-## 7. CSWSH — STEP-BY-STEP EXPLOITATION
+## 6. CSWSH — STEP-BY-STEP EXPLOITATION
 
 ### Step 1: Confirm no Origin check on WS handshake
 
@@ -831,7 +827,7 @@ ws.onmessage = (e) => {
 
 ---
 
-## 8. WEBSOCKET SMUGGLING
+## 7. WEBSOCKET SMUGGLING
 
 ### Concept
 
@@ -894,7 +890,7 @@ print(response)
 
 ---
 
-## 9. SOCKET.IO SPECIFIC VULNERABILITIES
+## 8. SOCKET.IO SPECIFIC VULNERABILITIES
 
 ### Namespace injection
 
@@ -951,7 +947,7 @@ Content-Type: application/octet-stream
 
 ---
 
-## 10. WEBSOCKET MESSAGE INJECTION
+## 9. WEBSOCKET MESSAGE INJECTION
 
 ### In intercepted connections (MITM on `ws://`)
 
@@ -989,7 +985,7 @@ socket.on('chat', (msg) => {
 
 ---
 
-## 11. BINARY WEBSOCKET MESSAGE MANIPULATION
+## 10. BINARY WEBSOCKET MESSAGE MANIPULATION
 
 ### Protobuf deserialization
 

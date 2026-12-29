@@ -1,4 +1,7 @@
 import importlib.util
+import json
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -7,6 +10,12 @@ spec = importlib.util.spec_from_file_location("android_dynamic_engine", SCRIPT_P
 mod = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
 spec.loader.exec_module(mod)
+
+PIPELINE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "apk_attack_pipeline.py"
+pspec = importlib.util.spec_from_file_location("apk_attack_pipeline", PIPELINE_PATH)
+pmod = importlib.util.module_from_spec(pspec)
+assert pspec and pspec.loader
+pspec.loader.exec_module(pmod)
 
 
 def test_fingerprint_apk_detects_flutter_and_abis(tmp_path: Path):
@@ -109,3 +118,109 @@ def test_action_status_physical_vs_avd(monkeypatch):
     assert st["snapshots_supported"] is False
     assert st["root_ok"] is True
     assert st["snapshots"] == []
+
+
+def test_apk_attack_pipeline_deep_links_implicit_exports_and_jni(tmp_path: Path):
+    apk = tmp_path / "app.apk"
+    manifest_xml = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.demo.victim" android:versionCode="42" android:versionName="4.2.0">
+  <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+  <application android:debuggable="true">
+    <activity android:name=".ImplicitDeepLinkActivity">
+      <intent-filter android:autoVerify="true">
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="demoapp" android:host="oauth" android:pathPrefix="/callback" />
+      </intent-filter>
+    </activity>
+    <activity android:name=".InternalActivity" android:exported="false">
+      <intent-filter><action android:name="com.demo.INTERNAL" /></intent-filter>
+    </activity>
+    <provider android:name=".LeakProvider" android:authorities="com.demo.victim.provider" android:exported="true" />
+  </application>
+</manifest>"""
+    fake_so = b"\x7fELF" + b"\x00Java_com_demo_victim_Crypto_decrypt__Ljava_lang_String_2_3BI\x00"
+    with zipfile.ZipFile(apk, "w") as zf:
+        zf.writestr("AndroidManifest.xml", manifest_xml.encode("utf-8"))
+        zf.writestr("lib/arm64-v8a/libcrypto_jni.so", fake_so)
+
+    out_dir = tmp_path / "audit_out"
+    res = pmod.audit_apk(str(apk), str(out_dir))
+    assert res["status"] == "completed"
+    assert res["package_name"] == "com.demo.victim"
+    assert "demoapp://oauth/callback" in res["deep_links"]
+    comp_names = {c.get("name") or c.get("authorities") for c in res["exported_components"]}
+    assert "com.demo.victim.ImplicitDeepLinkActivity" in comp_names
+    assert "com.demo.victim.InternalActivity" not in comp_names
+    assert "com.demo.victim.provider" in comp_names
+
+    assert len(res["jni_binaries"]) == 1
+    jb = res["jni_binaries"][0]
+    assert jb["has_jni_exports"] is True
+    assert jb["jni_signatures"]["Java_com_demo_victim_Crypto_decrypt__Ljava_lang_String_2_3BI"] == "SBI"
+    harness_txt = Path(jb["jni_fuzz_harness"]).read_text(encoding="utf-8")
+    assert "Signature-Aware JNI Harness" in harness_txt
+    assert '"SBI"' in harness_txt
+
+    # Verify Frida hook retains NativeCallback handles and spoofs /proc/self/{maps,status}
+    assert "_retainedCallbacks" in pmod.UNIVERSAL_FRIDA_HOOK
+    assert "_retainCb(new NativeCallback" in pmod.UNIVERSAL_FRIDA_HOOK
+    assert "TracerPid" in pmod.UNIVERSAL_FRIDA_HOOK
+    assert "proc_read_" in pmod.UNIVERSAL_FRIDA_HOOK
+
+
+def test_dynamic_engine_su_quoting_ui_cleanup_and_proxy_reverse(monkeypatch, tmp_path: Path):
+    calls: list[list[str]] = []
+
+    def fake_adb(args, timeout=15):
+        calls.append(list(args))
+        if args == ["get-state"]:
+            return 0, "device"
+        if args[:2] == ["shell", "getprop"] and args[2] == "ro.kernel.qemu":
+            return 0, "1"
+        if "su -c id" in " ".join(args):
+            return 0, "uid=0(root)"
+        if args[:2] == ["shell", "su -c"] or (len(args) >= 2 and args[0] == "shell" and args[1].startswith("su -c ")):
+            if "find " in args[1]:
+                return 0, "/data/data/com.demo.app/shared_prefs/a'b.xml"
+            if "head -c" in args[1]:
+                return 0, "api_key=supersecret123456"
+        if args[:3] == ["shell", "uiautomator", "dump"]:
+            return 1, "ERROR: could not get idle state"
+        return 0, ""
+
+    monkeypatch.setattr(mod, "_run_adb", fake_adb)
+    res = mod.action_dynamic_audit(
+        apk_path="",
+        package="com.demo.app",
+        out_dir=str(tmp_path / "dyn"),
+        mode="non_destructive",
+        install_apk=False,
+        crawl_steps=2,
+    )
+    assert res["status"] == "completed"
+    # Stale /sdcard/artex_ui.xml must be removed before and after dump
+    rm_calls = [c for c in calls if c == ["shell", "rm", "-f", "/sdcard/artex_ui.xml"]]
+    assert len(rm_calls) >= 2
+    # Must not read /sdcard/artex_ui.xml when dump failed
+    assert not any(c == ["shell", "cat", "/sdcard/artex_ui.xml"] for c in calls)
+    # Nested su -c quoting must safely round-trip single quotes through outer adb shell + inner su -c
+    head_calls = [c[1] for c in calls if len(c) >= 2 and c[0] == "shell" and "head -c 16384" in c[1]]
+    assert len(head_calls) == 1
+    import shlex
+    outer_tokens = shlex.split(head_calls[0])
+    assert outer_tokens[:2] == ["su", "-c"]
+    assert "/data/data/com.demo.app/shared_prefs/a'b.xml" in shlex.split(outer_tokens[2])
+    assert len(res["storage_secret_hits"]) == 1
+
+    # Conditional adb reverse: skipped for non-loopback proxy_addr
+    calls.clear()
+    monkeypatch.setattr(sys, "argv", [
+        "android_dynamic_engine.py", "--action", "configure_proxy",
+        "--proxy-addr", "192.168.1.55:8080", "--proxy-port", "8080",
+    ])
+    mod.main()
+    assert not any(c[0] == "reverse" for c in calls)
+    assert any(c == ["shell", "settings", "put", "global", "http_proxy", "192.168.1.55:8080"] for c in calls)

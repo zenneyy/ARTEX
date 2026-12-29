@@ -1,4 +1,4 @@
-> 写不写只认 `~/.grok/rules/vuln-report-format.md`。本篇测：版本/框架/health/无账密壳/指纹 → 继续挖完整账密、密钥、跨主体业务数据。抄到账密/云密钥/token：须假值对照，认钥枪带出身份或列表，再打不影响线上的只读例才交；手机号加解密钥不写。
+> 写不写只认 [../rules/vuln-report-format.md](../rules/vuln-report-format.md)。本篇测：版本/框架/health/无账密壳/指纹 → 继续挖完整账密、密钥、跨主体业务数据。抄到账密/云密钥/token：须假值对照，认钥枪带出身份或列表，再打不影响线上的只读例才交；手机号加解密钥不写。
 > 结构：本篇较短，可整篇开。中间件端口见了再打（§五），不是每站先扫端口。
 
 # 信息泄露测试手册
@@ -245,8 +245,8 @@ curl -X POST "https://target.com/graphql" \
 
 | 见什么 | 打哪 | 出什么算成 | 假点 / 转哪 |
 |--------|------|------------|-------------|
-| `:6379` Redis，无密码 `PING`→`PONG` | 写 webshell / crontab / `authorized_keys`（目录得是真 web 根或 cron）。SSRF 走到这口用 `gopher://`，见 `ssrf-test.md` | 命令跑起来，或读到业务库 | 有 `requirepass`；`CONFIG` 被 rename；只能 `PING` |
-| `:873` rsync 匿名 `rsync host::` 列出模块 | 下业务文件；模块可写再看能否写 cron | 拉到密钥/业务数据 | 空模块；只读且全是公开静态 |
+| `:6379` Redis，无密码 `PING`→`PONG` | 默认只读验证（`INFO` / `CONFIG GET` / `DBSIZE` 读取业务库指纹）；仅当 `PostExPosture` / RoE 明确授权深度利用时才测试可控文件写入或计划任务。SSRF 走到这口用 `gopher://`（见 `ssrf-test.md`） | 读到业务库关键数据或授权后命令跑起来 | 有 `requirepass`；`CONFIG` 被 rename；只能 `PING` |
+| `:873` rsync 匿名 `rsync host::` 列出模块 | 只读列出与拉取非敏感/证明所需配置密钥；仅在 `PostExPosture` / RoE 授权时评估模块写权限 | 拉到密钥/业务数据 | 空模块；只读且全是公开静态 |
 | `:9000` PHP-FPM/FastCGI 直接暴露 | FastCGI 包打已有 `.php`（`PHP_VALUE=auto_prepend_file=php://input`）。SSRF 用 gopherus fastcgi | 指定 PHP 被执行 | 只 Unix socket、外网 9000 不是 FPM |
 | `:8009` AJP | Ghostcat 读 `/WEB-INF/web.xml`。见 `path-traversal-lfi-test.md` §21 | 读到 web.xml / class | `secretRequired`；端口不是 AJP |
 | `:8088` Hadoop YARN UI | `POST /ws/v1/cluster/apps/new-application` 再提交带 `commands` 的 app | 集群里跑了你的命令 | 只要 UI 登录墙；提交 401 |

@@ -50,6 +50,24 @@ class CMPDirectedMutator:
             # Create a 64-byte blank seed if empty
             self.seed_data = b"\x00" * 64
 
+        seen_hashes = set()
+
+        def _write_unique_mutation(fname: str, payload_bytes: bytes, strategy: str, target_bytes: bytes, offset: int):
+            import hashlib
+            digest = hashlib.sha256(payload_bytes).hexdigest()
+            if digest in seen_hashes:
+                return
+            seen_hashes.add(digest)
+            out_p = os.path.join(self.out_dir, fname)
+            with open(out_p, "wb") as mf:
+                mf.write(payload_bytes)
+            mutated_files.append({
+                "file": out_p,
+                "strategy": strategy,
+                "target_bytes_hex": target_bytes.hex(),
+                "offset": offset,
+            })
+
         for idx, cmp_item in enumerate(comparisons):
             target_bytes_list = self._extract_target_bytes(cmp_item)
             for b_idx, target_bytes in enumerate(target_bytes_list):
@@ -74,105 +92,86 @@ class CMPDirectedMutator:
                     if end > len(mut_corr):
                         mut_corr.extend(b"\x00" * (end - len(mut_corr)))
                     mut_corr[off:end] = target_bytes
-                    out_path = os.path.join(self.out_dir, f"cmp_mut_corr_{idx}_{b_idx}_{off}.bin")
-                    with open(out_path, "wb") as f:
-                        f.write(mut_corr)
-                    mutated_files.append({
-                        "file": out_path,
-                        "strategy": "CORRELATED_LHS_REPLACEMENT",
-                        "target_bytes_hex": target_bytes.hex(),
-                        "offset": off,
-                    })
+                    _write_unique_mutation(
+                        f"cmp_mut_corr_{idx}_{b_idx}_{off}.bin",
+                        bytes(mut_corr),
+                        "CORRELATED_LHS_REPLACEMENT",
+                        target_bytes,
+                        off,
+                    )
 
                 # Strategy 2: Prefix replacement (file headers / magics) + length-prefixed framing
                 mut_prefix = bytearray(self.seed_data)
                 if len(mut_prefix) < target_len:
                     mut_prefix.extend(b"\x00" * (target_len - len(mut_prefix)))
                 mut_prefix[:target_len] = target_bytes
-
-                out_name = f"cmp_mut_pfx_{idx}_{b_idx}.bin"
-                out_path = os.path.join(self.out_dir, out_name)
-                with open(out_path, "wb") as f:
-                    f.write(mut_prefix)
-                mutated_files.append({
-                    "file": out_path,
-                    "strategy": "PREFIX_REPLACEMENT",
-                    "target_bytes_hex": target_bytes.hex(),
-                    "offset": 0,
-                })
+                _write_unique_mutation(
+                    f"cmp_mut_pfx_{idx}_{b_idx}.bin",
+                    bytes(mut_prefix),
+                    "PREFIX_REPLACEMENT",
+                    target_bytes,
+                    0,
+                )
 
                 # Length-prefixed packet frame variant (4-byte LE & BE headers)
                 for endian_tag, hdr_bytes in (("len_le", struct.pack("<I", target_len)), ("len_be", struct.pack(">I", target_len))):
                     framed = hdr_bytes + target_bytes + self.seed_data[min(len(self.seed_data), 4 + target_len):]
-                    framed_path = os.path.join(self.out_dir, f"cmp_mut_{endian_tag}_{idx}_{b_idx}.bin")
-                    with open(framed_path, "wb") as f:
-                        f.write(framed)
-                    mutated_files.append({
-                        "file": framed_path,
-                        "strategy": f"FRAMED_{endian_tag.upper()}",
-                        "target_bytes_hex": (hdr_bytes + target_bytes).hex(),
-                        "offset": 0,
-                    })
+                    _write_unique_mutation(
+                        f"cmp_mut_{endian_tag}_{idx}_{b_idx}.bin",
+                        bytes(framed),
+                        f"FRAMED_{endian_tag.upper()}",
+                        hdr_bytes + target_bytes,
+                        0,
+                    )
 
-                # Strategy 3: Sliding structural scan across seed bytes (not limited to [4,8,12,16])
+                # Strategy 3: Sliding structural scan across seed bytes
                 scan_step = max(1, min(4, len(self.seed_data) // 8 or 1))
                 cand_offsets = [off for off in range(1, max(1, len(self.seed_data) - target_len + 1), scan_step) if off not in matched_offsets][:12]
                 for offset in cand_offsets:
                     mut_mid = bytearray(self.seed_data)
                     mut_mid[offset:offset + target_len] = target_bytes
-                    out_mid_name = f"cmp_mut_off{offset}_{idx}_{b_idx}.bin"
-                    out_mid_path = os.path.join(self.out_dir, out_mid_name)
-                    with open(out_mid_path, "wb") as f:
-                        f.write(mut_mid)
-                    mutated_files.append({
-                        "file": out_mid_path,
-                        "strategy": f"SLIDING_OFFSET_{offset}",
-                        "target_bytes_hex": target_bytes.hex(),
-                        "offset": offset,
-                    })
+                    _write_unique_mutation(
+                        f"cmp_mut_off{offset}_{idx}_{b_idx}.bin",
+                        bytes(mut_mid),
+                        f"SLIDING_OFFSET_{offset}",
+                        target_bytes,
+                        offset,
+                    )
 
         return mutated_files
 
-    def _extract_lhs_bytes(self, cmp_item: dict) -> list:
-        lhs = cmp_item.get("lhs")
-        if lhs is None:
-            return []
-        c_type = cmp_item.get("type", "CMP32")
-        if isinstance(lhs, str):
-            return [lhs.encode("utf-8")]
-        if isinstance(lhs, int):
-            size = cmp_item.get("size", 4)
-            if "8" in c_type or size == 1:
-                return [struct.pack("<B", lhs & 0xFF)]
-            if "16" in c_type or size == 2:
-                return [struct.pack("<H", lhs & 0xFFFF), struct.pack(">H", lhs & 0xFFFF)]
-            if "32" in c_type or size == 4:
-                return [struct.pack("<I", lhs & 0xFFFFFFFF), struct.pack(">I", lhs & 0xFFFFFFFF)]
-            if "64" in c_type or size == 8:
-                return [struct.pack("<Q", lhs & 0xFFFFFFFFFFFFFFFF), struct.pack(">Q", lhs & 0xFFFFFFFFFFFFFFFF)]
+    def _pack_numeric(self, val: int, c_type: str, size: int) -> list:
+        if "8" in c_type or size == 1:
+            return [struct.pack("<B", val & 0xFF)]
+        if "16" in c_type or size == 2:
+            return [struct.pack("<H", val & 0xFFFF), struct.pack(">H", val & 0xFFFF)]
+        if "32" in c_type or size == 4:
+            return [struct.pack("<I", val & 0xFFFFFFFF), struct.pack(">I", val & 0xFFFFFFFF)]
+        if "64" in c_type or size == 8:
+            return [struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF), struct.pack(">Q", val & 0xFFFFFFFFFFFFFFFF)]
         return []
+
+    def _coerce_operand_bytes(self, val, c_type: str, size: int) -> list:
+        if val is None:
+            return []
+        if isinstance(val, int):
+            return self._pack_numeric(val, c_type, size)
+        if isinstance(val, str):
+            s = val.strip()
+            if c_type.upper().startswith("CMP"):
+                if re.fullmatch(r"0[xX][0-9a-fA-F]+", s):
+                    return self._pack_numeric(int(s, 16), c_type, size)
+                if re.fullmatch(r"-?\d+", s):
+                    return self._pack_numeric(int(s, 10), c_type, size)
+            return [val.encode("utf-8")]
+        return []
+
+    def _extract_lhs_bytes(self, cmp_item: dict) -> list:
+        return self._coerce_operand_bytes(cmp_item.get("lhs"), cmp_item.get("type", "CMP32"), cmp_item.get("size", 4))
 
     def _extract_target_bytes(self, cmp_item: dict) -> list:
-        """Converts integer or string comparison into both endian byte sequences."""
-        val = cmp_item.get("val")
-        c_type = cmp_item.get("type", "CMP32")
-
-        if isinstance(val, str):
-            # String / ASCII comparison
-            return [val.encode("utf-8")]
-
-        if isinstance(val, int):
-            size = cmp_item.get("size", 4)
-            if "8" in c_type or size == 1:
-                return [struct.pack("<B", val & 0xFF)]
-            elif "16" in c_type or size == 2:
-                return [struct.pack("<H", val & 0xFFFF), struct.pack(">H", val & 0xFFFF)]
-            elif "32" in c_type or size == 4:
-                return [struct.pack("<I", val & 0xFFFFFFFF), struct.pack(">I", val & 0xFFFFFFFF)]
-            elif "64" in c_type or size == 8:
-                return [struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF), struct.pack(">Q", val & 0xFFFFFFFFFFFFFFFF)]
-
-        return []
+        """Converts integer, hex-string, or ASCII comparison into target byte sequences."""
+        return self._coerce_operand_bytes(cmp_item.get("val"), cmp_item.get("type", "CMP32"), cmp_item.get("size", 4))
 
     def parse_trace_log_and_mutate(self, log_path: str) -> list:
         """Parses a trace-cmp log file and generates mutated seeds."""

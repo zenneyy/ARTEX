@@ -56,6 +56,60 @@ class TestMiniProgramSuite(unittest.TestCase):
             proc = subprocess.run([sys.executable, qg_script, "--dir", ok_dir], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_quality_gate_rejects_placeholder_gaming_and_missing_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_dir = os.path.join(tmp, "stub_app")
+            os.makedirs(os.path.join(stub_dir, "pages", "index"), exist_ok=True)
+            with open(os.path.join(stub_dir, "app.json"), "w", encoding="utf-8") as f:
+                f.write('{"pages":["pages/index/index"]}')
+            with open(os.path.join(stub_dir, "pages", "index", "index.wxml"), "w", encoding="utf-8") as f:
+                f.write('<!-- ARTEX fallback reconstructed template -->\n<view><text data-reconstructed="1">{{x}}</text></view>')
+            with open(os.path.join(stub_dir, "pages", "index", "index.js"), "w", encoding="utf-8") as f:
+                f.write('Page({ data: {} })')
+            qg_script = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts", "quality_gate.py"))
+            proc = subprocess.run([sys.executable, qg_script, "--dir", stub_dir], capture_output=True, text=True, check=False)
+            import json
+            res = json.loads(proc.stdout)
+            self.assertLess(res["score"], 50.0)
+            self.assertEqual(res["metrics"]["wxml_real_nonempty"], 0)
+
+            nocfg_dir = os.path.join(tmp, "nocfg")
+            os.makedirs(os.path.join(nocfg_dir, "pages", "index"), exist_ok=True)
+            with open(os.path.join(nocfg_dir, "pages", "index", "index.wxml"), "w", encoding="utf-8") as f:
+                f.write('<view>{{real}}</view>')
+            with open(os.path.join(nocfg_dir, "pages", "index", "index.js"), "w", encoding="utf-8") as f:
+                f.write('Page({data:{real:1}, onLoad(){ wx.request({url:"https://a.invalid"}); }})')
+            proc2 = subprocess.run([sys.executable, qg_script, "--dir", nocfg_dir], capture_output=True, text=True, check=False)
+            self.assertEqual(proc2.returncode, 1)
+
+    def test_deobf_banner_protection_sinks_and_wxapkg_hardening(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = os.path.join(tmp, "app.wxapkg")
+            with open(pkg, "wb") as f:
+                f.write(wxapkg_fixture.build(wxapkg_fixture.sample_files()))
+            out_dir = os.path.join(tmp, "out")
+            # Simulate external synchrony/webcrack printing banner to stdout without writing output file
+            fake_proc = subprocess.CompletedProcess(["synchrony"], 0, stdout="synchrony v2.4.5 - banner\n", stderr="")
+            with patch("shutil.which", side_effect=lambda name: "/usr/bin/synchrony" if name == "synchrony" else None), \
+                 patch("subprocess.run", return_value=fake_proc):
+                res = miniapp_unpack_deobf.unpack_and_deobfuscate(pkg, out_dir)
+            self.assertTrue(res["ok"])
+            app_svc = open(os.path.join(res["source_dir"], "app-service.js"), encoding="utf-8").read()
+            self.assertNotIn("synchrony v2.4.5 - banner", app_svc)
+            self.assertIn("wx.request", app_svc)
+            self.assertGreater(res["sink_summary"].get("wx_request", 0), 0)
+
+        # Non-ASCII AppID must raise PkgError(bad_appid), not ValueError/TypeError
+        enc_small = wxapkg_fixture.encrypt(b"\xbe" + b"\x00" * 12 + b"\xed" + b"\x00" * 20, "wx1234567890abcdef")
+        with self.assertRaises(wxapkg_safe.PkgError) as cm:
+            wxapkg_safe.decrypt_v1mmwx(enc_small, "wx测试appid12345")
+        self.assertEqual(cm.exception.code, "bad_appid")
+
+        # Sub-14B decrypted payload must raise PkgError(bad_plain), not IndexError
+        with self.assertRaises(wxapkg_safe.PkgError):
+            wxapkg_safe.decrypt_v1mmwx(b"V1MMWX" + b"\x00" * 1024, "wx1234567890abcdef")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,3 +1,24 @@
-# dns-rebinding-test（几乎不交）
+# DNS 重绑定（DNS Rebinding）测试与 SSRF 串联卡片
 
-> 单独 DNS 重绑定不交。SSRF 过滤绕过走 `ssrf-test.md`。
+> 当服务端对用户传入 URL 先做一次 DNS 解析校验是否为公网 IP（TOCTOU Check），随后 HTTP 客户端发起实际请求时再次独立解析域名（Time-of-Use），利用超短 TTL（`TTL=0`）或双 A 记录可在两次解析之间将域名切换到 `127.0.0.1` 或 `169.254.169.254`，绕过 SSRF 黑名单校验（联动 [ssrf-test.md](ssrf-test.md)）。
+
+## 1. 触发特征与先决条件
+
+- 目标存在 URL 拉取/预览/Webhook/PDF 生成/头像抓取/导入接口（见 [ssrf-test.md](ssrf-test.md)）；
+- 直接传 `http://127.0.0.1/`、`http://169.254.169.254/` 返回 `Forbidden` / `Private IP blocked`，而传入公网域名时服务端确实发起了请求（可用平台 `listener_start` + `oast_token` 验证）。
+
+## 2. 真实 DNS Rebinding 测试步骤
+
+1. **受控重绑定域名构造**：使用授权自建重绑定权威 DNS 服务（或受控双解析记录，避免依赖不可控的第三方公开站点）：
+   - **TTL=0 顺序切换（A → B）**：第 1 次 A 记录查询返回公网哨兵 IP（如可控监听器 IP），第 2 次及后续查询返回目标内网 IP（`127.0.0.1`、`169.254.169.254` 或 `100.100.100.200`）。
+   - **双 A 记录轮询（Round-Robin）**：同时返回公网 IP 与内网 IP（部分实现仅校验首条记录或随机命中一条）。
+2. **抑制本地缓存与连接复用干扰**：
+   - 若单次触发未命中，在 RoE 允许的并发下连续发起多轮请求以跨越 JVM/OS/libc DNS 缓存窗口（Java 默认 `networkaddress.cache.ttl`、Go/Python `getaddrinfo` 行为各异）；
+   - 通过改变随机子域前缀（`<nonce>.rebind.<domain>`）强制触发全新解析，避免命中上一轮 DNS 缓存。
+3. **配合 HTTP 状态探测与时间差**：
+   - 先令公网哨兵 IP 端口关闭或快速 RST，迫使某些 HTTP 客户端回退到第二条 A 记录（内网 IP）；
+   - 对比「纯公网 IP」vs「重绑定域名」的响应体、状态码、报错信息和 RTT 差异。
+
+## 3. 链式放大与判定标准
+
+- 必须证实服务端确实访问到了内网服务或云元数据（返回元数据正文、内网服务 Banner、端口差异报错或带外回显），单纯记录「TTL=0 域名被解析」不算命中。

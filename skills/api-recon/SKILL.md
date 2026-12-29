@@ -1,9 +1,9 @@
 ---
 name: api-recon
-description: 收集网站API接口时调用该skill。
+description: "收集网站 API 接口、前端路由与参数结构时调用该 skill，并衔接 api-fuzz-brain / web-hunter 进行深测。"
 tags:
-  cwe: [CWE-200]
-  attack: [T1595.002]
+  cwe: [CWE-200, CWE-284, CWE-540]
+  attack: [T1595.002, T1592]
   class: [recon, api-surface]
 ---
 
@@ -13,41 +13,37 @@ tags:
 
 ---
 
-## 边界与禁止（Agent 必读 · 违反即越界）
+## 分工与衔接（Agent 必读）
 
-本 skill **仅做 API / 参数面侦察**，不是漏洞挖掘或渗透利用阶段。
+本 skill 负责 **API / 参数面与前端路由侦察**；当侦察阶段发现可疑鉴权绕过、注入、IDOR 或业务异常信号时，记录事实并将接口清单与参数候选移交 **`api-fuzz-brain`**、**`web-hunter`** 或 **`api-security-testing`** 接力深测，不在本阶段混跑暴力重放或破坏性操作。
 
-### 任务边界
+### 职责划分与移交
 
-| 范围 | 允许 | 禁止 |
+| 范围 | 本阶段聚焦 | 发现利用信号时的移交 |
 |---|---|---|
-| **目标** | 枚举 path、method、参数、路由、UI 触发点 | SQLi/XSS/越权/爆破/fuzz 漏洞、改包攻击、破坏性操作 |
-| **鉴权** | Hook + stub/mock 绕过**客户端**登录门 | 向用户索要或猜测账号密码；尝试真实登录表单提交 |
-| **运行时** | 无凭据下 hook 接口，用 mock 响应让 SPA 进入登录后壳层 | 依赖真实后端会话才能继续的流程 |
+| **目标** | 枚举 path、method、参数、路由、UI 触发点 | 将高危/可疑端点与参数移交 `api-fuzz-brain` / `web-hunter` / `api-security-testing` |
+| **鉴权** | Hook + stub/mock 绕过**客户端**登录门以撑开前端路由 | 若获真实凭据或需测真实越权/认证绕过，移交 `web-hunter` (`auth_matrix`) / `api-security-testing` |
+| **运行时** | 无凭据下 hook 接口，用 mock 响应让 SPA 进入登录后壳层 | 需要真实会话动态验证或人工清障时，结合 `web_crawl_spa` / `web_crawl_state_graph` / `request_human_browser_clearance` |
 
 ### 无凭据动态分析（Phase 3 默认）
 
 1. 通过 `preload.js` / `runtime_harvest.js` **拦截并 stub** 登录、权限、菜单等 bootstrap 接口；
 2. 对业务查询接口返回 **结构正确、业务码成功、数据可为空** 的 mock body；
 3. 使前端在无后端或 401 环境下仍能渲染登录后页面，从而触发更多 XHR/fetch/WebSocket；
-4. **空数据、空白表格、占位 UI 均属预期**——勿为此转向真实登录或漏洞测试。
+4. **空数据、空白表格、占位 UI 均属预期**——先录全 outbound 请求，再把发现的接口与参数交给 `api-fuzz-brain` / `web-hunter` 做漏洞验证。
 
-**一句话**：用 mock 撑开前端路由与组件挂载，**只录 outbound 请求**；后端返回什么不重要，重要的是前端**还会发哪些接口**。
+**一句话**：用 mock 撑开前端路由与组件挂载，**优先录全 outbound 请求**；拿到端点与参数矩阵后，移交 `api-fuzz-brain` / `web-hunter` 进行深度测试。
 
-### 流程硬禁止
+### 流程规范与效率指南
 
-| 禁止 | 替代做法 |
+| 常规建议 | 目的与衔接 |
 |---|---|
-| Phase 1 完成前 grep/curl/Read 主 entry `index-*.js` 提取 API path | 跑 `OUTDIR/harvest_static.py` |
-| 手写 `extract_apis.py` 等替代 harvest 的脚本 | 改 `OUTDIR/harvest_static.py` 后重跑 |
-| 同一 grep/命令失败 ≥2 次仍重复 | 换策略：读 tool_logs、改 harvest、查 reference |
-| 跳过门禁 A/B，直接跑 `scripts/` 原版 | 复制到 OUTDIR 并按目标改 |
-| 真实用户名/密码、OTP、OAuth 等鉴权 | stub/mock（见上文） |
-| 以「拿真实数据」为由跳过 stub，做越权/注入测试 | 只录 outbound，属 recon 边界 |
-| 删除、导出敏感数据、批量写等不可逆操作 | coverage 点击亦同 |
-| 未完成 runtime + 动态枚举，声称已获全部页面和接口 | 见「完成定义」或标注局限 |
-| 未完成参数触发矩阵 + diff，声称已掌握全部参数 | Phase 3b 矩阵 + Phase 5 diff |
-| 用单一 runtime 样本推断必填/可选 | 多样本 diff 或校验规则/错误反推 |
+| Phase 1 优先运行 `OUTDIR/harvest_static.py`（或 `js_audit`） | 避免对大 bundle 手工逐条 curl/Read 导致上下文溢出 |
+| 在 `OUTDIR/` 内改写模板脚本后再运行 | 保持 `skills/api-recon/scripts/` 原版干净；记录改动到 `CHANGES.md` |
+| 同一 grep/命令失败时先查 `tool_logs` 或调整 regex/策略 | 及时切换 `extract_route_map.py` / `runtime_harvest.js` |
+| 将 stub mock 与真实后端响应分开标注 | 交接给 `api-fuzz-brain` / `web-hunter` 时避免误把 mock 当真鉴权通过 |
+| 覆盖率确认后再声明完整 | 未完成 runtime 或权限树还原时，在 `site_map.json` 标注局限并继续移交 |
+| 多样本 diff 推断参数必填/可选 | 结合 Phase 3b 矩阵、Phase 5 diff 与 400 错误反推确认参数约束 |
 
 ---
 
@@ -107,14 +103,14 @@ tags:
 
 ---
 
-## 工具与输出约束
+## 大文件与输出控制
 
-| 约束 | 说明 |
+| 建议 | 说明 |
 |---|---|
-| 大文件 | >100KB 的 `index-*.js` **禁止** Read/grep 进上下文；用 OUTDIR 脚本批处理 |
-| grep 输出 | 必须 `\| head -20` 或 `-m 5`；对话只保留 path 摘要，勿贴 bundle 片段 |
-| 校验 | 用 `wc -l`、`ls \| wc -l`；勿 Read 整目录 |
-| regex 初探 | 可选、≤1 次、仅 ≤50KB 小 chunk 或 HTML；正式静态以 harvest 为准 |
+| 大文件处理 | 对体积较大的 `index-*.js` 优先用 `OUTDIR/harvest_static.py` / `js_audit` 批处理或定向切片检索，避免整文件塞满上下文；确需定位签名/加密/路由逻辑时可定向切片读取 |
+| grep 输出 | 建议配合 `head` / `-m` 控制输出条数；对话中保留核心 path 与参数摘要 |
+| 产物校验 | 用 `wc -l`、`ls \| wc -l` 确认生成文件完整度 |
+| 正则探索 | 先小样本试探正则再回填 `OUTDIR/harvest_static.py`，按需迭代直至提取稳定 |
 | reference | 配方/模板/排障见 [reference.md](reference.md)，勿重复 inline 全文 |
 
 ---
@@ -170,19 +166,19 @@ api_contract(base_url="https://target.example.com")
 ```
 
 **拿到契约后**：
-- 契约里的接口清单 → 直接进 Phase 4（权限树还原）与参数分析，**可以跳过 Phase 1/3**；
-- 契约里的 `auth_required` 标记 → **需要鉴权的那批接口是越权挖掘的核心对象**，单独列出来看；
-- 契约里没有的接口（后端支持但没写进契约的）→ 仍要靠 Phase 1/3 补。
+- 契约里的接口清单 → 直接写入接口清单与 `api_surface_ingest` 种子，加速进入 Phase 1b（参数逆向）与 Phase 4（权限树还原）；
+- 契约里的 `auth_required` 标记 → **需要鉴权的那批接口是越权挖掘的核心对象**，单独列出来移交 `web-hunter` / `api-security-testing`；
+- **不要因拿到契约而无条件跳过 Phase 1/3**：若目标包含前端 SPA/JS bundle，仍需运行 Phase 1 抓取 `recon/js/*.js`（Phase 4 权限树还原依赖它）并补齐契约未记载的隐藏前端/运行时接口；仅在纯后端 API、确认无前端 bundle 时才精简前端动态步骤。
 
 **没找到契约很常见**（很多站点不暴露）→ 直接进 Phase 1，不要在这里耗时间。
 
-> 契约是**接口清单，不是漏洞**。拿到清单后是否可打、怎么打，交回 vuln-hunting 的方法论判断。
+> 契约是**接口清单，不是漏洞**。拿到清单后移交 `api-fuzz-brain` / `web-hunter` / `vuln-hunting` 做参数校验与漏洞验证。
 
 ---
 
 ## Phase 1 — 静态
 
-遵守 [脚本与门禁](#脚本与门禁) · [工具与输出约束](#工具与输出约束)。
+遵守 [脚本与门禁](#脚本与门禁) · [大文件与输出控制](#大文件与输出控制)。
 
 ```bash
 python3 recon/harvest_static.py <BASE_URL> <OUTDIR>
@@ -200,7 +196,7 @@ ls OUTDIR/js | wc -l
 
 ### Phase 1b — 参数逆向
 
-path 来自 Phase 1；参数字段须单独 recon。grep 规则见 [工具与输出约束](#工具与输出约束)。
+path 来自 Phase 1；参数字段须单独 recon。grep 规则见 [大文件与输出控制](#大文件与输出控制)。
 
 **完成标准**：重要接口能答——字段名、传输位置、类型推断、是否必填、样本值、置信度。
 
@@ -213,7 +209,7 @@ path 来自 Phase 1；参数字段须单独 recon。grep 规则见 [工具与输
 | 传统 form | urlencoded | `<form>`、`FormData` |
 | 文件上传 | multipart | `FormData.append` |
 | 路径参数 | `/user/:id` | 路由表 + `useParams` / `$route.params` |
-| 加密/签名 | 包进 `sign`/`data` | Hook 加密函数入参（reference D 节） |
+| 加密/签名 | 包进 `sign`/`data` | Hook 加密函数入参（[reference.md](reference.md) D 节与 J5 节） |
 
 产出：每接口标注 `transport: query|json|form|graphql|encrypted`。
 
@@ -303,7 +299,7 @@ coverage 每轮导出：`__API_RECON_LOG__`、`__API_RECON_DETAIL__`、`__API_RE
 
 ## Phase 3 — 运行时
 
-须已过门禁 B；遵守 [边界与禁止](#边界与禁止agent-必读--违反即越界) · 无凭据 mock 策略。
+须已过门禁 B；遵守 [分工与衔接（Agent 必读）](#分工与衔接agent-必读) · 无凭据 mock 策略。
 
 `config.json` 设置 `"runtimeMode": "depth" | "coverage" | "both"`（模板见 reference）。
 
@@ -316,13 +312,13 @@ coverage 每轮导出：`__API_RECON_LOG__`、`__API_RECON_DETAIL__`、`__API_RE
 | L3 兜底 | 未命中 L1 的 `/api` 等 | 空成功体，撑开 UI |
 
 - **depth**：fake auth + `forward` 改业务码 + `stubs`；遍历 `routes`（hash/history）；产出 `runtime_api.json`
-- **coverage**：**document-start** 注入 `preload.js`（CDP `addScriptToEvaluateOnNewDocument` 或 Userscript）
+- **coverage**：**document-start** 注入 `preload.js`（可通过 ARTEX 原生浏览器工具 `web_crawl_spa` / `web_crawl_state_graph`、CDP `addScriptToEvaluateOnNewDocument` 或 `playwright-cli` 执行）
 
 验证：`window.__API_RECON_PRELOAD__` 存在；业务 path 不回 `/login`。
 
 ```bash
-cd recon && npm install
-node runtime_harvest.js config.json
+# 离线/沙箱环境直接复用预装的依赖目录（NODE_PATH 指向 skills/api-recon/scripts/node_modules 或系统全局包），无需联网执行 npm install
+NODE_PATH="${ARTEX_NODE_MODULES:-${SKILL_DIR}/scripts/node_modules}" node recon/runtime_harvest.js recon/config.json
 ```
 
 ### 3b — coverage 动态枚举（必做）
@@ -404,9 +400,9 @@ stub 检查：外层 `response_code` 与拦截器门一致；flat codes 与 tree
 
 从 `param_samples.json` diff，**无通用合并脚本**。置信度规则见 reference J7（高/中/低/待触发）。
 
-### 5c — 错误反推
+### 5c — 错误反推与移交
 
-授权范围内可发不完整请求读 400（**属参数 recon，非漏洞测试**）：`field 'x' is required`、枚举错误等。注意 `data` 包装、`variables`、加密前 `bizData`。
+授权范围内可发不完整请求读 400（补全必填字段约束）：`field 'x' is required`、枚举错误等。注意 `data` 包装、`variables`、加密前 `bizData`。完成 `site_map.json` / `api_merged.txt` / `params_merged.json` 后，将可测端点与参数候选移交 `api-fuzz-brain`、`web-hunter` 或 `api-security-testing`。
 
 报告须注明：runtimeMode、静态/运行时 API 数、参数置信度、未覆盖模块、相对参考脚本的 `CHANGES.md` 摘要。
 

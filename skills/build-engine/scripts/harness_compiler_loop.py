@@ -9,6 +9,7 @@ and iteratively repairs compilation and linker errors until 100% clean compilati
 import os
 import sys
 import re
+import shutil
 import hashlib
 import json
 import shlex
@@ -24,36 +25,93 @@ if SCRIPT_DIR not in sys.path:
 
 from entrypoint_analyzer import EntrypointAnalyzer
 
+
+def _scaled_timeout(base: float) -> float:
+    raw = (os.environ.get("ARTEX_TIMEOUT_SCALE") or "").strip()
+    try:
+        scale = float(raw) if raw else 1.0
+    except ValueError:
+        scale = 1.0
+    return max(0.2, base * max(0.1, scale))
+
+
+def _truncate_text(text: str, default_limit: int) -> str:
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    try:
+        lim = int(raw) if raw else default_limit
+    except ValueError:
+        lim = default_limit
+    if lim <= 0:
+        return text
+    return text[:lim]
+
+
+def _file_defines_main(path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    if path.endswith((".c", ".cpp", ".cc", ".cxx")):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as sf:
+                return bool(re.search(r"\b(?:int|void)\s+main\s*\(", sf.read()))
+        except Exception:
+            return False
+    if path.endswith((".o", ".obj", ".a")):
+        nm = shutil.which("nm")
+        if nm:
+            try:
+                res = subprocess.run(
+                    [nm, "-g", "--defined-only", path],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=_scaled_timeout(5.0),
+                )
+                if res.returncode == 0 and re.search(r"\bT\s+_?main\b", res.stdout):
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 def check_compiler_fuzzer_support(compiler: str) -> bool:
     """Checks whether compiler can compile AND link -fsanitize=fuzzer (Clang LibFuzzer)."""
     try:
         with tempfile.TemporaryDirectory(prefix="artex_fzchk_") as td:
             src = os.path.join(td, "probe.c")
-            out = os.path.join(td, "probe")
+            out = os.path.join(td, "probe.exe" if os.name == "nt" else "probe")
             with open(src, "w", encoding="utf-8") as f:
                 f.write("#include <stddef.h>\n#include <stdint.h>\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t s){ (void)d; (void)s; return 0; }\n")
             res = subprocess.run(
                 [compiler, "-fsanitize=fuzzer", src, "-o", out],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=15,
+                timeout=_scaled_timeout(15.0),
             )
             return res.returncode == 0 and os.path.exists(out)
     except Exception:
         return False
 
+
 def find_compiler(is_cpp: bool = False) -> str:
-    """Discovers available Clang compiler binary."""
+    """Discovers available Clang/GCC compiler binary across POSIX and Windows."""
     env_var = "CXX" if is_cpp else "CC"
     if os.environ.get(env_var):
         return os.environ[env_var]
 
-    cands = ["clang++", "g++", "/usr/bin/clang++", "/usr/bin/g++"] if is_cpp else ["clang", "gcc", "/usr/bin/clang", "/usr/bin/gcc"]
+    if os.name == "nt":
+        cands = ["clang++.exe", "g++.exe", "clang++", "g++"] if is_cpp else ["clang.exe", "gcc.exe", "clang", "gcc"]
+    else:
+        cands = ["clang++", "g++", "/usr/bin/clang++", "/usr/bin/g++"] if is_cpp else ["clang", "gcc", "/usr/bin/clang", "/usr/bin/gcc"]
     for c in cands:
+        resolved = shutil.which(c) or (c if os.path.isabs(c) and os.path.isfile(c) else None)
+        if not resolved:
+            continue
         try:
-            res = subprocess.run([c, "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            res = subprocess.run([resolved, "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=_scaled_timeout(5.0))
             if res.returncode == 0:
-                return c
+                return resolved
         except Exception:
             continue
     return "clang++" if is_cpp else "clang"
@@ -88,8 +146,9 @@ class HarnessCompilerLoop:
         ext = ".cpp" if self.is_cpp else ".c"
         san_tag = self.sanitizer.replace("+", "_")
         suffix = f"_{san_tag}" if san_tag not in ("", "asan", "asan_ubsan") else ""
+        exe_ext = ".exe" if os.name == "nt" else ""
         self.harness_path = os.path.join(self.out_dir, f"fuzz_{self.func_name}{ext}")
-        self.binary_path = os.path.join(self.out_dir, f"fuzz_{self.func_name}{suffix}_bin")
+        self.binary_path = os.path.join(self.out_dir, f"fuzz_{self.func_name}{suffix}_bin{exe_ext}")
 
     def run_repair_loop(self, max_rounds: int | None = None) -> dict:
         if max_rounds is None:
@@ -106,7 +165,7 @@ class HarnessCompilerLoop:
 
         unlimited = max_rounds == 0
         stall_cutoff = max(1, int(os.environ.get("ARTEX_STALL_CUTOFF") or 4))
-        effective_max = max(stall_cutoff * 8, 32) if unlimited else max_rounds
+        unlimited_cap = int(os.environ.get("ARTEX_HARNESS_UNLIMITED_CAP") or 128)
 
         repairs_applied = []
         last_compiler_output = ""
@@ -114,7 +173,13 @@ class HarnessCompilerLoop:
         prev_diag_hash = ""
         dup_diag_streak = 0
 
-        for round_idx in range(1, effective_max + 1):
+        round_idx = 0
+        while True:
+            round_idx += 1
+            if not unlimited and round_idx > max_rounds:
+                break
+            if unlimited and unlimited_cap > 0 and round_idx > unlimited_cap:
+                break
             rounds_used = round_idx
             # 1. Synthesize current harness source (or use LLM-repaired override code)
             harness_code = self.harness_override_code or self._generate_harness_source()
@@ -194,7 +259,7 @@ class HarnessCompilerLoop:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=_scaled_timeout(30.0)) as resp:
                 body = json.loads(resp.read().decode("utf-8", errors="replace"))
             repaired = str(body.get("repaired_code") or "").strip()
             if repaired and "LLVMFuzzerTestOneInput" in repaired:
@@ -203,19 +268,45 @@ class HarnessCompilerLoop:
             pass
         return ""
 
-    def _generate_harness_source(self) -> str:
-        """Generates candidate C/C++ harness source."""
-        includes_lines = []
-        includes_lines.append("#include <stdint.h>")
-        includes_lines.append("#include <stddef.h>")
-        includes_lines.append("#include <stdlib.h>")
-        includes_lines.append("#include <string.h>")
+    @staticmethod
+    def _is_cpp_header(hdr_path: str) -> bool:
+        if hdr_path.lower().endswith((".hpp", ".hxx", ".hh")):
+            return True
+        try:
+            with open(hdr_path, "r", encoding="utf-8", errors="replace") as hf:
+                txt = hf.read(16384)
+            return bool(re.search(r"\b(?:namespace|class|template)\b", txt))
+        except Exception:
+            return False
 
+    def _generate_harness_source(self) -> str:
+        """Generates candidate C/C++ harness source with extern C header wrapping."""
+        includes_lines = [
+            "#include <stdint.h>",
+            "#include <stddef.h>",
+            "#include <stdlib.h>",
+            "#include <string.h>",
+        ]
+
+        c_hdrs = []
+        cpp_hdrs = []
         for h in sorted(list(self.headers_included)):
-            if os.path.isabs(h):
-                includes_lines.append(f'#include "{h}"')
+            norm_h = h.replace("\\", "/")
+            inc_stmt = f'#include "{norm_h}"' if os.path.isabs(h) or "/" in norm_h else f'#include <{norm_h}>'
+            if self.is_cpp and not self._is_cpp_header(h):
+                c_hdrs.append(inc_stmt)
             else:
-                includes_lines.append(f'#include <{h}>')
+                cpp_hdrs.append(inc_stmt)
+
+        includes_lines.extend(cpp_hdrs)
+        if c_hdrs:
+            includes_lines.append("#ifdef __cplusplus")
+            includes_lines.append('extern "C" {')
+            includes_lines.append("#endif")
+            includes_lines.extend(c_hdrs)
+            includes_lines.append("#ifdef __cplusplus")
+            includes_lines.append("}")
+            includes_lines.append("#endif")
 
         params = self.analysis.get("parameters", [])
         lifecycle = self.analysis.get("lifecycle", {})
@@ -239,7 +330,7 @@ class HarnessCompilerLoop:
         total_scalar_bytes = 0
         for idx, p in enumerate(params):
             role = p.get("role", "BUFFER_DATA")
-            p_type = p.get("type", "const uint8_t *")
+            p_type = re.sub(r"\s+", " ", p.get("type", "const uint8_t *")).strip()
             if role in ("SCALAR_NUMERIC", "SCALAR"):
                 p_low = p_type.lower()
                 if "64" in p_low or "long" in p_low or "size_t" in p_low or "double" in p_low:
@@ -259,7 +350,7 @@ class HarnessCompilerLoop:
         for idx, p in enumerate(params):
             role = p.get("role", "BUFFER_DATA")
             p_name = p.get("name", f"arg_{idx}")
-            p_type = p.get("type", "const uint8_t *")
+            p_type = re.sub(r"\s+", " ", p.get("type", "const uint8_t *")).strip()
 
             if role in ("STRUCT_POINTER", "CONTEXT_HANDLE"):
                 if lifecycle.get("has_lifecycle"):
@@ -268,7 +359,7 @@ class HarnessCompilerLoop:
                     body_lines.append(f"    {p_type} {p_name} = NULL;")
                     call_args.append(p_name)
             elif role == "BUFFER_DATA":
-                cast = f"({p_type})" if "uint8_t" not in p_type else ""
+                cast = f"({p_type})" if p_type not in ("const uint8_t *", "const uint8_t*") else ""
                 call_args.append(f"{cast}(Data + {buf_offset})")
             elif role == "BUFFER_SIZE":
                 call_args.append(f"(Size >= {buf_offset} ? (Size - {buf_offset}) : 0)")
@@ -283,9 +374,10 @@ class HarnessCompilerLoop:
             elif role in ("SCALAR_NUMERIC", "SCALAR"):
                 sc_off = scalar_offsets[idx]
                 sc_sz = scalar_steps[idx]
-                body_lines.append(f"    {p_type} val_{idx} = 0;")
-                body_lines.append(f"    if (Size >= (size_t){sc_off} + sizeof({p_type})) {{")
-                body_lines.append(f"        memcpy(&val_{idx}, Data + {sc_off}, sizeof({p_type}) <= {sc_sz} ? sizeof({p_type}) : {sc_sz});")
+                decl_type = p_type[len("const "):].strip() if p_type.startswith("const ") else p_type
+                body_lines.append(f"    {decl_type} val_{idx} = 0;")
+                body_lines.append(f"    if (Size >= (size_t){sc_off} + sizeof({decl_type})) {{")
+                body_lines.append(f"        memcpy(&val_{idx}, Data + {sc_off}, sizeof({decl_type}) <= {sc_sz} ? sizeof({decl_type}) : {sc_sz});")
                 body_lines.append("    }")
                 call_args.append(f"val_{idx}")
             else:
@@ -330,7 +422,7 @@ ARTEX_NO_SANCOV static void _artex_log_cmp(uint64_t a, uint64_t b, int bits) {{
         if (p && *p) _artex_cmp_fp = fopen(p, "ab");
     }}
     if (_artex_cmp_fp && a != b) {{
-        fprintf(_artex_cmp_fp, "CMP%d %llx %llx\\n", bits, (unsigned long long)a, (unsigned long long)b);
+        fprintf(_artex_cmp_fp, "[CMP%d] arg1=0x%llx arg2=0x%llx\\n", bits, (unsigned long long)a, (unsigned long long)b);
         fflush(_artex_cmp_fp);
     }}
 }}
@@ -485,14 +577,24 @@ ARTEX_NO_SANCOV int main(int argc, char **argv) {{
         for d in self.definitions:
             cmd.append(d)
 
-        # Add project object files and extra sources
+        # Add project object files and extra sources (skipping files that define main())
         for obj in self.object_files:
-            cmd.append(obj)
+            if not _file_defines_main(obj):
+                cmd.append(obj)
         for src in self.extra_sources:
-            cmd.append(src)
+            if not _file_defines_main(src):
+                cmd.append(src)
 
         try:
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_scaled_timeout(120.0),
+            )
             success = (res.returncode == 0) and os.path.exists(self.binary_path)
             output = res.stderr if res.stderr else res.stdout
             return success, output
@@ -500,41 +602,52 @@ ARTEX_NO_SANCOV int main(int argc, char **argv) {{
             return False, str(e)
 
     def _diagnose_and_repair(self, compiler_out: str) -> list:
-        """Analyzes compiler diagnostics and updates compilation state."""
+        """Analyzes Clang/GCC compiler diagnostics and updates compilation state."""
         fixes = []
+        q_open = r"['\u2018`]"
+        q_close = r"['\u2019']"
 
-        # 1. Missing Header / Unknown Type: error: unknown type name '(?P<type>[^']+)'
-        for m in re.finditer(r"error: unknown type name '(?P<type>[^']+)'", compiler_out):
-            missing_type = m.group('type')
-            hdr = self._find_header_for_symbol(missing_type)
-            if hdr and hdr not in self.headers_included:
-                self.headers_included.add(hdr)
-                fixes.append(f"Added missing header '{hdr}' for type '{missing_type}'")
+        # 1. Missing Header / Unknown Type
+        type_pats = (
+            rf"error:\s*unknown type name\s+{q_open}(?P<type>[^{q_close[1:-1]}]+){q_close}",
+            rf"error:\s*{q_open}(?P<type>[^{q_close[1:-1]}]+){q_close}\s+does not name a type",
+        )
+        for tpat in type_pats:
+            for m in re.finditer(tpat, compiler_out):
+                missing_type = m.group("type").strip()
+                hdr = self._find_header_for_symbol(missing_type)
+                if hdr and hdr not in self.headers_included:
+                    self.headers_included.add(hdr)
+                    fixes.append(f"Added missing header '{hdr}' for type '{missing_type}'")
 
-        # 2. Undeclared Identifier / Function: error: use of undeclared identifier '(?P<id>[^']+)'
-        for m in re.finditer(r"error: (?:use of undeclared identifier|call to undeclared function) '(?P<id>[^']+)'", compiler_out):
-            ident = m.group('id')
-            hdr = self._find_header_for_symbol(ident)
-            if hdr and hdr not in self.headers_included:
-                self.headers_included.add(hdr)
-                fixes.append(f"Added missing header '{hdr}' for identifier '{ident}'")
+        # 2. Undeclared Identifier / Function (Clang + GCC)
+        id_pats = (
+            rf"error:\s*(?:use of undeclared identifier|call to undeclared function)\s+{q_open}(?P<id>[^{q_close[1:-1]}]+){q_close}",
+            rf"error:\s*{q_open}(?P<id>[^{q_close[1:-1]}]+){q_close}\s+was not declared in this scope",
+            rf"(?:error|warning):\s*implicit declaration of function\s+{q_open}(?P<id>[^{q_close[1:-1]}]+){q_close}",
+        )
+        for ipat in id_pats:
+            for m in re.finditer(ipat, compiler_out):
+                ident = m.group("id").strip()
+                hdr = self._find_header_for_symbol(ident)
+                if hdr and hdr not in self.headers_included:
+                    self.headers_included.add(hdr)
+                    fixes.append(f"Added missing header '{hdr}' for identifier '{ident}'")
 
-        # 3. Undefined Reference (Linker error): undefined reference to `(?P<sym>[^']+)'
-        for m in re.finditer(r"undefined (?:reference to `|symbol: )(?P<sym>[^'\n]+)", compiler_out):
-            sym = m.group('sym').strip()
-            # Search for source or object file implementing sym
+        # 3. Undefined Reference (Clang/GCC/MSVC linker diagnostics)
+        for m in re.finditer(rf"undefined (?:reference to\s+{q_open}|symbol:\s*)(?P<sym>[^'\u2019\n]+)", compiler_out):
+            sym = m.group("sym").strip()
             src_or_obj = self._find_source_or_object_for_symbol(sym)
             if src_or_obj:
                 if src_or_obj.endswith((".o", ".a", ".obj")) and src_or_obj not in self.object_files:
                     self.object_files.append(src_or_obj)
                     fixes.append(f"Linked object file '{os.path.basename(src_or_obj)}' to resolve '{sym}'")
-                elif src_or_obj.endswith((".c", ".cpp", ".cc")) and src_or_obj not in self.extra_sources:
+                elif src_or_obj.endswith((".c", ".cpp", ".cc", ".cxx")) and src_or_obj not in self.extra_sources:
                     self.extra_sources.append(src_or_obj)
                     fixes.append(f"Linked source file '{os.path.basename(src_or_obj)}' to resolve '{sym}'")
 
-        # 4. C++ Linkage mismatch: undefined reference in C++ mode without extern "C"
+        # 4. C++ Linkage mismatch: undefined reference in C mode without extern "C"
         if not self.is_cpp and "undefined reference" in compiler_out:
-            # Try switching to C++ compiler with extern C
             self.is_cpp = True
             fixes.append("Switched harness compilation unit to C++ mode")
 
@@ -542,7 +655,8 @@ ARTEX_NO_SANCOV int main(int argc, char **argv) {{
 
     def _find_header_for_symbol(self, symbol: str) -> str:
         """Searches project headers for definition of a symbol."""
-        for root, _, files in os.walk(self.project_dir):
+        for root, dirnames, files in os.walk(self.project_dir):
+            dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", "__pycache__") and not d.startswith(".artex_")]
             for f in files:
                 if f.endswith((".h", ".hpp", ".hxx")):
                     f_path = os.path.join(root, f)
@@ -555,18 +669,27 @@ ARTEX_NO_SANCOV int main(int argc, char **argv) {{
         return ""
 
     def _find_source_or_object_for_symbol(self, symbol: str) -> str:
-        """Searches project directory for source or object defining symbol."""
-        # Clean symbol name of any C++ mangling prefixes
+        """Searches project directory for source or object defining symbol (excluding main() units)."""
         clean_sym = symbol.split('(')[0].strip()
-        for root, _, files in os.walk(self.project_dir):
+        for root, dirnames, files in os.walk(self.project_dir):
+            dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", "__pycache__") and not d.startswith(".artex_")]
             for f in files:
                 if f.endswith((".o", ".a")):
                     f_path = os.path.join(root, f)
+                    if _file_defines_main(f_path):
+                        continue
                     try:
-                        import shutil, subprocess
                         nm = shutil.which("nm")
                         if nm:
-                            res = subprocess.run([nm, "-g", "--defined-only", "-C", f_path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=3)
+                            res = subprocess.run(
+                                [nm, "-g", "--defined-only", "-C", f_path],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=_scaled_timeout(3.0),
+                            )
                             if res.returncode == 0 and re.search(r'\b' + re.escape(clean_sym) + r'(?:\(|$|\s)', res.stdout):
                                 return f_path
                     except Exception:
@@ -574,6 +697,8 @@ ARTEX_NO_SANCOV int main(int argc, char **argv) {{
                     continue
                 elif f.endswith((".c", ".cpp", ".cc", ".cxx")):
                     f_path = os.path.join(root, f)
+                    if _file_defines_main(f_path):
+                        continue
                     try:
                         with open(f_path, "r", encoding="utf-8", errors="replace") as sf:
                             if re.search(r'\b' + re.escape(clean_sym) + r'\s*\(', sf.read()):

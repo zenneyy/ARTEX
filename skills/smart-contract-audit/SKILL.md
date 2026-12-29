@@ -54,8 +54,8 @@ contract ExploitProofTest is Test {
     address public victim = address(0xdead);
 
     function setUp() public {
-        // 1. Fork 指定高度主网，确保链上状态确定性
-        vm.createSelectFork("https://eth.llamarpc.com", 19500000);
+        // 1. Fork 指定高度主网（通过环境变量传入 RPC 与区块高度，避免硬编码节点），确保链上状态确定性
+        vm.createSelectFork(vm.envString("ETH_RPC_URL"), vm.envUint("FORK_BLOCK"));
 
         // 2. 绑定目标合约地址
         target = IVulnerableProtocol(0x1111111111111111111111111111111111111111);

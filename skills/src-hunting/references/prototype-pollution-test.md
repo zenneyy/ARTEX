@@ -182,7 +182,7 @@ Prioritize use on **authorized** targets; automated tools can cause side effects
 
 # Prototype Pollution Advanced — RCE & Gadget Exploitation
 
-### PP 打到模板 RCE（短表有指针）
+## PP 打到模板 RCE（短表有指针）
 
 认：Node / Express；JSON 或 query 能把 `__proto__` / `constructor.prototype` 写进去（先用 `{"__proto__":{"pptest123":"1"}}`，干净请求还看得到副作用）；后面有 `res.render`、EJS、Pug、Handlebars，或会 `child_process.spawn`。
 
@@ -435,7 +435,7 @@ Object.defineProperty(Object.prototype, '__proto__', {
    ├── Any Node.js with child_process → shell/NODE_OPTIONS (Section 1.1)
    ├── Client-side jQuery → DOM gadgets (Section 2.1)
    ├── Client-side Lodash → template/sourceURL (Section 2.2)
-   └── Unknown → try KNOWN_GADGETS.md systematically
+   └── Unknown → try gadgets from [附件：KNOWN_GADGETS](#附件known_gadgets) systematically
 
 4. Craft RCE/XSS payload matching gadget
 
@@ -446,7 +446,7 @@ Object.defineProperty(Object.prototype, '__proto__', {
 
 ---
 
-## 6. DECISION TREE
+## 6. RCE/XSS GADGET DECISION TREE
 
 ```
 Confirmed prototype pollution?
@@ -459,7 +459,7 @@ Confirmed prototype pollution?
 │   │   │   ├── Pug → __proto__.block (Section 1.3)
 │   │   │   ├── Handlebars → __proto__.type (Section 1.4)
 │   │   │   ├── Nunjucks → __proto__.type (Section 1.5)
-│   │   │   └── Unknown → try each gadget from KNOWN_GADGETS.md
+│   │   │   └── Unknown → try each gadget from [附件：KNOWN_GADGETS](#附件known_gadgets)
 │   │   │
 │   │   ├── child_process used anywhere?
 │   │   │   ├── YES → __proto__.shell + NODE_OPTIONS (Section 1.1)
@@ -468,7 +468,7 @@ Confirmed prototype pollution?
 │   │   └── No known gadget?
 │   │       ├── Try status code pollution: __proto__.status = 555
 │   │       ├── Try header pollution: __proto__.content-type
-│   │       └── Check KNOWN_GADGETS.md for framework match
+│   │       └── Check [附件：KNOWN_GADGETS](#附件known_gadgets) for framework match
 │   │
 │   └── CLIENT-SIDE
 │       ├── jQuery loaded?

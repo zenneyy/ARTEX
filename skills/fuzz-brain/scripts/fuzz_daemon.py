@@ -51,10 +51,37 @@ from datetime import datetime, timezone
 
 # ─── Constants ────────────────────────────────────────────────────────────
 
-DEFAULT_PLATEAU_TIMEOUT = 60      # seconds with zero new edges → stagnation
-TELEMETRY_POLL_INTERVAL  = 0.5    # seconds between telemetry reads
-COVERAGE_WINDOW_SIZE     = 120    # number of coverage samples in sliding window
-MAX_CRASH_TRACE_BYTES    = 8192   # max ASan trace stored per crash event
+DEFAULT_PLATEAU_TIMEOUT = 60      # seconds with zero new edges -> stagnation
+TELEMETRY_POLL_INTERVAL = 0.5     # seconds between telemetry reads
+COVERAGE_WINDOW_SIZE = 120        # number of coverage samples in sliding window
+MAX_CRASH_TRACE_BYTES = 8192      # max sanitizer trace stored per crash event
+
+
+def _resolve_timeout_scale() -> float:
+    raw = (os.environ.get("ARTEX_TIMEOUT_SCALE") or "").strip()
+    if not raw:
+        return 1.0
+    try:
+        return max(0.1, float(raw))
+    except ValueError:
+        return 1.0
+
+
+def _resolve_trace_limit() -> int:
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    if not raw:
+        return MAX_CRASH_TRACE_BYTES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return MAX_CRASH_TRACE_BYTES
+
+
+def _clip_trace(text: str, default_limit: int = MAX_CRASH_TRACE_BYTES) -> str:
+    lim = _resolve_trace_limit() if default_limit == MAX_CRASH_TRACE_BYTES else default_limit
+    if lim <= 0 or len(text) <= lim:
+        return text
+    return text[-lim:]
 
 # ─── Telemetry Parsing ───────────────────────────────────────────────────
 
@@ -94,7 +121,8 @@ _TSAN_HEADER_RE = re.compile(r"WARNING:\s*ThreadSanitizer:\s*([\w\- ]+)")
 _UBSAN_HEADER_RE = re.compile(r"runtime error:\s*([^\r\n]+)")
 _JAZZER_HEADER_RE = re.compile(r"FuzzerSecurityIssue\w+:\s*([^\r\n]+)")
 _DEADLY_RE = re.compile(r"(?:AddressSanitizer|MemorySanitizer|libFuzzer):\s*(?:DEADLYSIGNAL|deadly signal)")
-_CMP_LINE_RE = re.compile(r"\[(?:CMP(?:8|16|32|64)|STRCMP|MEMCMP)\]")
+_CMP_LINE_RE = re.compile(r"(?:\[(?:CMP(?:8|16|32|64)|STRCMP|MEMCMP)\]|^(?:CMP(?:8|16|32|64)|STRCMP|MEMCMP)\s+)")
+_UNIT_WRITTEN_RE = re.compile(r"Test unit written to\s+([^\r\n]+)")
 _FRAME_LINE_RE = re.compile(r"#\d+\s+0x[0-9a-fA-F]+\s+in\s+([^\r\n]+)")
 _HONGGFUZZ_STAT_RE = re.compile(r"Iterations:\s*(\d+).*?Speed:\s*(\d+)/sec.*?Edge cov:\s*(\d+)", re.I)
 
@@ -213,7 +241,12 @@ class FuzzSession:
         self._crashes: list = []
         self._seen_crash_sigs: set = set()
         self._seen_afl_crashes: set = set()
+        self._seen_artifact_crashes: set = set()
         self._pending_crash_trace_lines: list = []
+        self._active_crash: dict | None = None
+        self._emitted_crash_idx: int = 0
+        self._emitted_stag_idx: int = 0
+        self._auto_concolic_launched: bool = False
         self._stderr_buffer: str = ""
         env_cmp = os.environ.get("ARTEX_CMP_LOG", "").strip()
         self._cmp_log_path: str = env_cmp if env_cmp else os.path.join(self.artifact_dir, "cmp_trace.log")
@@ -379,13 +412,17 @@ class FuzzSession:
         else:
             self._cmp_log_path = target_env["ARTEX_CMP_LOG"]
 
-        self.proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=target_env,
-            bufsize=0,
-        )
+        popen_kw = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "env": target_env,
+            "bufsize": 0,
+        }
+        if sys.platform == "win32":
+            popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        else:
+            popen_kw["start_new_session"] = True
+        self.proc = subprocess.Popen(cmd, **popen_kw)
         self.pid = self.proc.pid
         # Launch
         self.started_at = time.time()
@@ -431,19 +468,42 @@ class FuzzSession:
         }
 
     def stop(self):
-        """Gracefully terminate the fuzzer process."""
+        """Gracefully terminate the fuzzer process tree."""
         self.stop_requested = True
+        wait_stop = max(1.0, 10.0 * _resolve_timeout_scale())
+        wait_kill = max(1.0, 5.0 * _resolve_timeout_scale())
         if self.proc and self.proc.poll() is None:
             try:
                 if sys.platform == "win32":
-                    self.proc.terminate()
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=wait_kill,
+                        )
+                    except Exception:
+                        self.proc.terminate()
                 else:
-                    self.proc.send_signal(signal.SIGTERM)
-                self.proc.wait(timeout=10)
+                    try:
+                        os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+                    except Exception:
+                        self.proc.terminate()
+                self.proc.wait(timeout=wait_stop)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=5)
+                if sys.platform != "win32":
+                    try:
+                        os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+                    except Exception:
+                        self.proc.kill()
+                else:
+                    self.proc.kill()
+                try:
+                    self.proc.wait(timeout=wait_kill)
+                except Exception:
+                    pass
 
+        self._flush_active_crash(force=True)
         with self._lock:
             self.is_running = False
             self.stopped_at = time.time()
@@ -453,16 +513,35 @@ class FuzzSession:
         return self.get_summary()
 
     def save_state(self):
-        """Persist session telemetry state safely to disk for cross-process status/recovery."""
+        """Persist session telemetry & lifecycle metadata safely to disk for cross-process control."""
         try:
             state_dir = _state_store_dir()
             os.makedirs(state_dir, mode=0o700, exist_ok=True)
             path = os.path.join(state_dir, f"{_safe_sid(self.session_id)}.json")
+            state_doc = self.get_status()
+            state_doc["binary"] = self.binary
+            state_doc["corpus_dir"] = self.corpus_dir
+            state_doc["artifact_dir"] = self.artifact_dir
+            state_doc["dict_path"] = self.dict_path
+            state_doc["max_time"] = self.max_time
+            state_doc["plateau_timeout"] = self.plateau_timeout
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(self.get_status(), f, indent=2)
+                json.dump(state_doc, f, indent=2)
         except Exception:
             pass
+
+    def pop_pending_events(self) -> list:
+        """Return newly recorded stagnation/crash events without clearing summary history."""
+        events = []
+        with self._lock:
+            while self._emitted_stag_idx < len(self._stagnation_events):
+                events.append(self._stagnation_events[self._emitted_stag_idx].to_dict())
+                self._emitted_stag_idx += 1
+            while self._emitted_crash_idx < len(self._crashes):
+                events.append(self._crashes[self._emitted_crash_idx].to_dict())
+                self._emitted_crash_idx += 1
+        return events
 
     # ── telemetry readers ─────────────────────────────────────────────
 
@@ -478,6 +557,7 @@ class FuzzSession:
         except Exception:
             pass
         finally:
+            self._flush_active_crash(force=True)
             with self._lock:
                 if self.proc and self.proc.poll() is not None:
                     self.is_running = False
@@ -738,47 +818,108 @@ class FuzzSession:
             pass
         return crash_type, fault_addr, trace_excerpt
 
-    def _dedup_signature(self, crash_type: str, trace: str) -> str:
+    def _dedup_signature(self, crash_type: str, trace: str, fault_addr: str = "") -> str:
         frames = _FRAME_LINE_RE.findall(trace)[:3]
         norm_frames = []
         for fr in frames:
             norm_frames.append(re.sub(r"\+0x[0-9a-fA-F]+|0x[0-9a-fA-F]+", "<ADDR>", fr.strip()))
-        key = f"{crash_type}|{'|'.join(norm_frames)}"
+        if norm_frames:
+            key = f"{crash_type}|{'|'.join(norm_frames)}"
+        else:
+            tail_hash = hashlib.sha256((trace or "").encode("utf-8", errors="replace")).hexdigest()[:12]
+            key = f"{crash_type}|{fault_addr}|{tail_hash}"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
     def _record_detected_crash(self, crash_type: str, fault_addr: str, trace: str, crash_input_path: str = ""):
-        sig = self._dedup_signature(crash_type, trace)
+        trace_clipped = _clip_trace(trace)
+        sig = self._dedup_signature(crash_type, trace_clipped, fault_addr=fault_addr)
         with self._lock:
             if sig in self._seen_crash_sigs:
                 return
             self._seen_crash_sigs.add(sig)
         crash_input = crash_input_path or self._find_latest_crash_input()
-        evt = CrashEvent(crash_type, fault_addr, trace, crash_input)
+        if crash_input:
+            with self._lock:
+                self._seen_artifact_crashes.add(os.path.abspath(crash_input))
+        evt = CrashEvent(crash_type, fault_addr, trace_clipped, crash_input)
         with self._lock:
             self._crashes.append(evt)
 
+    def _flush_active_crash(self, force: bool = False):
+        pending = None
+        with self._lock:
+            ac = self._active_crash
+            if not ac:
+                return
+            age = time.monotonic() - ac.get("started_at", 0.0)
+            if force or ac.get("unit_seen") or (ac.get("summary_seen") and age >= 0.2) or age >= 1.5 or len(ac["lines"]) >= 64:
+                pending = ac
+                self._active_crash = None
+        if pending:
+            full_trace = "\n".join(pending["lines"])
+            self._record_detected_crash(
+                pending["crash_type"],
+                pending["fault_address"],
+                full_trace,
+                crash_input_path=pending.get("crash_input_path", ""),
+            )
+
     def _check_crash_in_line(self, line: str):
-        """Detect ASan/MSan/TSan/UBSan/Jazzer/DEADLYSIGNAL crash headers in real-time stderr."""
+        """Buffer ASan/MSan/TSan/UBSan/Jazzer/DEADLYSIGNAL traces until stack frames & artifact path arrive."""
         with self._lock:
             self._stderr_buffer += line + "\n"
             if len(self._stderr_buffer) > MAX_CRASH_TRACE_BYTES * 2:
                 self._stderr_buffer = self._stderr_buffer[-MAX_CRASH_TRACE_BYTES:]
-            trace = self._stderr_buffer[-MAX_CRASH_TRACE_BYTES:]
 
+        header_info = None
         if (m := _ASAN_HEADER_RE.search(line)):
-            self._record_detected_crash(m.group(1), m.group(2) or "", trace)
+            header_info = (m.group(1), m.group(2) or "")
         elif (ms := _MSAN_HEADER_RE.search(line)):
-            self._record_detected_crash("msan-" + ms.group(1), "", trace)
+            header_info = ("msan-" + ms.group(1), "")
         elif (ts := _TSAN_HEADER_RE.search(line)):
-            self._record_detected_crash("tsan-" + ts.group(1).strip().lower().replace(" ", "-"), "", trace)
+            header_info = ("tsan-" + ts.group(1).strip().lower().replace(" ", "-"), "")
         elif (ub := _UBSAN_HEADER_RE.search(line)):
-            self._record_detected_crash("ubsan-" + ub.group(1).split(",")[0].strip().replace(" ", "-")[:40], "", trace)
+            header_info = ("ubsan-" + ub.group(1).split(",")[0].strip().replace(" ", "-")[:40], "")
         elif (jz := _JAZZER_HEADER_RE.search(line)):
-            self._record_detected_crash("jazzer-security-issue", jz.group(1)[:64], trace)
+            header_info = ("jazzer-security-issue", jz.group(1)[:64])
         elif _DEADLY_RE.search(line):
-            self._record_detected_crash("deadly-signal", "", trace)
+            header_info = ("deadly-signal", "")
+
+        if header_info is not None:
+            self._flush_active_crash(force=True)
+            with self._lock:
+                self._active_crash = {
+                    "crash_type": header_info[0],
+                    "fault_address": header_info[1],
+                    "lines": [line],
+                    "crash_input_path": "",
+                    "summary_seen": False,
+                    "unit_seen": False,
+                    "started_at": time.monotonic(),
+                }
+            return
+
+        flush_now = False
+        with self._lock:
+            ac = self._active_crash
+            if ac is not None:
+                ac["lines"].append(line)
+                if (um := _UNIT_WRITTEN_RE.search(line)):
+                    ac["crash_input_path"] = um.group(1).strip()
+                    ac["unit_seen"] = True
+                    flush_now = True
+                elif _ASAN_SUMMARY_RE.search(line) or "==ABORTING" in line:
+                    ac["summary_seen"] = True
+                elif len(ac["lines"]) >= 64:
+                    flush_now = True
+        if flush_now:
+            self._flush_active_crash(force=True)
         elif (sm := _ASAN_SUMMARY_RE.search(line)):
-            self._record_detected_crash(sm.group(1), "", trace)
+            with self._lock:
+                has_active = self._active_crash is not None
+                trace = self._stderr_buffer[-MAX_CRASH_TRACE_BYTES:]
+            if not has_active:
+                self._record_detected_crash(sm.group(1), "", trace)
 
     def _find_latest_crash_input(self):
         """Find the most recent crash-* file in the artifact directory."""
@@ -797,10 +938,110 @@ class FuzzSession:
 
     # ── plateau / stagnation ──────────────────────────────────────────
 
+    def _watch_incremental_crashes_and_concolic(self):
+        """Watch artifact_dir for newly created crash-* artifacts and ingest concolic/driller seeds."""
+        if self.artifact_dir and os.path.isdir(self.artifact_dir):
+            try:
+                for fn in sorted(os.listdir(self.artifact_dir)):
+                    if not (fn.startswith("crash-") or fn.startswith("leak-") or fn.startswith("oom-")):
+                        continue
+                    if fn.endswith(".txt"):
+                        continue
+                    fpath = os.path.abspath(os.path.join(self.artifact_dir, fn))
+                    if not os.path.isfile(fpath):
+                        continue
+                    with self._lock:
+                        already = fpath in self._seen_artifact_crashes
+                    if not already:
+                        with self._lock:
+                            self._seen_artifact_crashes.add(fpath)
+                        if os.path.isfile(fpath + ".txt"):
+                            trace_txt = Path(fpath + ".txt").read_text(encoding="utf-8", errors="replace")
+                        else:
+                            trace_txt = f"Artifact crash file detected: {fn}"
+                        self._record_detected_crash("artifact-crash", "", trace_txt, crash_input_path=fpath)
+            except Exception:
+                pass
+
+        # Auto-ingest concolic/driller seeds produced externally or via ARTEX_DRILLER_SEEDS_DIR
+        seed_dirs = []
+        env_driller = (os.environ.get("ARTEX_DRILLER_SEEDS_DIR") or "").strip()
+        if env_driller:
+            seed_dirs.append(env_driller)
+        if self.artifact_dir:
+            seed_dirs.append(os.path.join(self.artifact_dir, "auto_driller_seeds"))
+        if self.corpus_dir:
+            seed_dirs.append(os.path.join(os.path.dirname(os.path.abspath(self.corpus_dir)), "driller_frontier"))
+        for sd in seed_dirs:
+            if not sd or not os.path.isdir(sd):
+                continue
+            try:
+                for fn in sorted(os.listdir(sd)):
+                    if fn.startswith(".") or fn.endswith(".json"):
+                        continue
+                    sp = os.path.join(sd, fn)
+                    if not os.path.isfile(sp):
+                        continue
+                    dst_name = f"concolic_{fn}"
+                    with self._lock:
+                        known = dst_name in self._known_corpus_files
+                    if known or not self.corpus_dir:
+                        continue
+                    raw = Path(sp).read_bytes()
+                    if raw:
+                        dst_path = os.path.join(self.corpus_dir, dst_name)
+                        with open(dst_path, "wb") as df:
+                            df.write(raw)
+                        with self._lock:
+                            self._known_corpus_files.add(dst_name)
+                            self._seeds_injected += 1
+            except Exception:
+                pass
+
+    def _trigger_auto_concolic_on_stagnation(self):
+        """Optionally invoke forge/scripts/concolic_engine.py when ARTEX_AUTO_CONCOLIC=1 on stagnation."""
+        if (os.environ.get("ARTEX_AUTO_CONCOLIC") or "").strip().lower() not in ("1", "true", "yes", "on"):
+            return
+        with self._lock:
+            if self._auto_concolic_launched:
+                return
+            self._auto_concolic_launched = True
+        if not self.binary or not os.path.isfile(self.binary) or not self.corpus_dir:
+            return
+        concolic_script = os.path.abspath(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "forge", "scripts", "concolic_engine.py")
+        )
+        if not os.path.isfile(concolic_script):
+            return
+        out_dir = os.path.join(self.artifact_dir, "auto_driller_seeds")
+
+        def _worker():
+            try:
+                tout = max(5.0, 20.0 * _resolve_timeout_scale())
+                subprocess.run(
+                    [
+                        sys.executable, concolic_script,
+                        "--binary", self.binary,
+                        "--corpus-dir", self.corpus_dir,
+                        "--out-dir", out_dir,
+                        "--max-seeds", "4",
+                        "--timeout", str(max(5, int(tout - 2))),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=tout,
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name=f"fuzz-concolic-{self.session_id}").start()
+
     def _plateau_detector(self):
-        """Background thread: periodically checks for coverage stagnation."""
+        """Background thread: periodically checks for coverage stagnation & watches incremental artifacts."""
         while True:
             time.sleep(TELEMETRY_POLL_INTERVAL)
+            self._flush_active_crash(force=False)
+            self._watch_incremental_crashes_and_concolic()
             # Detect external seed injections written directly to corpus_dir (e.g. Go FuzzManager.InjectSeed)
             external_added = []
             marker_updated = False
@@ -867,6 +1108,8 @@ class FuzzSession:
                         last_snap, elapsed_since_new, self.corpus_dir
                     )
                     self._stagnation_events.append(evt)
+            if self._is_stagnated:
+                self._trigger_auto_concolic_on_stagnation()
 
     # ── seed injection ────────────────────────────────────────────────
 
@@ -1094,11 +1337,6 @@ def cmd_status(args):
 
 
 def cmd_inject(args):
-    s = get_session(args.session_id)
-    if not s:
-        print(json.dumps({"error": f"No session with id {args.session_id}"}))
-        sys.exit(1)
-
     if args.seed_file:
         with open(args.seed_file, "rb") as f:
             data = f.read()
@@ -1107,21 +1345,80 @@ def cmd_inject(args):
     elif args.seed_data:
         data = args.seed_data.encode("utf-8")
     else:
-        # Read from stdin
         data = sys.stdin.buffer.read()
 
-    result = s.inject_seed(data, label=args.label or "")
-    print(json.dumps(result, indent=2))
+    s = get_session(args.session_id)
+    if s is not None:
+        result = s.inject_seed(data, label=args.label or "")
+        print(json.dumps(result, indent=2))
+        return
+
+    persisted = get_persisted_status(args.session_id)
+    if not persisted or not persisted.get("corpus_dir"):
+        print(json.dumps({"error": f"No session with id {args.session_id}"}))
+        sys.exit(1)
+
+    corpus_dir = persisted["corpus_dir"]
+    os.makedirs(corpus_dir, exist_ok=True)
+    digest = hashlib.sha256(data).hexdigest()[:16]
+    tag = (args.label or "injected").replace(" ", "_")[:32]
+    seed_path = os.path.join(corpus_dir, f"seed_{tag}_{digest}")
+    with open(seed_path, "wb") as f:
+        f.write(data)
+    marker_path = os.path.join(corpus_dir, ".artex_seed_injected")
+    with open(marker_path, "w", encoding="utf-8") as mf:
+        mf.write(f"{time.time_ns()}|{tag}\n")
+    eng = str(persisted.get("engine") or "").lower()
+    art_dir = persisted.get("artifact_dir") or os.path.join(os.path.abspath(corpus_dir), "artifacts")
+    if eng in ("afl", "afl++", "aflpp"):
+        sync_q = os.path.join(art_dir, "afl_findings", "artex_injected", "queue")
+        try:
+            os.makedirs(sync_q, exist_ok=True)
+            idx_num = int(persisted.get("seeds_injected") or 0) % 999999
+            with open(os.path.join(sync_q, f"id:{idx_num:06d},src:artex_{tag}"), "wb") as sf:
+                sf.write(data)
+        except Exception:
+            pass
+    print(json.dumps({
+        "status": "injected",
+        "session_id": args.session_id,
+        "seed_path": seed_path,
+        "seed_size": len(data),
+        "seed_sha256": digest,
+    }, indent=2))
 
 
 def cmd_stop(args):
     s = get_session(args.session_id)
-    if not s:
+    if s is not None:
+        summary = s.stop()
+        remove_session(args.session_id)
+        print(json.dumps(summary, indent=2))
+        return
+
+    persisted = get_persisted_status(args.session_id)
+    if not persisted:
         print(json.dumps({"error": f"No session with id {args.session_id}"}))
         sys.exit(1)
-    summary = s.stop()
+
+    pid = int(persisted.get("pid") or 0)
+    if pid > 0:
+        try:
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    persisted["is_running"] = False
+    persisted["status"] = "stopped"
     remove_session(args.session_id)
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(persisted, indent=2))
 
 
 def cmd_list(args):
@@ -1145,23 +1442,30 @@ def cmd_oneshot(args):
         extra_args=args.extra_args or [],
         artifact_dir=args.artifact_dir or "",
     )
+
+    def _handle_sig(_signum, _frame):
+        session.stop_requested = True
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_sig)
+            except Exception:
+                pass
+
     result = session.start()
-    # Emit start event
     _emit_event(result)
 
     try:
-        while session.is_running:
+        while session.is_running and not session.stop_requested:
             time.sleep(TELEMETRY_POLL_INTERVAL)
-            # Check for stagnation events to emit
-            with session._lock:
-                while session._stagnation_events:
-                    evt = session._stagnation_events.pop(0)
-                    _emit_event(evt.to_dict())
-                while session._crashes:
-                    crash = session._crashes.pop(0)
-                    _emit_event(crash.to_dict())
-            # Check if process has ended
+            for evt in session.pop_pending_events():
+                _emit_event(evt)
             if session.proc and session.proc.poll() is not None:
+                session._flush_active_crash(force=True)
+                for evt in session.pop_pending_events():
+                    _emit_event(evt)
                 with session._lock:
                     session.is_running = False
                     session.stopped_at = time.time()
@@ -1171,6 +1475,8 @@ def cmd_oneshot(args):
         pass
 
     summary = session.stop()
+    for evt in session.pop_pending_events():
+        _emit_event(evt)
     _emit_event(summary)
 
 

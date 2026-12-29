@@ -36,9 +36,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {{
 #endif
 """
 
-def generate_harness(target_header, target_function, min_size=4, is_string=False):
-    includes = f'#include "{os.path.basename(target_header)}"' if target_header else ""
-    
+def generate_harness(target_header, target_function, min_size=4, is_string=False, is_cpp=False):
+    if target_header:
+        inc_line = f'#include "{os.path.basename(target_header)}"'
+        includes = f'extern "C" {{\n{inc_line}\n}}' if is_cpp else inc_line
+    else:
+        includes = ""
+
     if is_string:
         body = f"""    char *buf = (char *)malloc(Size + 1);
     if (!buf) return 0;
@@ -57,12 +61,15 @@ def generate_harness(target_header, target_function, min_size=4, is_string=False
         body=body
     )
 
-def generate_build_command(harness_path, source_files, output_binary, is_cpp=False):
+def generate_build_command(harness_path, source_files, output_binary, is_cpp=False, target_header=""):
     compiler = "clang++" if is_cpp else "clang"
+    inc_flag = ""
+    if target_header and os.path.dirname(target_header):
+        inc_flag = f"-I{os.path.dirname(os.path.abspath(target_header))} "
     sources = " ".join([harness_path] + source_files)
     cmd = (
         f"{compiler} -O1 -g -fsanitize=fuzzer,address,undefined "
-        f"-fno-omit-frame-pointer {sources} -o {output_binary}"
+        f"-fno-omit-frame-pointer {inc_flag}{sources} -o {output_binary}"
     )
     return cmd
 
@@ -79,14 +86,16 @@ def main():
     args = parser.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
-    harness_code = generate_harness(args.header, args.func, min_size=args.min_size, is_string=args.is_string)
-    
-    harness_file = os.path.join(args.out_dir, "fuzz_harness.c" if not args.is_cpp else "fuzz_harness.cpp")
+    harness_code = generate_harness(args.header, args.func, min_size=args.min_size, is_string=args.is_string, is_cpp=args.is_cpp)
+    safe_func = re.sub(r"[^A-Za-z0-9_]", "_", args.func).strip("_") or "harness"
+    ext = ".cpp" if args.is_cpp else ".c"
+    harness_file = os.path.join(args.out_dir, f"fuzz_{safe_func}{ext}")
     with open(harness_file, "w", encoding="utf-8") as f:
         f.write(harness_code)
 
-    output_bin = os.path.join(args.out_dir, "fuzzer_bin")
-    build_cmd = generate_build_command(harness_file, args.sources, output_bin, is_cpp=args.is_cpp)
+    bin_ext = ".exe" if sys.platform == "win32" else ""
+    output_bin = os.path.join(args.out_dir, f"fuzz_{safe_func}_bin{bin_ext}")
+    build_cmd = generate_build_command(harness_file, args.sources, output_bin, is_cpp=args.is_cpp, target_header=args.header)
 
     result = {
         "status": "success",

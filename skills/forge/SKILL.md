@@ -1,6 +1,10 @@
 ---
 name: forge
 description: Automated Exploit Generation (AEG) and Proof-of-Vulnerability (PoV) synthesis engine. Scans ROP gadgets, solves cyclic buffer offsets, filters bad characters, and packages standalone executable PoVs.
+tags:
+  cwe: [CWE-119, CWE-787, CWE-121, CWE-122, CWE-416]
+  attack: [T1203, T1587.001]
+  class: [aeg, rop, pov, exploit-forge, binary]
 ---
 
 # Exploit Forge & PoV Synthesizer Subsystem

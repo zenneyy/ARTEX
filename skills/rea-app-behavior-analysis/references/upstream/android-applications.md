@@ -8,6 +8,8 @@
 
 # Android application artifacts
 
+> **ARTEX Tooling Note**: Upstream REA Android MCP tool names (`inspect_android_package`, `search_android_classes`, `inspect_android_class`, `inspect_android_jni_bindings`) are conceptual references only and are not registered in ARTEX. On ARTEX, use `mobile_apk_audit`, `mobile_dynamic_crawl_and_fuzz`, `mobile_frida_hook`, `apk-reverse` scripts (`jadx`/`apktool`), and `save_evidence` / `record_fact`.
+
 Use the connected server's advertised Android tools. Repository main and npm
 4.1.0 include this family. A skill installation alone cannot add it to an
 older server.
@@ -68,4 +70,4 @@ Manifest entries and decompiled text are static observations, not execution or
 policy enforcement. Incoming references are recovered static relationships;
 reflection, dynamic loading, and unresolved calls remain unknown. Preserve
 artifact digests, locations, diagnostics, and incomplete coverage. For archive
-members rather than code analysis, use `open_binary` and `inspect_artifact`.
+members rather than code analysis, inspect the APK ZIP directly (`unzip -l` / `apktool`) and record hashes via `save_evidence`.

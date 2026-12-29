@@ -54,7 +54,8 @@ class CorpusDistiller:
                 "preserved_edges": 0
             }
 
-        # Step 1: Collect edge sets for all seeds
+        # Step 1: Collect edge sets and content hashes for all seeds
+        import hashlib
         seed_data = []
         universal_edges = set()
         initial_bytes = 0
@@ -65,47 +66,57 @@ class CorpusDistiller:
             bm = self.extractor.evaluate_seed(s_path)
             edges = set(bm.get_active_edges())
             universal_edges.update(edges)
+            sha = hashlib.sha256(Path(s_path).read_bytes()).hexdigest()
             seed_data.append({
                 "path": s_path,
                 "filename": os.path.basename(s_path),
                 "size": size,
-                "edges": edges
+                "edges": edges,
+                "sha256": sha,
             })
 
-        # Step 2: Greedy Set-Cover
+        # Step 2: Greedy Set-Cover (or SHA-256 content dedup fallback when coverage edges are unavailable)
         covered_edges = set()
         distilled_seeds = []
-        remaining_seeds = list(seed_data)
+        coverage_fallback = False
 
-        while remaining_seeds and covered_edges != universal_edges:
-            # Score remaining seeds: marginal newly covered edges / size
-            best_seed = None
-            best_new_count = -1
+        if not universal_edges:
+            coverage_fallback = True
+            seen_sha = set()
+            for s in sorted(seed_data, key=lambda x: (x["size"], x["filename"])):
+                if s["sha256"] not in seen_sha:
+                    seen_sha.add(s["sha256"])
+                    distilled_seeds.append(s)
+        else:
+            remaining_seeds = list(seed_data)
+            while remaining_seeds and covered_edges != universal_edges:
+                best_seed = None
+                best_new_count = -1
 
-            for s in remaining_seeds:
-                new_edges = s["edges"] - covered_edges
-                new_count = len(new_edges)
+                for s in remaining_seeds:
+                    new_edges = s["edges"] - covered_edges
+                    new_count = len(new_edges)
 
-                # Prioritize seed bringing most new edges; break ties with smaller size
-                if new_count > best_new_count:
-                    best_new_count = new_count
-                    best_seed = s
-                elif new_count == best_new_count and best_new_count > 0:
-                    if best_seed and s["size"] < best_seed["size"]:
+                    if new_count > best_new_count:
+                        best_new_count = new_count
                         best_seed = s
+                    elif new_count == best_new_count and best_new_count > 0:
+                        if best_seed and s["size"] < best_seed["size"]:
+                            best_seed = s
 
-            if not best_seed or best_new_count <= 0:
-                break
+                if not best_seed or best_new_count <= 0:
+                    break
 
-            distilled_seeds.append(best_seed)
-            covered_edges.update(best_seed["edges"])
-            remaining_seeds.remove(best_seed)
+                distilled_seeds.append(best_seed)
+                covered_edges.update(best_seed["edges"])
+                remaining_seeds.remove(best_seed)
 
-        # Step 3: Copy distilled seeds to output dir
+        # Step 3: Copy distilled seeds to output dir safely (avoid SameFileError when input_dir == out_dir)
         distilled_bytes = 0
         for s in distilled_seeds:
             dest = os.path.join(self.out_dir, s["filename"])
-            shutil.copy2(s["path"], dest)
+            if os.path.realpath(s["path"]) != os.path.realpath(dest):
+                shutil.copy2(s["path"], dest)
             distilled_bytes += s["size"]
 
         initial_count = len(seed_files)
@@ -128,6 +139,7 @@ class CorpusDistiller:
             "bytes_saved_pct": bytes_saved_pct,
             "universal_edges_count": len(universal_edges),
             "preserved_edges_count": len(covered_edges),
+            "coverage_unavailable_fallback": coverage_fallback,
             "coverage_preservation_pct": 100.0 if universal_edges == covered_edges else round((len(covered_edges) / len(universal_edges)) * 100.0, 2)
         }
 

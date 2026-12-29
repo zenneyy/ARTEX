@@ -1,10 +1,6 @@
 ---
 name: api-protocols-and-auth-abuse
-description: >
-  Deep API exploitation methodology covering REST, GraphQL, gRPC, WebSockets, JWT/JWE/OIDC,
-  BOLA/BFLA, mass assignment, and multi-tenant isolation bypasses. Use whenever testing modern API
-  backends, single-page app XHR traffic, GraphQL endpoints, gRPC services, or dual-account
-  authorization matrices.
+description: "Deep API exploitation methodology covering REST, GraphQL, gRPC, WebSockets, JWT/JWE/OIDC, BOLA/BFLA, mass assignment, and multi-tenant isolation bypasses. Use whenever testing modern API backends, single-page app XHR traffic, GraphQL endpoints, gRPC services, or dual-account authorization matrices."
 license: MIT
 tags:
   cwe: [CWE-639, CWE-287, CWE-862, CWE-863, CWE-915, CWE-347, CWE-1385]

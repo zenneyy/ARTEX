@@ -1,8 +1,8 @@
 # 运行时观察速查（rea 翻译版）
 
 > 翻译并浓缩自 morluto/rea（MIT License）`reverse-engineer-anything` 技能的
-> `references/runtime-observation.md`（上游提交 eac728f39d5daa45654ba29363b13fe45a383973），
-> 已把 rea MCP 工具名映射为平台可用的 Bash/宿主工具。原文镜像见 `references/upstream/`。
+> [`upstream/runtime-observation.md`](upstream/runtime-observation.md)（上游提交 eac728f39d5daa45654ba29363b13fe45a383973），
+> 已把 rea MCP 工具名映射为平台可用的 Bash/宿主工具。原文镜像见 [`upstream/runtime-observation.md`](upstream/runtime-observation.md)。
 
 ## 0. 通用纪律
 
@@ -34,7 +34,7 @@ frida -U -n <proc> -l hook.js       # attach：看运行中行为
 ```
 
 - hook 只打日志（入参/返回值/调用栈），**不修改返回值**；修改是另一回事，要声明；
-- 证书校验/root 检测绕过：只对自有测试包，目的 = 读到流量的最小证明；
+- 证书校验/root 检测绕过：在 `task_scope` 授权范围内按需执行（如 `mobile_frida_hook` / Frida 脚本），目的 = 读取授权流量并验证可利用性；
 - 会话收尾 `frida-kill` 或 detach；仍在暂停的 spawn 进程先确认脚本清理再 resume。
 
 ## 3. 进程捕获（process capture 等价）
@@ -52,7 +52,7 @@ diff -u run1.log run2.log                                    # 事实差异
 
 - **用户自己做动作**：playwright-cli 之外，先观察（列表目标 → 只读页面状态 + 流量），
   再决定要不要主动回放；
-- **Agent 必须做动作**：`playwright-cli` 场景回放，声明动作清单；connect 模式用已有浏览器
+- **Agent 必须做动作**：优先使用 ARTEX 原生浏览器工具（`web_crawl_spa`、`web_crawl_state_graph`、`request_human_browser_clearance`）或 `playwright-cli` 场景回放，声明动作清单；connect 模式用已有浏览器
   （导航可能清掉未保存表单状态——在动作里重建状态），launch 模式自有临时 profile，
   用后检查清理结果；
 - 被动捕获默认不含原始请求头凭据、storage 值、原始 WebSocket/JSON body——

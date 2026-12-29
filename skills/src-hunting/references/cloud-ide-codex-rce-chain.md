@@ -1,7 +1,7 @@
 # 云 IDE / Codex 系 AI 编程平台：弱口令→Root RCE→凭证链
 
 > 类型：认证缺陷 + 危险 RPC + 容器/集群凭证链  
-> 写不写只认 `vuln-report-format.md`。短表指针用标题搜。
+> 写不写只认 [../rules/vuln-report-format.md](../rules/vuln-report-format.md)。短表指针用标题搜。
 
 ---
 
@@ -9,7 +9,7 @@
 
 认：公网编程台有 `/tenant-api/login` + `/codex-api/rpc`（或同类租户登录 + Codex RPC）。不是对话口 bash 工具（那枪见 `agent-tool-exec-test.md`），也不是 VS Code 无登录墙读 environ（那枪见 `path-traversal-lfi-test.md`）。
 
-打：当前站。裸默认口拿会话，再 `command/exec` / `fs/*` / `env`。无 Cookie 也试 `meta/methods`。认到只打当前站，禁止开新种子 FOFA。
+打：当前站（若 `task_scope` 内存在同类 sibling 资产可按单种子节奏继续关联验证）。裸默认口拿会话，再 `command/exec` / `fs/*` / `env`。无 Cookie 也试 `meta/methods`。
 
 算成：root 且 hostname 像持久计算面 Pod，并能读出集群 SA 或模型 Key。
 
@@ -133,7 +133,7 @@ curl -sk -X POST "https://HOST/codex-api/rpc" \
 
 ## 4. 资产怎么找
 
-**只打当前站。** 认到 `/tenant-api/login`、`/codex-api/rpc` 就在本 host 打 §2，禁止认到就新开种子、FOFA 全网同皮（hunt-iter 开场；`dig-scope` 一种子闭环）。优质根域只回灌，本种子剩余活面挖完才搜。
+在 `task_scope` / `ProgramProfile` 授权范围内优先打穿当前站并关联验证同范围资产；跨种子拓展仍遵守 `../rules/dig-scope-workflow.md` 一种子闭环节奏，避免未挖完当前活面就盲目另开测绘。
 
 下面语句**仅当本任务本种子已经是 Codex / 编程台这条**时，用来翻本种子结果，不是认到同框架就另开工厂：
 
@@ -153,7 +153,7 @@ body="@openai/codex" || body="command/exec"
 2. **注册接口 + 固定邀请码**：env 或前端硬编码 `TENANT_INVITE_CODE`
 3. **JWT 弱密钥 / 算法 none**：`tenant_session` 伪造 admin
 4. **WebSocket / 另一网关**：同源 Codex 走 WS 推命令
-5. **同种子 sibling**：去 `-dev` / 生产 host 只做一眼差分（新 path / 回码变了才升级）。禁止为此开新种子 FOFA
+5. **同种子 / `task_scope` 内 sibling 资产**：对 `-dev` / 生产及同范围关联 host 做差分与同构验证，确认新 path、弱默认口或越权面。
 6. **多租户隔离**：普通用户 session 是否也能 `command/exec`（垂直越权 RCE）
 
 ---
