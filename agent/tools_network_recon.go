@@ -264,13 +264,15 @@ func (t *ToolSet) dnsEnum() actool.CoreTool {
 		"dns_enum",
 		"【作用域受控 DNS 解析与接管线索检测】查询授权域名的 A/AAAA/CNAME/MX/TXT/NS/DMARC 记录，检测悬空 CNAME 接管风险，并支持带词表受控枚举同域子域名（结果自动入库 AssetStore）。",
 		obj(map[string]any{
-			"domain":     str("授权目标域名（如 target.com 或 api.target.com）"),
-			"subdomains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：待探测子域前缀列表（如 [\"dev\",\"staging\",\"admin\",\"internal\"]）"},
+			"domain":        str("授权目标域名（如 target.com 或 api.target.com）"),
+			"subdomains":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：待探测子域前缀列表（如 [\"dev\",\"staging\",\"admin\",\"internal\"]）；未提供且未传 wordlist_path 时自动回退内置高频子域前缀词表"},
+			"wordlist_path": str("可选：自定义子域前缀词表文件路径（位于任务工作目录内，每行一个前缀）；省略时自动使用内置子域前缀词表"),
 		}, "domain"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Domain     string   `json:"domain"`
-				Subdomains []string `json:"subdomains"`
+				Domain       string   `json:"domain"`
+				Subdomains   []string `json:"subdomains"`
+				WordlistPath string   `json:"wordlist_path"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
@@ -386,8 +388,31 @@ func (t *ToolSet) dnsEnum() actool.CoreTool {
 			}
 
 			subdomains := a.Subdomains
+			wordlistSource := "inline"
+			if len(subdomains) == 0 && strings.TrimSpace(a.WordlistPath) != "" {
+				wlPath, wlErr := resolveConfinedTaskPath(ctx, t.runDir, a.WordlistPath, false)
+				if wlErr != nil {
+					return toolError("【路径安全拦截】" + wlErr.Error()), nil
+				}
+				rawWL, rErr := os.ReadFile(wlPath)
+				if rErr != nil {
+					return toolErrorf("读取自定义子域词表失败: %v", rErr), nil
+				}
+				for _, line := range strings.Split(string(rawWL), "\n") {
+					ln := strings.TrimSpace(line)
+					if ln == "" || strings.HasPrefix(ln, "#") {
+						continue
+					}
+					subdomains = append(subdomains, ln)
+					if len(subdomains) >= 500 {
+						break
+					}
+				}
+				wordlistSource = "custom_file"
+			}
 			if len(subdomains) == 0 {
 				subdomains = defaultSubdomainWordlist()
+				wordlistSource = "builtin_fallback"
 			}
 			resolvedSubs := []map[string]any{}
 			var subMu sync.Mutex
@@ -453,6 +478,8 @@ func (t *ToolSet) dnsEnum() actool.CoreTool {
 				"ptr":                 ptrRecords,
 				"wildcard_detected":   len(wildcardIPs) > 0,
 				"dangling_cname_cue":  danglingCue,
+				"wordlist_source":     wordlistSource,
+				"probed_subdomains":   min(len(subdomains), 500),
 				"resolved_subdomains": resolvedSubs,
 			})
 		},
@@ -658,8 +685,9 @@ func (t *ToolSet) serviceFingerprint() actool.CoreTool {
 			if err := json.Unmarshal(in, &a); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
 			}
-			if t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun {
-				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止主动端口与服务指纹扫描 service_fingerprint"), nil
+			isDryRun := t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun
+			if isDryRun && ((a.UseNmap != nil && *a.UseNmap) || (a.UDPProbe != nil && *a.UDPProbe)) {
+				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止主动 nmap/UDP 探测，仅允许被动 TLS 证书/Banner/HTTP Header 检视"), nil
 			}
 			if strings.HasPrefix(strings.TrimSpace(a.Host), "-") || strings.ContainsAny(a.Host, "\r\n\t \x00") {
 				return toolError("【参数安全拦截】host 包含非法字符或前导 '-'"), nil
@@ -720,11 +748,15 @@ func (t *ToolSet) serviceFingerprint() actool.CoreTool {
 			}
 			ports := a.Ports
 			if len(ports) == 0 {
-				ports = []int{
-					21, 22, 23, 25, 53, 80, 111, 135, 139, 389, 443, 445, 465, 512, 636, 873, 993, 995, 1080,
-					1433, 1521, 2049, 2181, 2375, 2379, 3000, 3306, 3389, 4000, 5000, 5432,
-					5672, 5900, 5984, 6379, 6443, 7001, 8000, 8009, 8080, 8443, 8888, 9000,
-					9090, 9200, 9300, 10250, 11211, 27017,
+				if isDryRun {
+					ports = []int{21, 22, 25, 80, 443, 6443, 8000, 8080, 8443}
+				} else {
+					ports = []int{
+						21, 22, 23, 25, 53, 80, 111, 135, 139, 389, 443, 445, 465, 512, 636, 873, 993, 995, 1080,
+						1433, 1521, 2049, 2181, 2375, 2379, 3000, 3306, 3389, 4000, 5000, 5432,
+						5672, 5900, 5984, 6379, 6443, 7001, 8000, 8009, 8080, 8443, 8888, 9000,
+						9090, 9200, 9300, 10250, 11211, 27017,
+					}
 				}
 			}
 			validPorts, totalPorts, nextOffset, hasMore := prioritizeAndPaginatePorts(ports, a.PortOffset, a.MaxPorts)
@@ -739,11 +771,14 @@ func (t *ToolSet) serviceFingerprint() actool.CoreTool {
 			var services []map[string]any
 			var fps []CRSTechFingerprint
 
-			tryNmap := true
-			if a.UseNmap != nil {
+			tryNmap := !isDryRun
+			if !isDryRun && a.UseNmap != nil {
 				tryNmap = *a.UseNmap
 			}
 			nmapSkippedReason := ""
+			if isDryRun {
+				nmapSkippedReason = "dry-run mode disables active nmap probing; running passive TLS/banner/header inspection"
+			}
 			if tryNmap && len(authorizedHosts) == 1 {
 				if sErr := t.checkProgramScannerAllowed("nmap"); sErr != nil {
 					if a.UseNmap != nil && *a.UseNmap {
@@ -805,7 +840,7 @@ func (t *ToolSet) serviceFingerprint() actool.CoreTool {
 							defer pWg.Done()
 							pSem <- struct{}{}
 							defer func() { <-pSem }()
-							if svc, prod, banner := probeTCPServiceBannerWithTaskCtx(ctx, t.taskID, t.egressProxy, hTarget, portNum); svc != "" {
+							if svc, prod, banner := probeTCPServiceBannerWithMode(ctx, t.taskID, t.egressProxy, hTarget, portNum, isDryRun); svc != "" {
 								if fb := EffectiveMaxFieldBytes(); fb > 0 && len(banner) > fb {
 									banner = truncateUTF8Bytes(banner, fb)
 								}
@@ -825,8 +860,8 @@ func (t *ToolSet) serviceFingerprint() actool.CoreTool {
 				pWg.Wait()
 			}
 
-			tryUDP := true
-			if a.UDPProbe != nil {
+			tryUDP := !isDryRun
+			if !isDryRun && a.UDPProbe != nil {
 				tryUDP = *a.UDPProbe
 			}
 			if tryUDP {
@@ -887,6 +922,7 @@ func (t *ToolSet) serviceFingerprint() actool.CoreTool {
 			}
 			resOut := map[string]any{
 				"host":               host,
+				"dry_run_passive":    isDryRun,
 				"services":           services,
 				"tech_cues_and_cves": cues,
 				"scanned_ports":      len(portStrs),
@@ -1070,10 +1106,14 @@ func parseNmapXMLServices(rawXML []byte) []map[string]any {
 
 func defaultSubdomainWordlist() []string {
 	return []string{
-		"www", "api", "admin", "dev", "staging", "test", "beta", "internal",
-		"mail", "vpn", "sso", "auth", "oauth", "portal", "cdn", "static",
-		"assets", "ops", "k8s", "git", "gitlab", "ci", "jenkins", "grafana",
-		"metrics", "monitor", "swagger", "docs", "ws", "graphql", "mobile", "m",
+		"www", "api", "api-dev", "api-staging", "app", "admin", "dev", "staging", "stage",
+		"test", "qa", "uat", "beta", "pre", "prod", "sandbox", "internal", "intranet",
+		"mail", "webmail", "vpn", "sso", "auth", "oauth", "id", "login", "keycloak",
+		"portal", "console", "dashboard", "manage", "crm", "cms", "cdn", "static",
+		"assets", "storage", "s3", "files", "ops", "k8s", "cloud", "registry",
+		"git", "gitlab", "ci", "jenkins", "grafana", "metrics", "monitor", "sentry",
+		"sonar", "nexus", "swagger", "docs", "ws", "graphql", "mobile", "m",
+		"status", "billing", "vault", "ldap", "db", "redis", "edge", "backend",
 	}
 }
 
@@ -1219,6 +1259,10 @@ func probeTCPServiceBannerWithTask(taskID int64, host string, port int) (service
 }
 
 func probeTCPServiceBannerWithTaskCtx(ctx context.Context, taskID int64, proxyURL, host string, port int) (service, product, banner string) {
+	return probeTCPServiceBannerWithMode(ctx, taskID, proxyURL, host, port, false)
+}
+
+func probeTCPServiceBannerWithMode(ctx context.Context, taskID int64, proxyURL, host string, port int, passiveOnly bool) (service, product, banner string) {
 	dialer, _, _, derr := newScopeControlledDialer(taskID, 1500*time.Millisecond, proxyURL)
 	if derr != nil || dialer == nil {
 		return "", "", ""
@@ -1233,7 +1277,11 @@ func probeTCPServiceBannerWithTaskCtx(ctx context.Context, taskID int64, proxyUR
 			tconn := rawTConn.(*tls.Conn)
 			defer tconn.Close()
 			_ = tconn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
-			_, _ = fmt.Fprintf(tconn, "GET / HTTP/1.0\r\nHost: %s\r\n\r\n", host)
+			if passiveOnly && (port == 443 || port == 6443 || port == 8443) {
+				_, _ = fmt.Fprintf(tconn, "HEAD / HTTP/1.0\r\nHost: %s\r\n\r\n", host)
+			} else if !passiveOnly {
+				_, _ = fmt.Fprintf(tconn, "GET / HTTP/1.0\r\nHost: %s\r\n\r\n", host)
+			}
 			buf := make([]byte, 512)
 			n, _ := tconn.Read(buf)
 			b := strings.TrimSpace(string(bytes.Trim(buf[:n], "\x00")))
@@ -1246,7 +1294,7 @@ func probeTCPServiceBannerWithTaskCtx(ctx context.Context, taskID int64, proxyUR
 				return "https", "Kubernetes-API", fmt.Sprintf("TLS CN=%s %s", subj, b)
 			}
 			if b == "" {
-				b = "TLS CN=" + subj
+				b = fmt.Sprintf("TLS(%s) CN=%s", tls.VersionName(st.Version), subj)
 			}
 			return "https", "TLS-Service", b
 		}
@@ -1258,11 +1306,18 @@ func probeTCPServiceBannerWithTaskCtx(ctx context.Context, taskID int64, proxyUR
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
 
-	switch port {
-	case 6379:
-		_, _ = conn.Write([]byte("*1\r\n$4\r\nPING\r\n"))
-	case 80, 443, 2375, 6443, 8080, 8443, 9200:
-		_, _ = fmt.Fprintf(conn, "GET / HTTP/1.0\r\nHost: %s\r\n\r\n", host)
+	if passiveOnly {
+		switch port {
+		case 80, 3000, 5000, 8000, 8080, 8888, 9000:
+			_, _ = fmt.Fprintf(conn, "HEAD / HTTP/1.0\r\nHost: %s\r\n\r\n", host)
+		}
+	} else {
+		switch port {
+		case 6379:
+			_, _ = conn.Write([]byte("*1\r\n$4\r\nPING\r\n"))
+		case 80, 443, 2375, 6443, 8080, 8443, 9200:
+			_, _ = fmt.Fprintf(conn, "GET / HTTP/1.0\r\nHost: %s\r\n\r\n", host)
+		}
 	}
 	buf := make([]byte, 512)
 	n, _ := conn.Read(buf)

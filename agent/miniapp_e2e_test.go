@@ -1,4 +1,4 @@
-﻿package agent
+package agent
 
 import (
 	"context"
@@ -42,9 +42,9 @@ func TestMiniProgramEndToEnd(t *testing.T) {
 		t.Fatalf("fixture: %v\n%s", err, out)
 	}
 
-	unpack := exec.Command(bash, filepath.Join(scripts, "miniapp_unpack.sh"),
-		"--in", uploads,
-		"--out", filepath.Join(root, "tasks", "1", "miniapp"),
+	unpack := exec.Command(bash, miniappBashPathFor(bash, filepath.Join(scripts, "miniapp_unpack.sh")),
+		"--in", miniappBashPathFor(bash, uploads),
+		"--out", miniappBashPathFor(bash, filepath.Join(root, "tasks", "1", "miniapp")),
 		"--appid", appid,
 		"--quality", "fast")
 	unpack.Dir = runDir
@@ -56,6 +56,29 @@ func TestMiniProgramEndToEnd(t *testing.T) {
 		t.Fatalf("manifest missing: %v", err)
 	}
 	source, err := filepath.EvalSymlinks(filepath.Join(work, "source"))
+	if err != nil {
+		// WSL ln -sfn writes a Linux /mnt/<drive>/... symlink that Windows EvalSymlinks cannot traverse;
+		// resolve best_source via manifest.json / raw fallback cleanly.
+		if rawMan, rErr := os.ReadFile(filepath.Join(work, "manifest.json")); rErr == nil {
+			var man struct {
+				BestSource string `json:"best_source"`
+			}
+			if json.Unmarshal(rawMan, &man) == nil && man.BestSource != "" {
+				cand := normalizeCrossOSPath(man.BestSource)
+				if st, sErr := os.Stat(cand); sErr == nil && st.IsDir() {
+					source = cand
+					err = nil
+				}
+			}
+		}
+		if err != nil {
+			rawCand := filepath.Join(work, "raw")
+			if st, sErr := os.Stat(rawCand); sErr == nil && st.IsDir() {
+				source = rawCand
+				err = nil
+			}
+		}
+	}
 	if err != nil {
 		t.Fatalf("source symlink: %v", err)
 	}

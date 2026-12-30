@@ -31,12 +31,67 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 )
 
+// CompactorConfig configures cold-node compaction debounce and trigger thresholds.
+// Zero or negative fields inherit the §7 defaults (R=6, K=2, N=20, M=8).
+type CompactorConfig struct {
+	R int `json:"r"` // debounce rounds before a cold node becomes eligible (default 6)
+	K int `json:"k"` // min block size to fold (default 2)
+	N int `json:"n"` // minor compaction trigger: uncovered eligible-cold nodes >= N (default 20)
+	M int `json:"m"` // major compaction trigger: active digests >= M (default 8)
+}
+
+// DefaultCompactorConfig returns the canonical §7 compaction thresholds.
+func DefaultCompactorConfig() CompactorConfig {
+	return CompactorConfig{R: 6, K: 2, N: 20, M: 8}
+}
+
+func (cfg CompactorConfig) normalize() CompactorConfig {
+	def := DefaultCompactorConfig()
+	if cfg.R <= 0 {
+		cfg.R = def.R
+	}
+	if cfg.K < 2 {
+		cfg.K = def.K
+	}
+	if cfg.N <= 0 {
+		cfg.N = def.N
+	}
+	if cfg.M <= 0 {
+		cfg.M = def.M
+	}
+	return cfg
+}
+
+// CompactorConfigForCapability derives compaction thresholds from a CapabilityProfile,
+// preserving defaults (R=6, K=2, N=20, M=8) when unconfigured or Level < 16 and scaling
+// cleanly for Level >= 16 / FiniteMax / Unlimited tasks.
+func CompactorConfigForCapability(p db.CapabilityProfile) CompactorConfig {
+	if !p.Resolved && p.Level <= 0 && !p.IsUnlimited {
+		return DefaultCompactorConfig()
+	}
+	if p.IsUnlimited || p.Level >= db.CapabilityLevelUnlimited {
+		return CompactorConfig{R: 14, K: 2, N: 64, M: 20}
+	}
+	switch {
+	case p.Level >= db.CapabilityLevelFiniteMax:
+		return CompactorConfig{R: 12, K: 2, N: 48, M: 16}
+	case p.Level >= 18:
+		return CompactorConfig{R: 10, K: 2, N: 36, M: 12}
+	case p.Level >= 16:
+		return CompactorConfig{R: 8, K: 2, N: 28, M: 10}
+	default:
+		return DefaultCompactorConfig()
+	}
+}
+
 // Compactor performs background cold-node compaction for many explorations.
 type Compactor struct {
 	prov       llm.Provider
 	model      string
 	params     coldParams
-	n, m       int           // minor / major thresholds (§7 N=20, M=8)
+	n, m       int  // minor / major thresholds (§7 N=20, M=8)
+	explicit   bool // true when SetConfig / SetCapabilityProfile was explicitly applied
+	capFn      func(taskID int64) db.CapabilityProfile
 	cooldown   time.Duration // min gap between compactions per task (§7 60s)
 	maxDur     time.Duration // hard cap on one background compaction
 	maxTokens  int
@@ -51,12 +106,13 @@ type Compactor struct {
 // NewCompactor builds a compactor. prov/model are used for the §4 body LLM call
 // (same model the agent runs on, per §4). A nil Compactor is a safe no-op.
 func NewCompactor(prov llm.Provider, model string) *Compactor {
+	def := DefaultCompactorConfig()
 	return &Compactor{
 		prov:       prov,
 		model:      model,
-		params:     defaultColdParams(),
-		n:          20,
-		m:          8,
+		params:     coldParams{R: def.R, K: def.K},
+		n:          def.N,
+		m:          def.M,
 		cooldown:   60 * time.Second,
 		maxDur:     20 * time.Minute,
 		maxTokens:  32768,
@@ -64,6 +120,66 @@ func NewCompactor(prov llm.Provider, model string) *Compactor {
 		running:    map[int64]bool{},
 		lastRun:    map[int64]time.Time{},
 	}
+}
+
+// SetConfig sets explicit (R, K, N, M) thresholds on the compactor.
+func (c *Compactor) SetConfig(cfg CompactorConfig) *Compactor {
+	if c == nil {
+		return nil
+	}
+	norm := cfg.normalize()
+	c.mu.Lock()
+	c.params = coldParams{R: norm.R, K: norm.K}
+	c.n = norm.N
+	c.m = norm.M
+	c.explicit = true
+	c.mu.Unlock()
+	return c
+}
+
+// SetCapabilityProfile configures compaction thresholds from a static CapabilityProfile.
+func (c *Compactor) SetCapabilityProfile(p db.CapabilityProfile) *Compactor {
+	return c.SetConfig(CompactorConfigForCapability(p))
+}
+
+// SetCapabilityResolver wires a dynamic per-task CapabilityProfile resolver.
+func (c *Compactor) SetCapabilityResolver(fn func(taskID int64) db.CapabilityProfile) *Compactor {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	c.capFn = fn
+	c.mu.Unlock()
+	return c
+}
+
+// EffectiveConfig returns the resolved CompactorConfig for ts (thread-safe).
+func (c *Compactor) EffectiveConfig(ts *db.ExplorationStore) CompactorConfig {
+	if c == nil {
+		return DefaultCompactorConfig()
+	}
+	c.mu.Lock()
+	base := CompactorConfig{R: c.params.R, K: c.params.K, N: c.n, M: c.m}.normalize()
+	explicit := c.explicit
+	capFn := c.capFn
+	c.mu.Unlock()
+
+	if explicit {
+		return base
+	}
+	var taskID int64
+	if ts != nil && ts.DB() != nil {
+		if tid, err := ts.TaskID(); err == nil && tid > 0 {
+			taskID = tid
+		}
+	}
+	if capFn != nil {
+		return CompactorConfigForCapability(capFn(taskID))
+	}
+	if taskID > 0 {
+		return CompactorConfigForCapability(EffectiveCapabilityProfile(taskID))
+	}
+	return base
 }
 
 // SetDynamicConfig wires a live resolver returning (maxTokens, timeoutSeconds, maxMembers).
@@ -113,20 +229,21 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 	if c == nil || c.prov == nil || ts == nil {
 		return
 	}
-	round, uncompressed, activeDigests, err := c.maintain(ts)
+	cfg := c.EffectiveConfig(ts)
+	round, uncompressed, activeDigests, err := c.maintainWithConfig(ts, cfg)
 	if err != nil {
 		log.Printf("[compaction] maintain exp=%d: %v", ts.ID(), err)
 		return
 	}
-	needMinor := uncompressed >= c.n
-	needMajor := activeDigests >= c.m
+	needMinor := uncompressed >= cfg.N
+	needMajor := activeDigests >= cfg.M
 	if !needMinor && !needMajor {
 		return
 	}
 	if !c.tryStart(ts.ID()) {
 		return // already running, or within cooldown —派生态最终一致，下轮再压
 	}
-	go func() {
+	go func(runCfg CompactorConfig) {
 		defer c.finish(ts.ID())
 		_, dur, _ := c.effectiveLimits()
 		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), dur)
@@ -138,11 +255,11 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 		// 也让 llmrec 能把这次调用的 token 归因回该探索（此前记不到）。
 		bg = transcript.WithSessionID(bg, fmt.Sprintf("exp%d-compactor", ts.ID()))
 		if needMajor {
-			c.major(bg, ts)
+			c.majorWithConfig(bg, ts, runCfg)
 		} else {
-			c.minor(bg, ts)
+			c.minorWithConfig(bg, ts, runCfg)
 		}
-	}()
+	}(cfg)
 	_ = round
 }
 
@@ -151,6 +268,11 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 // counts that drive the trigger: how many eligible-cold nodes are not yet covered
 // (minor) and how many active digests exist (major).
 func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed, activeDigests int, err error) {
+	return c.maintainWithConfig(ts, c.EffectiveConfig(ts))
+}
+
+func (c *Compactor) maintainWithConfig(ts *db.ExplorationStore, cfg CompactorConfig) (round int64, uncompressed, activeDigests int, err error) {
+	params := coldParams{R: cfg.R, K: cfg.K}.normalize()
 	round, err = ts.BumpRound()
 	if err != nil {
 		return
@@ -170,7 +292,7 @@ func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed
 		return
 	}
 	applyStampsInPlace(stamps, ops)
-	elig := g.eligibleCold(structCold, stamps, round, c.params)
+	elig := g.eligibleCold(structCold, stamps, round, params)
 	covered, err := ts.CoveredMembers()
 	if err != nil {
 		return
@@ -191,6 +313,11 @@ func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed
 // minor folds the not-yet-covered eligible-cold set into new digest segments
 // (tiered append, §5). Existing digests are untouched.
 func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
+	c.minorWithConfig(ctx, ts, c.EffectiveConfig(ts))
+}
+
+func (c *Compactor) minorWithConfig(ctx context.Context, ts *db.ExplorationStore, cfg CompactorConfig) {
+	params := coldParams{R: cfg.R, K: cfg.K}.normalize()
 	round, err := ts.RoundNo()
 	if err != nil {
 		return
@@ -212,23 +339,23 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 		return
 	}
 	hot := g.hotSet()
-	elig := g.eligibleCold(g.structuralCold(hot), stamps, round, c.params)
+	elig := g.eligibleCold(g.structuralCold(hot), stamps, round, params)
 	uncompressed := map[int64]bool{}
 	for id := range elig {
 		if _, ok := covered[id]; !ok {
 			uncompressed[id] = true
 		}
 	}
-	blocks := g.group(uncompressed, c.params)
+	blocks := g.group(uncompressed, params)
 	if len(blocks) == 0 {
 		return // this batch has no ≥2 connected/shared-parent block — nothing to fold (§7)
 	}
 	for _, b := range blocks {
-		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil))
+		c.foldBlockWithParams(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil), params)
 	}
 	// A minor may have pushed the segment count over M → merge in the same run.
-	if ad, e := ts.ActiveDigests(); e == nil && len(ad) >= c.m {
-		c.major(ctx, ts)
+	if ad, e := ts.ActiveDigests(); e == nil && len(ad) >= cfg.M {
+		c.majorWithConfig(ctx, ts, cfg)
 	}
 }
 
@@ -238,6 +365,11 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 // new/changed blocks are compressed afresh. This is where tiered fragments of one
 // direction merge and where "later became connected" blocks unify (§5.2).
 func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
+	c.majorWithConfig(ctx, ts, c.EffectiveConfig(ts))
+}
+
+func (c *Compactor) majorWithConfig(ctx context.Context, ts *db.ExplorationStore, cfg CompactorConfig) {
+	params := coldParams{R: cfg.R, K: cfg.K}.normalize()
 	round, err := ts.RoundNo()
 	if err != nil {
 		return
@@ -259,8 +391,8 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 		return
 	}
 	hot := g.hotSet()
-	elig := g.eligibleCold(g.structuralCold(hot), stamps, round, c.params)
-	blocks := g.group(elig, c.params)
+	elig := g.eligibleCold(g.structuralCold(hot), stamps, round, params)
+	blocks := g.group(elig, params)
 
 	bySig := map[string]*db.Node{}
 	for _, d := range active {
@@ -290,21 +422,21 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 		log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
 	}
 	for _, b := range toCreate {
-		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
+		c.foldBlockWithParams(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active), params)
 	}
 }
 
-// foldBlock compresses one block and writes its digest — with a commit-time
-// liveness recheck (§ concurrency): between grouping and write the graph may have
-// changed, so any member that has since gone hot (revived) is dropped from the
-// covers set. If the block dissolves below K it is skipped.
 // foldBlock compresses one block (splitting blocks exceeding compaction_max_members into balanced chunks)
 // and writes its digest — with a commit-time liveness recheck (§ concurrency).
 func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
+	c.foldBlockWithParams(ctx, ts, g, b, nodeByID, cvers, generation, c.params.normalize())
+}
+
+func (c *Compactor) foldBlockWithParams(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int, params coldParams) {
 	_, _, maxMembers := c.effectiveLimits()
-	chunks := splitBlockByMaxMembers(b, maxMembers, c.params.K)
+	chunks := splitBlockByMaxMembers(b, maxMembers, params.K)
 	for _, chunk := range chunks {
-		c.foldSingleBlock(ctx, ts, g, chunk, nodeByID, cvers, generation)
+		c.foldSingleBlockWithParams(ctx, ts, g, chunk, nodeByID, cvers, generation, params)
 	}
 }
 
@@ -340,6 +472,10 @@ func splitBlockByMaxMembers(b block, maxMembers, minK int) []block {
 }
 
 func (c *Compactor) foldSingleBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
+	c.foldSingleBlockWithParams(ctx, ts, g, b, nodeByID, cvers, generation, c.params.normalize())
+}
+
+func (c *Compactor) foldSingleBlockWithParams(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int, params coldParams) {
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
 		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
@@ -351,7 +487,7 @@ func (c *Compactor) foldSingleBlock(ctx context.Context, ts *db.ExplorationStore
 	if !ok {
 		return
 	}
-	if len(members) < c.params.K {
+	if len(members) < params.K {
 		return // block revived out from under us — leave those nodes hot, don't fold
 	}
 	final := block{Members: members, Anchors: b.Anchors}

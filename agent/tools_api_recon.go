@@ -133,8 +133,8 @@ func (t *ToolSet) apiReconSpiderMPA() actool.CoreTool {
 			"url":      str("起始页面 URL（须在任务 RoE scope 内）"),
 			"out_dir":  str("可选：产物输出目录（默认写入 runDir/api_recon_mpa）"),
 			"cookie":   str("可选：会话 Cookie 头或文件"),
-			"max":      intp("可选：最大抓取页面数（默认 80）"),
-			"depth":    intp("可选：最大爬行深度（默认 3）"),
+			"max":      intp("可选：最大抓取页面数（默认随 CapabilityProfile，未配置时回退 80；0 表示不限）"),
+			"depth":    intp("可选：最大爬行深度（默认随 CapabilityProfile，未配置时回退 3；0 表示不限）"),
 			"delay":    str("可选：请求间隔秒数（如 0.1）"),
 			"include":  str("可选：只保留匹配此正则的 URL"),
 			"exclude":  str("可选：排除匹配此正则的 URL（如 logout|signout）"),
@@ -145,8 +145,8 @@ func (t *ToolSet) apiReconSpiderMPA() actool.CoreTool {
 				URL      string `json:"url"`
 				OutDir   string `json:"out_dir"`
 				Cookie   string `json:"cookie"`
-				Max      int    `json:"max"`
-				Depth    int    `json:"depth"`
+				Max      *int   `json:"max"`
+				Depth    *int   `json:"depth"`
 				Delay    string `json:"delay"`
 				Include  string `json:"include"`
 				Exclude  string `json:"exclude"`
@@ -184,21 +184,38 @@ func (t *ToolSet) apiReconSpiderMPA() actool.CoreTool {
 				rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: in.URL, Source: "api_recon_mpa_seed"})
 			}
 
+			capProf := EffectiveCapabilityProfile(t.taskID)
+			maxPages := 80
+			if in.Max != nil {
+				if *in.Max <= 0 {
+					maxPages = 0
+				} else {
+					maxPages = *in.Max
+				}
+			} else if capProf.IsKnobUnlimited(capProf.CrawlerMaxPages) || capProf.IsUnlimited {
+				maxPages = 0
+			} else if capProf.CrawlerMaxPages > 0 {
+				maxPages = capProf.CrawlerMaxPages
+			}
+			depth := 3
+			if in.Depth != nil {
+				if *in.Depth <= 0 {
+					depth = 0
+				} else {
+					depth = *in.Depth
+				}
+			} else if capProf.IsKnobUnlimited(capProf.CrawlerMaxDepth) || capProf.IsUnlimited {
+				depth = 0
+			} else if capProf.CrawlerMaxDepth > 0 {
+				depth = capProf.CrawlerMaxDepth
+			}
+
 			scriptPath := resolveSkillScript("skills", "api-recon", "scripts", "spider_mpa.py")
 			args := []string{scriptPath}
 			if c := strings.TrimSpace(in.Cookie); c != "" {
 				args = append(args, "--cookie", c)
 			}
-			if in.Max > 0 {
-				args = append(args, "--max", strconv.Itoa(in.Max))
-			} else {
-				args = append(args, "--max", "80")
-			}
-			if in.Depth > 0 {
-				args = append(args, "--depth", strconv.Itoa(in.Depth))
-			} else {
-				args = append(args, "--depth", "3")
-			}
+			args = append(args, "--max", strconv.Itoa(maxPages), "--depth", strconv.Itoa(depth))
 			if d := strings.TrimSpace(in.Delay); d != "" {
 				args = append(args, "--delay", d)
 			}

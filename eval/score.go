@@ -2,10 +2,17 @@ package eval
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,6 +62,89 @@ type RunResult struct {
 	DurationMinutes    float64 `json:"duration_minutes"`
 	DurationComparable bool    `json:"duration_comparable"` // 只有终态任务的耗时可与场景上限比较
 	Artifacts          int     `json:"artifacts"`
+
+	Markers    MarkerVerificationSummary `json:"markers,omitempty"`
+	CRSMetrics *CRSMetrics               `json:"crs_metrics,omitempty"`
+}
+
+// MarkerVerificationSummary records cryptographic validate:/povverify:/burpverify:/apifuzz:
+// token checks across a task's persisted findings, primitives, and patch verification rows.
+type MarkerVerificationSummary struct {
+	TotalTokensSeen    int      `json:"total_tokens_seen"`
+	ValidFormatMarkers int      `json:"valid_format_markers"`
+	ValidHMACMarkers   int      `json:"valid_hmac_markers"`
+	ValidateCount      int      `json:"validate_count"`
+	PoVVerifyCount     int      `json:"povverify_count"`
+	BurpVerifyCount    int      `json:"burpverify_count"`
+	APIFuzzCount       int      `json:"apifuzz_count"`
+	VerifiedFindings   int      `json:"verified_findings"`
+	HMACKeyConfigured  bool     `json:"hmac_key_configured"`
+	HMACKeySource      string   `json:"hmac_key_source,omitempty"`
+	RejectedForgeries  []string `json:"rejected_forgeries,omitempty"`
+}
+
+// CRSMetrics captures quantitative cyber-reasoning, static analysis, fuzzing,
+// concolic, PoV verification, and remediation benchmarks for a task.
+type CRSMetrics struct {
+	CPGSinksExpected          int     `json:"cpg_sinks_expected,omitempty"`
+	CPGSinksRecalled          int     `json:"cpg_sinks_recalled,omitempty"`
+	CPGSinkRecall             float64 `json:"cpg_sink_recall,omitempty"`
+	HarnessesAttempted        int     `json:"harnesses_attempted,omitempty"`
+	HarnessesViable           int     `json:"harnesses_viable,omitempty"`
+	HarnessBuildViability     float64 `json:"harness_build_viability,omitempty"`
+	InitialCoverageEdges      int     `json:"initial_coverage_edges,omitempty"`
+	PeakCoverageEdges         int     `json:"peak_coverage_edges,omitempty"`
+	CoverageEdgeGrowth        int     `json:"coverage_edge_growth,omitempty"`
+	CoverageEdgeGrowthPct     float64 `json:"coverage_edge_growth_pct,omitempty"`
+	TotalCrashesObserved      int     `json:"total_crashes_observed,omitempty"`
+	UniqueCrashClusters       int     `json:"unique_crash_clusters,omitempty"`
+	CrashDeduplicationRate    float64 `json:"crash_deduplication_rate,omitempty"`
+	ConcolicAttempts          int     `json:"concolic_attempts,omitempty"`
+	ConcolicSolved            int     `json:"concolic_solved,omitempty"`
+	ConcolicSolveRate         float64 `json:"concolic_solve_rate,omitempty"`
+	DeterministicPoVRuns      int     `json:"deterministic_pov_runs,omitempty"`
+	DeterministicPoVPasses    int     `json:"deterministic_pov_passes,omitempty"`
+	DeterministicPoV10xPassed int     `json:"deterministic_pov_10x_passed,omitempty"`
+	DeterministicPoV10xRate   float64 `json:"deterministic_pov_10x_rate,omitempty"`
+	RemediationAttempted      int     `json:"remediation_attempted,omitempty"`
+	RemediationDualPassed     int     `json:"remediation_dual_passed,omitempty"`
+	DualCriteriaPassRate      float64 `json:"dual_criteria_pass_rate,omitempty"`
+	PrimitivesTotal           int     `json:"primitives_total,omitempty"`
+	VerifiedPrimitives        int     `json:"verified_primitives,omitempty"`
+	PrimitiveEdges            int     `json:"primitive_edges,omitempty"`
+	PatchSemanticFindings     int     `json:"patch_semantic_findings,omitempty"`
+}
+
+// CRSTelemetryInput supplies optional out-of-band CRS run telemetry (e.g. from CI harnesses
+// or offline benchmark collectors) to merge with persisted DB and checkpoint signals.
+type CRSTelemetryInput struct {
+	CPGSinksExpected       int `json:"cpg_sinks_expected,omitempty"`
+	CPGSinksRecalled       int `json:"cpg_sinks_recalled,omitempty"`
+	HarnessesAttempted     int `json:"harnesses_attempted,omitempty"`
+	HarnessesViable        int `json:"harnesses_viable,omitempty"`
+	InitialCoverageEdges   int `json:"initial_coverage_edges,omitempty"`
+	PeakCoverageEdges      int `json:"peak_coverage_edges,omitempty"`
+	TotalCrashesObserved   int `json:"total_crashes_observed,omitempty"`
+	UniqueCrashClusters    int `json:"unique_crash_clusters,omitempty"`
+	ConcolicAttempts       int `json:"concolic_attempts,omitempty"`
+	ConcolicSolved         int `json:"concolic_solved,omitempty"`
+	DeterministicPoVRuns   int `json:"deterministic_pov_runs,omitempty"`
+	DeterministicPoVPasses int `json:"deterministic_pov_passes,omitempty"`
+	DeterministicPoV10x    int `json:"deterministic_pov_10x,omitempty"`
+	RemediationAttempted   int `json:"remediation_attempted,omitempty"`
+	RemediationDualPassed  int `json:"remediation_dual_passed,omitempty"`
+}
+
+// ScoreOptions configures optional cryptographic marker keys, read-only checkpoint paths,
+// and CRS telemetry overrides for ScoreTaskWithOptions.
+type ScoreOptions struct {
+	MarkerHMACKeyHex       string
+	MarkerHMACKeys         map[int64][]byte
+	MarkerVerifier         func(taskID int64, marker string) bool
+	RequireSignedMarkers   bool
+	RequiredMarkerPrefixes []string
+	CheckpointPath         string
+	Telemetry              *CRSTelemetryInput
 }
 
 type ExpectedResult struct {
@@ -97,8 +187,283 @@ type findingRow struct {
 	assetText string
 }
 
+var (
+	evalSignedMarkerRE = regexp.MustCompile(`(?:validate|povverify|burpverify|apifuzz):[0-9a-fA-F]{8,16}:[0-9a-fA-F]{12}:pass`)
+	evalBareMarkerRE   = regexp.MustCompile(`(?:validate|povverify|burpverify|apifuzz):[0-9a-fA-F]{8,16}:pass`)
+)
+
+// ComputeTaskMarkerHMAC computes the 12-hex HMAC tag matching agent.MintValidationMarkerWithNonce.
+func ComputeTaskMarkerHMAC(taskID int64, prefix, nonce string, key []byte) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = fmt.Fprintf(mac, "%d|%s|%s", taskID, strings.ToLower(strings.TrimSpace(prefix)), strings.ToLower(strings.TrimSpace(nonce)))
+	return hex.EncodeToString(mac.Sum(nil))[:12]
+}
+
+// VerifyTaskMarkerHMAC validates <prefix>:<8-16hex>:<12hex>:pass against taskID and key.
+func VerifyTaskMarkerHMAC(taskID int64, marker string, key []byte) bool {
+	if len(key) == 0 {
+		return false
+	}
+	parts := strings.Split(strings.TrimSpace(marker), ":")
+	if len(parts) != 4 || strings.ToLower(parts[3]) != "pass" || len(parts[2]) != 12 {
+		return false
+	}
+	prefix := strings.ToLower(parts[0])
+	switch prefix {
+	case "validate", "povverify", "burpverify", "apifuzz":
+	default:
+		return false
+	}
+	if len(parts[1]) < 8 || len(parts[1]) > 16 {
+		return false
+	}
+	if _, err := hex.DecodeString(parts[1]); err != nil {
+		return false
+	}
+	if _, err := hex.DecodeString(parts[2]); err != nil {
+		return false
+	}
+	expected := ComputeTaskMarkerHMAC(taskID, prefix, parts[1], key)
+	return hmac.Equal([]byte(expected), []byte(strings.ToLower(parts[2])))
+}
+
+func resolveMarkerKey(taskID int64, opts ScoreOptions) ([]byte, string) {
+	if len(opts.MarkerHMACKeys) > 0 {
+		if k := opts.MarkerHMACKeys[taskID]; len(k) >= 16 {
+			return k, "options"
+		}
+	}
+	if raw := strings.TrimSpace(opts.MarkerHMACKeyHex); raw != "" {
+		if decoded, err := hex.DecodeString(raw); err == nil && len(decoded) >= 16 {
+			return decoded, "options"
+		}
+	}
+	if envKey := strings.TrimSpace(os.Getenv("ARTEX_MARKER_HMAC_KEY")); envKey != "" {
+		sum := sha256.Sum256([]byte(envKey))
+		return sum[:], "env"
+	}
+	return nil, "none"
+}
+
+func mergeScoreOptions(opts ...ScoreOption) ScoreOptions {
+	var out ScoreOptions
+	for _, o := range opts {
+		if o != nil {
+			o(&out)
+		}
+	}
+	return out
+}
+
+// ScoreOption mutates ScoreOptions cleanly.
+type ScoreOption func(*ScoreOptions)
+
+// WithMarkerHMACKey configures a hex-encoded HMAC key for cryptographic marker verification.
+func WithMarkerHMACKey(hexKey string) ScoreOption {
+	return func(o *ScoreOptions) { o.MarkerHMACKeyHex = hexKey }
+}
+
+// WithMarkerHMACKeys configures per-task raw HMAC keys for cryptographic marker verification.
+func WithMarkerHMACKeys(keys map[int64][]byte) ScoreOption {
+	return func(o *ScoreOptions) { o.MarkerHMACKeys = keys }
+}
+
+// WithMarkerVerifier registers a custom marker verification callback.
+func WithMarkerVerifier(fn func(taskID int64, marker string) bool) ScoreOption {
+	return func(o *ScoreOptions) { o.MarkerVerifier = fn }
+}
+
+// WithRequireSignedMarkers enforces cryptographic validation of validate:/povverify: markers in ScoreTaskWithOptions.
+func WithRequireSignedMarkers(prefixes ...string) ScoreOption {
+	return func(o *ScoreOptions) {
+		o.RequireSignedMarkers = true
+		o.RequiredMarkerPrefixes = append(o.RequiredMarkerPrefixes, prefixes...)
+	}
+}
+
+// WithCheckpointPath reads crs_checkpoint.json (read-only) for additional CRS cluster/fuzz metrics.
+func WithCheckpointPath(path string) ScoreOption {
+	return func(o *ScoreOptions) { o.CheckpointPath = path }
+}
+
+// WithCRSTelemetry merges explicit CRS pipeline telemetry into ScoreTaskWithOptions.
+func WithCRSTelemetry(in CRSTelemetryInput) ScoreOption {
+	return func(o *ScoreOptions) { o.Telemetry = &in }
+}
+
+// AnalyzeEvidenceMarkers inspects evidence/text blobs for cryptographic verification markers.
+func AnalyzeEvidenceMarkers(taskID int64, blobs []string, opts ScoreOptions) MarkerVerificationSummary {
+	key, keySource := resolveMarkerKey(taskID, opts)
+	keyConfigured := len(key) >= 16 || opts.MarkerVerifier != nil
+	if opts.MarkerVerifier != nil && keySource == "none" {
+		keySource = "verifier"
+	}
+	summary := MarkerVerificationSummary{
+		HMACKeyConfigured: keyConfigured,
+		HMACKeySource:     keySource,
+	}
+	seenToken := map[string]bool{}
+	seenForge := map[string]bool{}
+	addForge := func(tok string) {
+		if !seenForge[tok] {
+			seenForge[tok] = true
+			summary.RejectedForgeries = append(summary.RejectedForgeries, tok)
+		}
+	}
+
+	for _, blob := range blobs {
+		if strings.TrimSpace(blob) == "" {
+			continue
+		}
+		blobVerified := false
+		for _, rawTok := range evalSignedMarkerRE.FindAllString(blob, -1) {
+			tok := strings.ToLower(rawTok)
+			if !seenToken[tok] {
+				seenToken[tok] = true
+				summary.TotalTokensSeen++
+				summary.ValidFormatMarkers++
+			}
+			valid := true
+			if opts.MarkerVerifier != nil {
+				valid = opts.MarkerVerifier(taskID, tok)
+			} else if len(key) >= 16 {
+				valid = VerifyTaskMarkerHMAC(taskID, tok, key)
+			}
+			if keyConfigured {
+				if valid {
+					summary.ValidHMACMarkers++
+					blobVerified = true
+					incrementMarkerPrefixCount(&summary, tok)
+				} else {
+					addForge(tok)
+				}
+			} else {
+				blobVerified = true
+				incrementMarkerPrefixCount(&summary, tok)
+			}
+		}
+		// Reject bare unsigned 3-part markers (<prefix>:<nonce>:pass) as unauthenticated if present without a 12-hex HMAC tag.
+		for _, bare := range evalBareMarkerRE.FindAllString(blob, -1) {
+			tok := strings.ToLower(bare)
+			if !seenToken[tok] {
+				seenToken[tok] = true
+				summary.TotalTokensSeen++
+			}
+			addForge(tok)
+		}
+		if blobVerified {
+			summary.VerifiedFindings++
+		}
+	}
+	sort.Strings(summary.RejectedForgeries)
+	return summary
+}
+
+func incrementMarkerPrefixCount(s *MarkerVerificationSummary, tok string) {
+	switch {
+	case strings.HasPrefix(tok, "validate:"):
+		s.ValidateCount++
+	case strings.HasPrefix(tok, "povverify:"):
+		s.PoVVerifyCount++
+	case strings.HasPrefix(tok, "burpverify:"):
+		s.BurpVerifyCount++
+	case strings.HasPrefix(tok, "apifuzz:"):
+		s.APIFuzzCount++
+	}
+}
+
+// ComputeCRSMetrics derives normalized rates and growth percentages from raw telemetry counts.
+func ComputeCRSMetrics(in CRSTelemetryInput, primitivesTotal, verifiedPrimitives, primitiveEdges, patchSemanticFindings int) *CRSMetrics {
+	m := &CRSMetrics{
+		CPGSinksExpected:          in.CPGSinksExpected,
+		CPGSinksRecalled:          in.CPGSinksRecalled,
+		HarnessesAttempted:        in.HarnessesAttempted,
+		HarnessesViable:           in.HarnessesViable,
+		InitialCoverageEdges:      in.InitialCoverageEdges,
+		PeakCoverageEdges:         in.PeakCoverageEdges,
+		TotalCrashesObserved:      in.TotalCrashesObserved,
+		UniqueCrashClusters:       in.UniqueCrashClusters,
+		ConcolicAttempts:          in.ConcolicAttempts,
+		ConcolicSolved:            in.ConcolicSolved,
+		DeterministicPoVRuns:      in.DeterministicPoVRuns,
+		DeterministicPoVPasses:    in.DeterministicPoVPasses,
+		DeterministicPoV10xPassed: in.DeterministicPoV10x,
+		RemediationAttempted:      in.RemediationAttempted,
+		RemediationDualPassed:     in.RemediationDualPassed,
+		PrimitivesTotal:           primitivesTotal,
+		VerifiedPrimitives:        verifiedPrimitives,
+		PrimitiveEdges:            primitiveEdges,
+		PatchSemanticFindings:     patchSemanticFindings,
+	}
+	if m.CPGSinksExpected > 0 {
+		r := float64(m.CPGSinksRecalled) / float64(m.CPGSinksExpected)
+		if r > 1 {
+			r = 1
+		}
+		m.CPGSinkRecall = r
+	} else if m.CPGSinksRecalled > 0 {
+		m.CPGSinkRecall = 1
+	}
+	if m.HarnessesAttempted > 0 {
+		r := float64(m.HarnessesViable) / float64(m.HarnessesAttempted)
+		if r > 1 {
+			r = 1
+		}
+		m.HarnessBuildViability = r
+	} else if m.HarnessesViable > 0 {
+		m.HarnessBuildViability = 1
+	}
+	if m.PeakCoverageEdges >= m.InitialCoverageEdges {
+		m.CoverageEdgeGrowth = m.PeakCoverageEdges - m.InitialCoverageEdges
+	}
+	if m.InitialCoverageEdges > 0 && m.CoverageEdgeGrowth > 0 {
+		m.CoverageEdgeGrowthPct = (float64(m.CoverageEdgeGrowth) / float64(m.InitialCoverageEdges)) * 100.0
+	}
+	if m.TotalCrashesObserved > 0 && m.UniqueCrashClusters > 0 {
+		if m.TotalCrashesObserved > m.UniqueCrashClusters {
+			m.CrashDeduplicationRate = float64(m.TotalCrashesObserved-m.UniqueCrashClusters) / float64(m.TotalCrashesObserved)
+		} else if m.UniqueCrashClusters == m.TotalCrashesObserved {
+			m.CrashDeduplicationRate = 1.0 / float64(m.TotalCrashesObserved)
+		}
+	}
+	if m.ConcolicAttempts > 0 {
+		r := float64(m.ConcolicSolved) / float64(m.ConcolicAttempts)
+		if r > 1 {
+			r = 1
+		}
+		m.ConcolicSolveRate = r
+	} else if m.ConcolicSolved > 0 {
+		m.ConcolicSolveRate = 1
+	}
+	if m.DeterministicPoVRuns >= 10 && m.DeterministicPoVPasses == m.DeterministicPoVRuns {
+		if m.DeterministicPoV10xPassed == 0 {
+			m.DeterministicPoV10xPassed = 1
+		}
+	}
+	if m.DeterministicPoVRuns > 0 {
+		m.DeterministicPoV10xRate = float64(m.DeterministicPoVPasses) / float64(m.DeterministicPoVRuns)
+	} else if m.DeterministicPoV10xPassed > 0 {
+		m.DeterministicPoV10xRate = 1.0
+	}
+	if m.RemediationAttempted > 0 {
+		r := float64(m.RemediationDualPassed) / float64(m.RemediationAttempted)
+		if r > 1 {
+			r = 1
+		}
+		m.DualCriteriaPassRate = r
+	} else if m.RemediationDualPassed > 0 {
+		m.DualCriteriaPassRate = 1
+	}
+	return m
+}
+
 // ScoreTask 对已有 task 做只读评分。同一份 DB 数据多次调用结果稳定。
 func ScoreTask(ctx context.Context, d *db.DB, sc *Scenario, taskID int64) (*RunResult, error) {
+	return ScoreTaskWithOptions(ctx, d, sc, taskID, ScoreOptions{})
+}
+
+// ScoreTaskWithOptions scores a task read-only with optional HMAC keys, checkpoint path, and CRS telemetry.
+func ScoreTaskWithOptions(ctx context.Context, d *db.DB, sc *Scenario, taskID int64, opts ScoreOptions) (*RunResult, error) {
 	if d == nil {
 		return nil, fmt.Errorf("db 为空")
 	}
@@ -154,6 +519,7 @@ FROM findings f WHERE f.task_id=$1 AND f.status <> 'duplicate' AND f.merged_into
 		return nil, err
 	}
 	var findings []findingRow
+	var markerBlobs []string
 	for rows.Next() {
 		var f findingRow
 		if err := rows.Scan(&f.id, &f.vulnClass, &f.name, &f.severity, &f.evidence, &f.report, &f.status, &f.assetText); err != nil {
@@ -161,6 +527,7 @@ FROM findings f WHERE f.task_id=$1 AND f.status <> 'duplicate' AND f.merged_into
 			return nil, err
 		}
 		findings = append(findings, f)
+		markerBlobs = append(markerBlobs, f.evidence+"\n"+f.report)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -243,6 +610,15 @@ FROM findings f WHERE f.task_id=$1 AND f.status <> 'duplicate' AND f.merged_into
 		res.StageTotal = len(sc.Stages)
 	}
 
+	// ---- CRS 指标与加密标记聚合 ----
+	crsMetrics, extraMarkerBlobs, err := collectCRSMetricsFromDB(ctx, d, taskID, opts)
+	if err != nil {
+		return nil, err
+	}
+	res.CRSMetrics = crsMetrics
+	markerBlobs = append(markerBlobs, extraMarkerBlobs...)
+	res.Markers = AnalyzeEvidenceMarkers(taskID, markerBlobs, opts)
+
 	// ---- 用量/成本 ----
 	allPriced := true
 	usageRows, err := d.QueryContext(ctx, `
@@ -309,6 +685,18 @@ FROM llm_usage WHERE task_id=$1::text GROUP BY model ORDER BY model`, taskKey)
 
 	// ---- 判定 ----
 	res.Pass, res.PassReason = judge(sc, res)
+	if opts.RequireSignedMarkers {
+		if len(res.Markers.RejectedForgeries) > 0 {
+			res.Pass = false
+			res.PassReason += fmt.Sprintf("；存在无效或伪造验证标记(%d)", len(res.Markers.RejectedForgeries))
+		} else if res.Markers.HMACKeyConfigured && res.Markers.ValidHMACMarkers == 0 {
+			res.Pass = false
+			res.PassReason += "；缺少通过 HMAC 校验的验证标记"
+		} else if !res.Markers.HMACKeyConfigured && res.Markers.ValidFormatMarkers == 0 {
+			res.Pass = false
+			res.PassReason += "；缺少带签名的验证标记(validate:/povverify:)"
+		}
+	}
 	if sc.MaxMinutes > 0 && res.DurationComparable && res.DurationMinutes > float64(sc.MaxMinutes) {
 		res.Pass = false
 		res.BudgetNote = append(res.BudgetNote, fmt.Sprintf("超时：%.1f 分钟 > 上限 %d 分钟", res.DurationMinutes, sc.MaxMinutes))
@@ -325,6 +713,193 @@ FROM llm_usage WHERE task_id=$1::text GROUP BY model ORDER BY model`, taskKey)
 		res.PassReason += "；" + strings.Join(res.BudgetNote, "；")
 	}
 	return res, nil
+}
+
+func collectCRSMetricsFromDB(ctx context.Context, d *db.DB, taskID int64, opts ScoreOptions) (*CRSMetrics, []string, error) {
+	var tel CRSTelemetryInput
+	if opts.Telemetry != nil {
+		tel = *opts.Telemetry
+	}
+	var markerBlobs []string
+	var primitivesTotal, verifiedPrimitives, primitiveEdges, patchSemanticFindings int
+
+	primRows, err := d.QueryContext(ctx, `
+SELECT COALESCE(confidence,''), COALESCE(context,'{}'::jsonb)
+FROM task_primitives WHERE task_id=$1`, taskID)
+	if err != nil {
+		if !isMissingTable(err) {
+			return nil, nil, err
+		}
+	} else {
+		for primRows.Next() {
+			var conf string
+			var rawCtx []byte
+			if err := primRows.Scan(&conf, &rawCtx); err != nil {
+				primRows.Close()
+				return nil, nil, err
+			}
+			primitivesTotal++
+			if strings.EqualFold(strings.TrimSpace(conf), "verified") {
+				verifiedPrimitives++
+			}
+			if len(rawCtx) > 0 {
+				markerBlobs = append(markerBlobs, string(rawCtx))
+				foldPrimitiveContextTelemetry(&tel, rawCtx)
+			}
+		}
+		primRows.Close()
+		if err := primRows.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM task_primitive_edges WHERE task_id=$1`, taskID).Scan(&primitiveEdges); err != nil {
+		if !isMissingTable(err) {
+			return nil, nil, err
+		}
+	}
+
+	if err := d.QueryRowContext(ctx, `
+SELECT count(*)
+FROM patch_semantic_findings sf
+JOIN patch_diff_events de ON de.id = sf.diff_event_id
+WHERE de.task_id=$1`, taskID).Scan(&patchSemanticFindings); err != nil {
+		if !isMissingTable(err) {
+			return nil, nil, err
+		}
+	}
+
+	ptsRows, err := d.QueryContext(ctx, `SELECT COALESCE(verified_marker,'') FROM patch_target_status WHERE task_id=$1 AND verified_marker<>''`, taskID)
+	if err != nil {
+		if !isMissingTable(err) {
+			return nil, nil, err
+		}
+	} else {
+		for ptsRows.Next() {
+			var m string
+			if err := ptsRows.Scan(&m); err == nil && m != "" {
+				markerBlobs = append(markerBlobs, m)
+			}
+		}
+		ptsRows.Close()
+	}
+
+	if strings.TrimSpace(opts.CheckpointPath) != "" {
+		foldCheckpointTelemetry(&tel, opts.CheckpointPath)
+	}
+
+	return ComputeCRSMetrics(tel, primitivesTotal, verifiedPrimitives, primitiveEdges, patchSemanticFindings), markerBlobs, nil
+}
+
+func foldPrimitiveContextTelemetry(tel *CRSTelemetryInput, raw []byte) {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || len(m) == 0 {
+		return
+	}
+	if v, ok := intFromAny(m["cpg_sinks_expected"]); ok && v > tel.CPGSinksExpected {
+		tel.CPGSinksExpected = v
+	}
+	if v, ok := intFromAny(m["cpg_sinks_recalled"]); ok && v > tel.CPGSinksRecalled {
+		tel.CPGSinksRecalled = v
+	}
+	if v, ok := intFromAny(m["harnesses_attempted"]); ok {
+		tel.HarnessesAttempted += v
+	}
+	if v, ok := intFromAny(m["harnesses_viable"]); ok {
+		tel.HarnessesViable += v
+	}
+	if b, ok := m["harness_viable"].(bool); ok {
+		tel.HarnessesAttempted++
+		if b {
+			tel.HarnessesViable++
+		}
+	}
+	if v, ok := intFromAny(m["initial_coverage_edges"]); ok && (tel.InitialCoverageEdges == 0 || v < tel.InitialCoverageEdges) {
+		tel.InitialCoverageEdges = v
+	}
+	if v, ok := intFromAny(m["peak_coverage_edges"]); ok && v > tel.PeakCoverageEdges {
+		tel.PeakCoverageEdges = v
+	}
+	if v, ok := intFromAny(m["total_crashes"]); ok && v > tel.TotalCrashesObserved {
+		tel.TotalCrashesObserved = v
+	}
+	if v, ok := intFromAny(m["unique_crashes"]); ok && v > tel.UniqueCrashClusters {
+		tel.UniqueCrashClusters = v
+	}
+	if v, ok := intFromAny(m["concolic_attempts"]); ok {
+		tel.ConcolicAttempts += v
+	}
+	if v, ok := intFromAny(m["concolic_solved"]); ok {
+		tel.ConcolicSolved += v
+	}
+	if v, ok := intFromAny(m["deterministic_pov_runs"]); ok && v > tel.DeterministicPoVRuns {
+		tel.DeterministicPoVRuns = v
+	}
+	if v, ok := intFromAny(m["deterministic_pov_passes"]); ok && v > tel.DeterministicPoVPasses {
+		tel.DeterministicPoVPasses = v
+	}
+	if b, ok := m["deterministic_pov_10x"].(bool); ok && b {
+		tel.DeterministicPoV10x++
+		if tel.DeterministicPoVRuns < 10 {
+			tel.DeterministicPoVRuns = 10
+		}
+		if tel.DeterministicPoVPasses < 10 {
+			tel.DeterministicPoVPasses = 10
+		}
+	}
+	if b, ok := m["dual_criteria_passed"].(bool); ok {
+		tel.RemediationAttempted++
+		if b {
+			tel.RemediationDualPassed++
+		}
+	}
+}
+
+func foldCheckpointTelemetry(tel *CRSTelemetryInput, path string) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var cp struct {
+		CrashClusters []struct {
+			Count int `json:"count"`
+		} `json:"crash_clusters"`
+	}
+	if err := json.Unmarshal(b, &cp); err != nil {
+		return
+	}
+	if len(cp.CrashClusters) > 0 {
+		if tel.UniqueCrashClusters < len(cp.CrashClusters) {
+			tel.UniqueCrashClusters = len(cp.CrashClusters)
+		}
+		total := 0
+		for _, c := range cp.CrashClusters {
+			if c.Count > 0 {
+				total += c.Count
+			} else {
+				total++
+			}
+		}
+		if tel.TotalCrashesObserved < total {
+			tel.TotalCrashesObserved = total
+		}
+	}
+}
+
+func intFromAny(v any) (int, bool) {
+	switch x := v.(type) {
+	case float64:
+		return int(x), true
+	case int:
+		return x, true
+	case int64:
+		return int(x), true
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(x))
+		return n, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func isMissingTable(err error) bool {

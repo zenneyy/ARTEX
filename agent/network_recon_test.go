@@ -62,17 +62,44 @@ func TestServiceFingerprintDryRunAndScannerPolicy(t *testing.T) {
 	}
 	defer CleanupTaskBountyGovernor(taskID)
 
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "nginx/1.24.0")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	_, portStr, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+
 	ts := NewToolSet(nil, "worker")
 	ts.SetTaskID(taskID)
 	ts.SetProgramProfile(&db.ProgramProfile{
 		ExploitationMode: db.ExploitationModeDryRun,
 	})
-	resDry, err := ts.serviceFingerprint().Call(context.Background(), json.RawMessage(`{"host":"127.0.0.1","ports":[80]}`), nil)
+	dryIn, _ := json.Marshal(map[string]any{"host": "127.0.0.1", "ports": []int{port}})
+	resDry, err := ts.serviceFingerprint().Call(context.Background(), dryIn, nil)
 	if err != nil {
 		t.Fatalf("serviceFingerprint err: %v", err)
 	}
-	if !resDry.IsError || !strings.Contains(resDry.Flatten(), "dry-run") {
-		t.Fatalf("expected service_fingerprint blocked in dry_run mode, got: %s", resDry.Flatten())
+	if resDry.IsError || !strings.Contains(resDry.Flatten(), `"dry_run_passive":true`) {
+		t.Fatalf("expected passive dry_run inspection to succeed, got: %s", resDry.Flatten())
+	}
+
+	dryNmapIn, _ := json.Marshal(map[string]any{"host": "127.0.0.1", "ports": []int{port}, "use_nmap": true})
+	resDryNmap, err := ts.serviceFingerprint().Call(context.Background(), dryNmapIn, nil)
+	if err != nil {
+		t.Fatalf("serviceFingerprint dry-run nmap err: %v", err)
+	}
+	if !resDryNmap.IsError || !strings.Contains(resDryNmap.Flatten(), "dry-run") {
+		t.Fatalf("expected explicit use_nmap=true blocked in dry_run mode, got: %s", resDryNmap.Flatten())
+	}
+
+	dryUDPIn, _ := json.Marshal(map[string]any{"host": "127.0.0.1", "ports": []int{port}, "udp_probe": true})
+	resDryUDP, err := ts.serviceFingerprint().Call(context.Background(), dryUDPIn, nil)
+	if err != nil {
+		t.Fatalf("serviceFingerprint dry-run udp err: %v", err)
+	}
+	if !resDryUDP.IsError || !strings.Contains(resDryUDP.Flatten(), "dry-run") {
+		t.Fatalf("expected explicit udp_probe=true blocked in dry_run mode, got: %s", resDryUDP.Flatten())
 	}
 
 	ts.SetProgramProfile(&db.ProgramProfile{

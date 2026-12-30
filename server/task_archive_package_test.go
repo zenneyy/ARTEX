@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	pgdb "github.com/Autumn-27/artex/db"
@@ -289,7 +290,11 @@ func TestTaskArchivePackageRejectsOverflowAndUsesStrictFileMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Mode().Perm() != archiveFileMode {
+	if runtime.GOOS == "windows" {
+		if !st.Mode().IsRegular() || st.Mode().Perm()&0o600 != 0o600 {
+			t.Fatalf("extracted file mode=%v perm=%o want regular writable file", st.Mode(), st.Mode().Perm())
+		}
+	} else if st.Mode().Perm() != archiveFileMode {
 		t.Fatalf("extracted file perm=%o want %o", st.Mode().Perm(), archiveFileMode)
 	}
 

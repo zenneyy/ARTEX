@@ -1496,6 +1496,16 @@ CREATE TABLE IF NOT EXISTS task_primitive_edges (
 CREATE INDEX IF NOT EXISTS idx_prim_edges_task   ON task_primitive_edges(task_id);
 CREATE INDEX IF NOT EXISTS idx_prim_edges_source ON task_primitive_edges(source_prim_id);
 CREATE INDEX IF NOT EXISTS idx_prim_edges_target ON task_primitive_edges(target_prim_id);
+
+CREATE TABLE IF NOT EXISTS task_blackboard_state (
+    task_id                       BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    consecutive_stagnant_rounds   INTEGER NOT NULL DEFAULT 0,
+    settled_chains                JSONB NOT NULL DEFAULT '{}'::jsonb,
+    inner_exhausted_axes          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    has_code_or_binary_surface    BOOLEAN NOT NULL DEFAULT false,
+    closed_loop_zero_novel_streak INT NOT NULL DEFAULT 0,
+    updated_at                    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 -- =====================================================================
 -- O. Extended Autonomous Bug-Hunting, Zero-Day Research, KB & Ops Layer
 -- (Additive idempotent migrations — safe on both fresh & existing DBs)

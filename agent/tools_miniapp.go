@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -165,7 +168,7 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 				return actool.Errorf("miniapp_audit 未启用: 脚本落盘失败"), nil
 			}
 			pyArgs := []string{script, "--dir", abs, "--out", outDir}
-			quotedParts := []string{"python3", quoteShell(script), "--dir", quoteShell(abs), "--out", quoteShell(outDir)}
+			quotedParts := []string{"python3", quoteShell(miniappBashPath(script)), "--dir", quoteShell(miniappBashPath(abs)), "--out", quoteShell(miniappBashPath(outDir))}
 			if appid := strings.TrimSpace(a.AppID); appid != "" {
 				pyArgs = append(pyArgs, "--appid", appid)
 				quotedParts = append(quotedParts, "--appid", quoteShell(appid))
@@ -187,8 +190,89 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 			if rawRep, rErr := os.ReadFile(reportPath); rErr == nil {
 				_ = json.Unmarshal(rawRep, &reportDoc)
 			}
+			astAudit := auditMiniAppFiles(abs)
+			if reportDoc != nil {
+				reportDoc["wxml_issues"] = astAudit.WXMLIssues
+				reportDoc["wxss_issues"] = astAudit.WXSSIssues
+				reportDoc["wx_request_issues"] = astAudit.WXRequestIssues
+				reportDoc["setdata_issues"] = astAudit.SetDataIssues
+				reportDoc["webview_issues"] = astAudit.WebviewIssues
+				if encoded, mErr := json.MarshalIndent(reportDoc, "", "  "); mErr == nil {
+					_ = os.WriteFile(reportPath, encoded, 0o644)
+				}
+			}
 			ingestedEndpoints := 0
 			ingestedSecrets := 0
+			for _, ep := range astAudit.Endpoints {
+				if norm := normalizeMiniAppRoutePath(ep); norm != "" {
+					if strings.HasPrefix(norm, "http://") || strings.HasPrefix(norm, "https://") {
+						if _, added, _ := t.ingestDiscoveredEndpoint(ctx, norm, "GET", "miniapp_audit_ast", nil, false, ""); added {
+							ingestedEndpoints++
+							continue
+						}
+					}
+					if rt := t.CRSRuntime(); rt != nil && rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: norm, Source: "miniapp_audit_ast"}) {
+						ingestedEndpoints++
+					}
+				}
+			}
+			for _, iss := range astAudit.WXRequestIssues {
+				if iss.Kind == "unvalidated_wx_request" {
+					t.persistPrimitive(0, Primitive{
+						Class:      ClassSSRFPivot,
+						Name:       fmt.Sprintf("MiniApp Unvalidated wx.request (%s:%d)", iss.File, iss.Line),
+						Confidence: "observed",
+						SourceNode: t.ownerNode,
+						Yields:     []Capability{{Type: "DYNAMIC_REQUEST_URL", Key: iss.File, Value: iss.Detail}},
+						Context:    map[string]any{"source": "miniapp_audit", "appid": a.AppID, "file": iss.File, "line": iss.Line, "kind": iss.Kind},
+					}, false)
+				} else if iss.Kind == "hardcoded_request_secret" {
+					ingestedSecrets++
+					t.persistPrimitive(0, Primitive{
+						Class:      ClassInfoLeak,
+						Name:       fmt.Sprintf("MiniApp Hardcoded Request Secret (%s:%d)", iss.File, iss.Line),
+						Confidence: "observed",
+						SourceNode: t.ownerNode,
+						Yields:     []Capability{{Type: "SECRET", Key: "WX_REQUEST_HEADER", Value: iss.File}},
+						Context:    map[string]any{"source": "miniapp_audit", "appid": a.AppID, "file": iss.File, "line": iss.Line},
+					}, false)
+				}
+			}
+			for _, iss := range astAudit.WebviewIssues {
+				if iss.Kind == "webview_unvalidated" {
+					t.persistPrimitive(0, Primitive{
+						Class:      ClassSSRFPivot,
+						Name:       fmt.Sprintf("MiniApp Unvalidated <web-view> URL (%s:%d)", iss.File, iss.Line),
+						Confidence: "observed",
+						SourceNode: t.ownerNode,
+						Yields:     []Capability{{Type: "WEBVIEW_URL_INJECTION", Key: iss.File, Value: iss.Detail}},
+						Context:    map[string]any{"source": "miniapp_audit", "appid": a.AppID, "file": iss.File, "line": iss.Line},
+					}, false)
+				}
+			}
+			for _, iss := range astAudit.SetDataIssues {
+				if iss.Kind == "setdata_dynamic_key" || iss.Kind == "setdata_sensitive_sink" || iss.Kind == "setdata_unvalidated_passthrough" {
+					t.persistPrimitive(0, Primitive{
+						Class:      ClassXSS,
+						Name:       fmt.Sprintf("MiniApp Unsafe setData (%s:%d)", iss.File, iss.Line),
+						Confidence: "inferred",
+						SourceNode: t.ownerNode,
+						Yields:     []Capability{{Type: "DOM_STATE_SINK", Key: iss.Kind, Value: iss.Detail}},
+						Context:    map[string]any{"source": "miniapp_audit", "appid": a.AppID, "file": iss.File, "line": iss.Line},
+					}, false)
+				}
+			}
+			for _, sec := range astAudit.Secrets {
+				ingestedSecrets++
+				t.persistPrimitive(0, Primitive{
+					Class:      ClassInfoLeak,
+					Name:       fmt.Sprintf("MiniApp Markup/Style Secret (%s)", sec.Kind),
+					Confidence: "observed",
+					SourceNode: t.ownerNode,
+					Yields:     []Capability{{Type: "SECRET", Key: strings.ToUpper(sec.Kind), Value: sec.File}},
+					Context:    map[string]any{"source": "miniapp_audit", "appid": a.AppID, "file": sec.File, "line": sec.Line},
+				}, false)
+			}
 			if reportDoc != nil {
 				rt := t.CRSRuntime()
 				for _, k := range []string{"endpoints", "routes"} {
@@ -325,6 +409,7 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 				"run_with_bash":      runCmd,
 				"ingested_endpoints": ingestedEndpoints,
 				"ingested_secrets":   ingestedSecrets,
+				"miniapp_ast_audit":  astAudit,
 				"stdout":             truncateUTF8Bytes(string(execOut), 4000),
 			}
 			if reportDoc != nil {
@@ -462,4 +547,244 @@ func (t *ToolSet) miniappUnpack() actool.CoreTool {
 			return jsonResult(res)
 		},
 	)
+}
+
+func miniappBashPath(p string) string {
+	if runtime.GOOS != "windows" {
+		return p
+	}
+	bashBin, _ := exec.LookPath("bash")
+	return miniappBashPathFor(bashBin, p)
+}
+
+func miniappBashPathFor(bashBin, p string) string {
+	if runtime.GOOS != "windows" {
+		return p
+	}
+	low := strings.ToLower(bashBin)
+	if strings.Contains(low, "windowsapps") || strings.Contains(low, `\system32\bash.exe`) || sandbox.ActiveRunner().IsRemote() {
+		return toWSLPath(p)
+	}
+	return filepath.ToSlash(p)
+}
+
+type miniAppAuditFinding struct {
+	Kind     string `json:"kind"`
+	Severity string `json:"severity"`
+	File     string `json:"file"`
+	Line     int    `json:"line"`
+	Detail   string `json:"detail"`
+}
+
+type miniAppStaticAuditResult struct {
+	FilesScanned    int                   `json:"files_scanned"`
+	Endpoints       []string              `json:"endpoints,omitempty"`
+	Secrets         []miniAppAuditFinding `json:"secrets,omitempty"`
+	WXMLIssues      []miniAppAuditFinding `json:"wxml_issues,omitempty"`
+	WXSSIssues      []miniAppAuditFinding `json:"wxss_issues,omitempty"`
+	WXRequestIssues []miniAppAuditFinding `json:"wx_request_issues,omitempty"`
+	SetDataIssues   []miniAppAuditFinding `json:"setdata_issues,omitempty"`
+	WebviewIssues   []miniAppAuditFinding `json:"webview_issues,omitempty"`
+}
+
+var (
+	reMiniWXMLWebview     = regexp.MustCompile(`(?is)<web-view\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']`)
+	reMiniWXMLRichText    = regexp.MustCompile(`(?is)<rich-text\b[^>]*?\bnodes\s*=\s*["']([^"']*\{\{[^"']*\}\}[^"']*)["']`)
+	reMiniWXMLRBAC        = regexp.MustCompile(`(?is)\b(?:wx:if|wx:elif|hidden)\s*=\s*["']([^"']*\{\{[^"']*(?:admin|role|vip|debug|internal|super)[^"']*\}\}[^"']*)["']`)
+	reMiniWXSSURL         = regexp.MustCompile(`(?i)\burl\s*\(\s*["']?([^"')]+)["']?\s*\)|@import\s+["']([^"']+)["']`)
+	reMiniURLOrAPI        = regexp.MustCompile(`(?:https?://[A-Za-z0-9.\-:_]+(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?|/(?:api|v\d|graphql|admin|oauth|auth|token|upload)[A-Za-z0-9._\-/{}]*)`)
+	reMiniSecretKV        = regexp.MustCompile(`(?i)\b(?:app[_-]?secret|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|authorization|bearer)\b\s*[:=]\s*["']([^"'\r\n]{8,160})["']`)
+	reMiniWXRequestCall   = regexp.MustCompile(`(?s)wx\.(request|uploadFile|downloadFile|connectSocket)\s*\(\s*\{(.{0,600}?)\}`)
+	reMiniWXReqURLStatic  = regexp.MustCompile(`(?i)\burl\s*:\s*["']([^"'\r\n]+)["']`)
+	reMiniWXReqURLDyn     = regexp.MustCompile("(?i)\\burl\\s*:\\s*(`[^`]*\\$\\{[^`]+`|[A-Za-z_$][\\w$.]*(?:\\s*\\+[^,}\\r\\n]+)?|[\"'][^\"']*[\"']\\s*\\+[^,}\\r\\n]+)")
+	reMiniSetDataCall     = regexp.MustCompile(`\.setData\s*\(\s*([^)]{1,400})\)`)
+	reMiniSetDataDynKey   = regexp.MustCompile(`\{\s*\[[^\]]+\]\s*:`)
+	reMiniSetDataPassthru = regexp.MustCompile(`^(?:[A-Za-z_$][\w$]*\.)?(?:detail|options|query|params|data|payload|input|e\.detail|res\.data)$`)
+)
+
+func auditMiniAppFiles(root string) miniAppStaticAuditResult {
+	var out miniAppStaticAuditResult
+	seenEP := map[string]bool{}
+	addEP := func(ep string) {
+		ep = strings.TrimSpace(ep)
+		if ep == "" || seenEP[ep] || len(out.Endpoints) >= 500 {
+			return
+		}
+		seenEP[ep] = true
+		out.Endpoints = append(out.Endpoints, ep)
+	}
+	lineAt := func(s string, idx int) int {
+		if idx < 0 || idx > len(s) {
+			return 1
+		}
+		return strings.Count(s[:idx], "\n") + 1
+	}
+
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == ".git" || name == "node_modules" || name == "__pycache__" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if out.FilesScanned >= 2000 {
+			return fs.SkipAll
+		}
+		ext := strings.ToLower(filepath.Ext(d.Name()))
+		switch ext {
+		case ".wxml", ".wxss", ".js", ".ts", ".wxs", ".json":
+		default:
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil || info.Size() > 2<<20 {
+			return nil
+		}
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return nil
+		}
+		out.FilesScanned++
+		rel, _ := filepath.Rel(root, p)
+		rel = filepath.ToSlash(rel)
+		text := string(raw)
+
+		switch ext {
+		case ".wxml":
+			for _, idx := range reMiniWXMLWebview.FindAllStringSubmatchIndex(text, 50) {
+				src := strings.TrimSpace(text[idx[2]:idx[3]])
+				ln := lineAt(text, idx[0])
+				if strings.Contains(src, "{{") {
+					out.WebviewIssues = append(out.WebviewIssues, miniAppAuditFinding{
+						Kind: "webview_unvalidated", Severity: "high", File: rel, Line: ln,
+						Detail: clipText("<web-view> binds dynamic URL expression: "+src, 180),
+					})
+					out.WXMLIssues = append(out.WXMLIssues, miniAppAuditFinding{
+						Kind: "webview_unvalidated", Severity: "high", File: rel, Line: ln,
+						Detail: clipText(src, 180),
+					})
+				} else {
+					addEP(src)
+					sev := "info"
+					kind := "webview_url"
+					if strings.HasPrefix(strings.ToLower(src), "http://") {
+						sev = "medium"
+						kind = "cleartext_webview"
+					}
+					out.WebviewIssues = append(out.WebviewIssues, miniAppAuditFinding{
+						Kind: kind, Severity: sev, File: rel, Line: ln, Detail: clipText(src, 180),
+					})
+				}
+			}
+			for _, idx := range reMiniWXMLRichText.FindAllStringSubmatchIndex(text, 50) {
+				out.WXMLIssues = append(out.WXMLIssues, miniAppAuditFinding{
+					Kind: "wxml_rich_text_xss", Severity: "medium", File: rel, Line: lineAt(text, idx[0]),
+					Detail: clipText("dynamic <rich-text nodes>: "+text[idx[2]:idx[3]], 180),
+				})
+			}
+			for _, idx := range reMiniWXMLRBAC.FindAllStringSubmatchIndex(text, 50) {
+				out.WXMLIssues = append(out.WXMLIssues, miniAppAuditFinding{
+					Kind: "wxml_client_rbac_gate", Severity: "low", File: rel, Line: lineAt(text, idx[0]),
+					Detail: clipText("client-side privilege UI check: "+text[idx[2]:idx[3]], 180),
+				})
+			}
+			for _, m := range reMiniURLOrAPI.FindAllString(text, 50) {
+				addEP(m)
+			}
+			for _, idx := range reMiniSecretKV.FindAllStringSubmatchIndex(text, 20) {
+				out.Secrets = append(out.Secrets, miniAppAuditFinding{
+					Kind: "wxml_hardcoded_secret", Severity: "high", File: rel, Line: lineAt(text, idx[0]),
+					Detail: "hardcoded secret token in WXML template",
+				})
+			}
+
+		case ".wxss":
+			for _, idx := range reMiniWXSSURL.FindAllStringSubmatchIndex(text, 50) {
+				ref := ""
+				if idx[2] >= 0 {
+					ref = strings.TrimSpace(text[idx[2]:idx[3]])
+				} else if idx[4] >= 0 {
+					ref = strings.TrimSpace(text[idx[4]:idx[5]])
+				}
+				if ref == "" || strings.HasPrefix(strings.ToLower(ref), "data:") {
+					continue
+				}
+				ln := lineAt(text, idx[0])
+				low := strings.ToLower(ref)
+				if strings.HasPrefix(low, "http://") {
+					addEP(ref)
+					out.WXSSIssues = append(out.WXSSIssues, miniAppAuditFinding{
+						Kind: "wxss_cleartext_url", Severity: "medium", File: rel, Line: ln, Detail: clipText(ref, 180),
+					})
+				} else if strings.HasPrefix(low, "https://") || strings.HasPrefix(ref, "/") {
+					addEP(ref)
+					out.WXSSIssues = append(out.WXSSIssues, miniAppAuditFinding{
+						Kind: "wxss_external_url", Severity: "info", File: rel, Line: ln, Detail: clipText(ref, 180),
+					})
+				}
+			}
+			for _, idx := range reMiniSecretKV.FindAllStringSubmatchIndex(text, 20) {
+				out.Secrets = append(out.Secrets, miniAppAuditFinding{
+					Kind: "wxss_hardcoded_secret", Severity: "high", File: rel, Line: lineAt(text, idx[0]),
+					Detail: "hardcoded secret token in WXSS stylesheet",
+				})
+			}
+
+		case ".js", ".ts", ".wxs":
+			for _, idx := range reMiniWXRequestCall.FindAllStringSubmatchIndex(text, 100) {
+				apiName := text[idx[2]:idx[3]]
+				body := text[idx[4]:idx[5]]
+				ln := lineAt(text, idx[0])
+				if sm := reMiniWXReqURLStatic.FindStringSubmatch(body); len(sm) >= 2 {
+					u := strings.TrimSpace(sm[1])
+					addEP(u)
+					if strings.HasPrefix(strings.ToLower(u), "http://") {
+						out.WXRequestIssues = append(out.WXRequestIssues, miniAppAuditFinding{
+							Kind: "cleartext_wx_request", Severity: "medium", File: rel, Line: ln,
+							Detail: fmt.Sprintf("wx.%s cleartext URL: %s", apiName, clipText(u, 160)),
+						})
+					}
+				} else if dm := reMiniWXReqURLDyn.FindStringSubmatch(body); len(dm) >= 2 {
+					out.WXRequestIssues = append(out.WXRequestIssues, miniAppAuditFinding{
+						Kind: "unvalidated_wx_request", Severity: "high", File: rel, Line: ln,
+						Detail: fmt.Sprintf("wx.%s dynamic/unvalidated URL: %s", apiName, clipText(strings.TrimSpace(dm[1]), 160)),
+					})
+				}
+				if reMiniSecretKV.MatchString(body) {
+					out.WXRequestIssues = append(out.WXRequestIssues, miniAppAuditFinding{
+						Kind: "hardcoded_request_secret", Severity: "high", File: rel, Line: ln,
+						Detail: fmt.Sprintf("wx.%s contains hardcoded secret/credential header", apiName),
+					})
+				}
+			}
+			for _, idx := range reMiniSetDataCall.FindAllStringSubmatchIndex(text, 100) {
+				arg := strings.TrimSpace(text[idx[2]:idx[3]])
+				ln := lineAt(text, idx[0])
+				lowArg := strings.ToLower(arg)
+				switch {
+				case reMiniSetDataDynKey.MatchString(arg):
+					out.SetDataIssues = append(out.SetDataIssues, miniAppAuditFinding{
+						Kind: "setdata_dynamic_key", Severity: "medium", File: rel, Line: ln,
+						Detail: clipText("setData computed/dynamic key: "+arg, 160),
+					})
+				case reMiniSetDataPassthru.MatchString(arg):
+					out.SetDataIssues = append(out.SetDataIssues, miniAppAuditFinding{
+						Kind: "setdata_unvalidated_passthrough", Severity: "medium", File: rel, Line: ln,
+						Detail: clipText("setData direct object passthrough: "+arg, 160),
+					})
+				case strings.Contains(lowArg, "webview") || strings.Contains(lowArg, "richtext") || strings.Contains(lowArg, "nodes") || strings.Contains(lowArg, "isadmin"):
+					out.SetDataIssues = append(out.SetDataIssues, miniAppAuditFinding{
+						Kind: "setdata_sensitive_sink", Severity: "medium", File: rel, Line: ln,
+						Detail: clipText("setData mutates sensitive UI/webview/auth field: "+arg, 160),
+					})
+				}
+			}
+		}
+		return nil
+	})
+	return out
 }

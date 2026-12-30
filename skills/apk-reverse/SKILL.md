@@ -17,10 +17,16 @@ tags:
 | 场景 | 用平台能力 |
 |---|---|
 | 样本本身是证据 | `save_evidence` 存档原始 APK 并登记 SHA-256（先哈希，再解包） |
-| 接口/密钥/结论 | `record_fact` 落库（类名、方法、算法、密钥位置） |
-| 后端接口测试 | 逆向拿到接口后转 `http_probe` / `auth_request` / `diff_responses` |
-| 流量还原 | 平台流量捕获（默认开）或 mitmproxy；`traffic` 里看请求 |
-| 已知组件 CVE | `search_vulns` / `scan_with_nuclei`（服务端） |
+| 接口/密钥/结论 | `record_fact` / `record_primitive` 落库（类名、方法、算法、密钥位置、原语层级） |
+| 后端接口测试与多跳链 | 逆向拿到接口与密钥后转 `http_request` / `web_test_auth_matrix` / `api_ingest_surface` -> `api_fuzz_start_daemon` / `diff_responses` / `validate_finding` / `forge_verify_chain_pov` |
+| Native `.so` 与源码 CRS 管道 | 对 JNI / `.so` 或源码工程衔接 `hexstrike_binary_forensics`、`cpg_*` -> `forge_concolic_solve_path` -> `build_synthesize_viable_harness` -> `fuzz_*` -> `debugger_triage_binary` -> `forge_*` -> `remediation_*` |
+| 流量还原 | 平台流量捕获（默认开）或 mitmproxy；`traffic_search` / `traffic_get` 里看请求 |
+| 已知组件 CVE | `search_vulns` |
+
+### `ExploitationMode` 分层验证深度（严守 `task_scope` 与授权边界）
+- **`dry_run`**：仅静态 `mobile_apk_audit`、Manifest/Java/Smali/`.so` 审计与只读 `mobile_device_manage(action="status")`，禁止动态篡改与主动写请求。
+- **`non_destructive`**：执行 `mobile_frida_hook`、`mobile_dynamic_crawl_and_fuzz`、`mobile_apk_audit(run_adb=true)`，并在授权后端接口上完成多记录取数（`>= 10` 条或全量分页）、双身份权限矩阵与无害多跳链验证（`forge_verify_chain_pov`）。
+- **`maximum_destructive`**：在完整 `non_destructive` 深度之上，通过 `post_exploit_handoff` 与 `forge_verify_chain_pov` 推进移动端凭据/Token 跨平面复用、BaaS 越权扩展与全链路实证（严禁对未授权第三方资产或宿主产生不可逆破坏）。
 
 ## 环境事实（服务器形态）
 
@@ -100,14 +106,11 @@ bash scripts/rebuild-sign-install.sh apktool_out --install --reinstall
 ### 6. `.so` 分流
 
 Java 只是 JNI 包装 / 核心签名在 native / `System.loadLibrary()` 后逻辑消失 / 校验在 `.so`
-→ 立刻切 native：先 `strings`、`readelf -s`、radare2 快速 triage；深入反编译用
-`rea-binary-reversing`（Ghidra / radare2 / IDA）。APK 内的 `.so` 可 `unzip -j` 取出单独存档。
+→ 立刻切 native：先调 `hexstrike_binary_forensics`（`checksec`/`radare2`/`binwalk`/`readelf`/`strings`）快速 triage，若带源码/可构建目标则接力 `cpg_build_whole_program_graph` -> `cpg_find_interprocedural_taint` -> `forge_concolic_solve_path` -> `build_synthesize_viable_harness` -> `fuzz_start_daemon` -> `debugger_triage_binary` -> `forge_synthesize_pov` -> `sandbox_verify_deterministic_pov`。APK 内的 `.so` 可 `unzip -j` 取出单独存档。
 
 ### 7. 后端接口验证（主战场）
 
-逆向只是拿钥匙。拿到接口后用平台工具直接打授权域名：
-未授权/越权（换 id/token）/注入/逻辑；签名算法可复算后自己构造请求。
-按取证口径**可以导出样本与数据**，但要分批控速、登记哈希（save_evidence 自动算 SHA-256）。
+逆向只是拿钥匙。拿到接口与签名算法后用 `http_request`、`web_test_auth_matrix`、`api_ingest_surface` -> `api_fuzz_start_daemon` 与 `validate_finding` 直接打授权域名：按当前 `ExploitationMode` 开展未授权/越权（双身份权限矩阵 + 多记录规模证明）、注入、状态机逻辑与多跳因果链（`forge_verify_chain_pov` / `post_exploit_handoff`），分批控速并调用 `save_evidence` 登记 SHA-256。
 
 ## 输出要求
 

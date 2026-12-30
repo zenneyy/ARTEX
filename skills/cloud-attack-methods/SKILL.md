@@ -17,7 +17,7 @@ tags:
 - 腾讯云：`http://metadata.tencentyun.com/latest/meta-data/`；
 - GCP：`http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token`（需 `Metadata-Flavor: Google`）；
 - Azure：`http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/`（需 Metadata: true）；
-- 拿到临时凭据立即核实权限（`aws sts get-caller-identity`）；默认只读枚举（`non_destructive`/`bounty_safe`），仅在明确授权的私网靶场或 `exploitation_mode=maximum_destructive` / `PostExPosture` 允许时才做可控写验证。
+- 拿到临时凭据立即核实权限（`aws sts get-caller-identity`）并按当前 `ExploitationMode` 决定验证深度：`dry_run` 仅只读识别身份；`non_destructive` 走 `cloud_audit_surface` / `k8s_surface_audit` 开展深层多资源/多命名空间枚举与无害权限路径实证；`maximum_destructive` / 授权靶场通过 `post_exploit_handoff` 与 `forge_verify_chain_pov` 推进完整跨平面权限升级与后渗透串联。
 
 ## 云凭据滥用（授权范围内）
 
@@ -33,7 +33,7 @@ tags:
 - `iam:CreatePolicyVersion` / `AttachUserPolicy` 自提权；
 - 角色信任策略过宽（`Principal: *`）；
 - OIDC 联邦信任误配（GitHub Actions → AWS，注意 subject 条件）。
-> 默认以 `simulate-principal-policy` / `auth can-i` 等只读能力验证权限面；仅在授权沙箱且 `exploitation_mode=maximum_destructive` 开启时才执行可控权限验证动作。
+> 按 `ExploitationMode` 执行：`dry_run` 只读列举；`non_destructive` 结合 `simulate-principal-policy` / `auth can-i`、`cloud_audit_surface` 与 `k8s_surface_audit` 完整核实跨角色/跨命名空间可达边界并记录原语（`record_primitive`）；`maximum_destructive` 或授权私网靶场可推进可控权限提升与多跳链验证（`forge_verify_chain_pov` / `post_exploit_handoff`）。
 
 ## Kubernetes / 容器
 
@@ -51,11 +51,11 @@ tags:
 - GitHub Actions：`pull_request_target` 注入、workflow 里的 secrets 引用；
 - 依赖投毒：内部 npm/pypi 源、`.npmrc`/`pip.conf` 指向的内网源。
 
-## 边界
+## `ExploitationMode` 分层深度与授权边界
 
-- 默认模式（`non_destructive`/`bounty_safe`）对云控制面保持只读（不创建生产资源、不改客户策略、不删业务数据）；仅在明确授权私网靶场或 `maximum_destructive` 模式且符合 `PostExPosture` 时验证写控制面；
-- 对象存储只取最小样本证明可读；
-- 生产集群的逃逸验证到「可读宿主文件」即止，不横向到其他租户。
+- **`dry_run`**：严格只读控制面/元数据检查与 `hexstrike_cloud_iac_trivy` 静态配置审计，禁止写控制面或容器逃逸。
+- **`non_destructive`**：执行跨角色 IAM/RBAC 边界枚举、对象存储多记录/样本规模实证（满足 L2 数据面要求并 `save_evidence` 存证，不删改业务数据）、以及 SSRF -> 云元数据 -> 权限验证的完整非破坏性利用链（`web_pivot_cloud_ssrf` -> `cloud_audit_surface` / `k8s_surface_audit` -> `forge_verify_chain_pov`）。
+- **`maximum_destructive`**：在严格遵守 `task_scope` 与 `PostExPosture` 前提下，通过 `post_exploit_handoff` 推进完整凭据复用、跨账号/集群枢纽串联与授权可控状态变更实证；仍严禁越出 `task_scope` 横向污染未授权第三方租户或销毁生产集群。
 
 ## 深度联动技能与载荷库
 

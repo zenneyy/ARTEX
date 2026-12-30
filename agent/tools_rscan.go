@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/config"
+	"github.com/Autumn-27/artex/payload"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -302,11 +304,11 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 				},
 				"depth": map[string]any{
 					"type":        "integer",
-					"description": "Maximum crawl depth (defaults to 3).",
+					"description": "Maximum crawl depth (defaults to 3, or scales from CapabilityProfile; 0 = unlimited).",
 				},
 				"max_pages": map[string]any{
 					"type":        "integer",
-					"description": "Maximum pages to crawl (defaults to 50).",
+					"description": "Maximum pages to crawl (defaults to 100, or scales from CapabilityProfile; 0 = unlimited).",
 				},
 				"rate": map[string]any{
 					"type":        "number",
@@ -415,6 +417,34 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 				"--json", in.OutJSON,
 				"--no-live",
 				"--quiet",
+			}
+
+			rHost := extractHostFromRawURL(in.Target)
+			if rHost == "" {
+				rHost = strings.TrimSpace(in.Target)
+			}
+			var hostIntel HostIntelligenceSummary
+			appliedBypasses := 0
+			if t.taskID > 0 {
+				hostIntel = GetTaskBlackboard(t.taskID).QueryHostIntelligence(rHost, in.Target)
+				seenHdr := map[string]bool{}
+				for _, wb := range hostIntel.WinningBypasses {
+					if ht := strings.TrimSpace(wb.HeaderTrick); ht != "" && strings.Contains(ht, ":") && !strings.ContainsAny(ht, "\r\n\x00") {
+						if !seenHdr[ht] {
+							seenHdr[ht] = true
+							args = append(args, "-H", ht)
+							appliedBypasses++
+						}
+					}
+					if ct := strings.TrimSpace(wb.ContentType); ct != "" && !strings.ContainsAny(ct, "\r\n\x00") {
+						h := "Content-Type: " + ct
+						if !seenHdr[h] {
+							seenHdr[h] = true
+							args = append(args, "-H", h)
+							appliedBypasses++
+						}
+					}
+				}
 			}
 
 			if in.NoBrowser {
@@ -632,9 +662,70 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 				forwardedFuzz += fwd
 			}
 
-			// 8. Auto-Register Injectable Points as Exploitation Primitives
+			// 8. Auto-Register Injectable Points as Exploitation Primitives & queue Suggested payloads
+			rt := t.CRSRuntime()
+			queuedSuggested := 0
+			seenSuggested := map[string]bool{}
+			queueSuggestedPayload := func(f *RscanReportFinding, pStr, srcTag string) {
+				pStr = strings.TrimSpace(pStr)
+				if rt == nil || pStr == "" {
+					return
+				}
+				m := normalizeReconHTTPMethod(f.Method)
+				key := m + "|" + f.URL + "|" + f.Param + "|" + pStr
+				if seenSuggested[key] {
+					return
+				}
+				seenSuggested[key] = true
+				if rt.QueueHTTPSeed(CRSSeedPayload{
+					Kind:      "http",
+					SinkClass: "XSS",
+					Method:    m,
+					Path:      f.URL,
+					Param:     f.Param,
+					Pattern:   pStr,
+					Source:    srcTag,
+				}) {
+					queuedSuggested++
+				}
+				if rt.APIFuzzMgr != nil {
+					for _, sess := range rt.APIFuzzMgr.ListSessions() {
+						if !sess.IsRunning {
+							continue
+						}
+						paramName := f.Param
+						if paramName == "" {
+							paramName = "q"
+						}
+						seedDoc := map[string]any{
+							"method": m,
+							"path":   f.URL,
+						}
+						if m == http.MethodGet {
+							seedDoc["query"] = map[string]any{paramName: pStr}
+						} else {
+							seedDoc["body"] = map[string]any{paramName: pStr}
+						}
+						_ = rt.APIFuzzMgr.InjectSeed(sess.SessionID, seedDoc)
+					}
+				}
+			}
 			registeredPrimitives := 0
 			for _, f := range report.Findings {
+				for _, sug := range f.Suggested {
+					queueSuggestedPayload(f, sug, "web_rscan_suggested")
+					for _, wb := range hostIntel.WinningBypasses {
+						if wb.Encoding == "" {
+							continue
+						}
+						if enc := payload.TransformWebPayload(sug, wb.Encoding); enc != "" && enc != sug {
+							queueSuggestedPayload(f, enc, "web_rscan_suggested_bypass")
+						}
+					}
+				}
+				if len(f.Suggested) == 0 && strings.TrimSpace(f.Payload) != "" {
+					queueSuggestedPayload(f, f.Payload, "web_rscan_payload")
+				}
 				primClass := ClassXSS
 				if f.Kind == "dom" {
 					primClass = ClassDOMXSS
@@ -682,17 +773,19 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 			}
 
 			return jsonResult(map[string]any{
-				"status":                "success",
-				"target":                in.Target,
-				"tool":                  report.Tool,
-				"version":               report.Version,
-				"duration":              report.Duration,
-				"summary":               report.Summary,
-				"findings_count":        len(report.Findings),
-				"findings":              report.Findings,
-				"registered_assets":     registeredAssets,
-				"registered_primitives": registeredPrimitives,
-				"report_path":           in.OutJSON,
+				"status":                    "success",
+				"target":                    in.Target,
+				"tool":                      report.Tool,
+				"version":                   report.Version,
+				"duration":                  report.Duration,
+				"summary":                   report.Summary,
+				"findings_count":            len(report.Findings),
+				"findings":                  report.Findings,
+				"registered_assets":         registeredAssets,
+				"registered_primitives":     registeredPrimitives,
+				"queued_suggested_payloads": queuedSuggested,
+				"applied_winning_bypasses":  appliedBypasses,
+				"report_path":               in.OutJSON,
 			})
 		},
 	)

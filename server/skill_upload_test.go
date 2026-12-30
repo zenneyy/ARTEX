@@ -47,8 +47,8 @@ func TestSkillRelPath(t *testing.T) {
 	}
 	for in, want := range ok {
 		got, msg := skillRelPath(in)
-		if msg != "" || got != want {
-			t.Errorf("skillRelPath(%q) = (%q, %q), want (%q, \"\")", in, got, msg, want)
+		if msg != "" || filepath.ToSlash(got) != want || got != filepath.FromSlash(want) {
+			t.Errorf("skillRelPath(%q) = (%q, %q), want (%q, \"\")", in, got, msg, filepath.FromSlash(want))
 		}
 	}
 	bad := []string{

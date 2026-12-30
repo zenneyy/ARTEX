@@ -57,11 +57,14 @@ tags:
 2. **PoC 自动化构建与验证**：
    - 发现确认的异常或越权行为后，调用 `poc_scaffold` 生成 Python 验证脚本。
    - 使用 `Bash` 运行 PoC 脚本，验证触发结果是否稳定可复现。
-3. **利用链升级**：
-   - 拿到只读信息后，继续向写入、授权提升与 RCE 方向推进，完成全链路验证。
+3. **利用链与 CRS 全栈升级**：
+   - 拿到只读或低阶原语后，通过 `record_primitive` 登记能力原语，用 `blackboard_get_state` / `blackboard_bridge_chains` / `blackboard_promote_chain` 与 `resolve_exploit_chains` 构建跨原语升级链，并调用 `forge_verify_chain_pov`（或 `validate_finding`）完成可复现因果链验证。
+   - **API / 源码 / 二进制 CRS 管道衔接**：API 表面走 `api_ingest_surface` -> `api_synthesize_viable_harness` -> `api_fuzz_start_daemon`；源码/二进制资产按需接力 `cpg_build_whole_program_graph` -> `cpg_find_interprocedural_taint` -> `forge_concolic_solve_path` -> `build_synthesize_viable_harness` -> `fuzz_*` -> `debugger_triage_binary` -> `forge_*` -> `sandbox_verify_deterministic_pov`（10x）-> `remediation_verify_dual_criteria`，并配合 `hexstrike_*` 扩展侦察面。
 
 ---
 
-## 授权保护原则
-- 严格在 `task_scope` 与 `company_scope` 范围内操作。
-- 验证以读取自建标识或执行无害命令（`id`, `whoami`）为限，禁止破坏生产数据。
+## `ExploitationMode` 分层深度与授权边界
+- 严格在 `task_scope`、`company_scope` 与 `ProgramProfile` 范围内操作，严禁越出授权资产或破坏无关第三方租户。
+- **`dry_run`**：严格只读观察与基线对比，禁止写入、状态变更竞态与后渗透横向扩展。
+- **`non_destructive`**：执行全深度多记录读取（`>= 10` 条去重记录或全量分页）、完整身份权限矩阵、自建测试对象写回读并清理、以及无害多跳利用链验证（`forge_verify_chain_pov`）。
+- **`maximum_destructive`**：在完整 `non_destructive` 深度之上，通过 `post_exploit_handoff` 与 `forge_verify_chain_pov` 推进完整跨平面凭证升级、状态机篡改与后渗透串联实证，严禁不可逆销毁宿主或未授权生产库。

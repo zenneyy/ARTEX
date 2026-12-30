@@ -126,17 +126,28 @@ type Requirement struct {
 
 // Primitive represents a structured, exploitable security finding.
 type Primitive struct {
-	ID         string         `json:"id"`
-	Class      PrimitiveClass `json:"class"`
-	Name       string         `json:"name"`
-	Confidence string         `json:"confidence"` // "observed", "verified", "inferred"
-	State      string         `json:"state,omitempty"`
-	SourceNode int64          `json:"source_node"`
-	AssetID    int64          `json:"asset_id"`
-	Yields     []Capability   `json:"yields"`
-	Requires   []Requirement  `json:"requires"`
-	Context    map[string]any `json:"context,omitempty"`
-	CreatedAt  time.Time      `json:"created_at"`
+	ID            string         `json:"id"`
+	Class         PrimitiveClass `json:"class"`
+	Name          string         `json:"name"`
+	Confidence    string         `json:"confidence"` // "observed", "verified", "inferred"
+	State         string         `json:"state,omitempty"`
+	SourceNode    int64          `json:"source_node"`
+	AssetID       int64          `json:"asset_id"`
+	Inherited     bool           `json:"inherited,omitempty"`
+	PrincipalTier string         `json:"principal_tier,omitempty"`
+	Yields        []Capability   `json:"yields"`
+	Requires      []Requirement  `json:"requires"`
+	Context       map[string]any `json:"context,omitempty"`
+	CreatedAt     time.Time      `json:"created_at"`
+}
+
+// PrimitiveDAGEdge represents a hydrated capability-flow edge between two primitives.
+type PrimitiveDAGEdge struct {
+	TaskID         int64  `json:"task_id"`
+	SourceID       string `json:"source_id"`
+	TargetID       string `json:"target_id"`
+	CapabilityType string `json:"capability_type"`
+	CapabilityKey  string `json:"capability_key"`
 }
 
 // ExploitChain represents an ordered chain of primitives that achieve an end-goal.
@@ -151,6 +162,7 @@ type ExploitChain struct {
 type PrimitiveGraph struct {
 	mu         sync.RWMutex
 	primitives map[string]Primitive
+	dagEdges   map[string][]PrimitiveDAGEdge // keyed by TargetID
 	taskID     int64
 	ps         *db.PrimitiveStore
 }
@@ -159,15 +171,29 @@ type PrimitiveGraph struct {
 func NewPrimitiveGraph() *PrimitiveGraph {
 	return &PrimitiveGraph{
 		primitives: make(map[string]Primitive),
+		dagEdges:   make(map[string][]PrimitiveDAGEdge),
 	}
 }
 
 // AttachStore attaches a PostgreSQL PrimitiveStore to automatically persist and hydrate primitives.
 func (g *PrimitiveGraph) AttachStore(taskID int64, ps *db.PrimitiveStore) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	g.taskID = taskID
 	g.ps = ps
+	g.mu.Unlock()
+	if taskID > 0 && ps != nil {
+		GetTaskBlackboard(taskID).AttachPrimitiveStore(ps)
+	}
+}
+
+// Store returns the attached PrimitiveStore, if any.
+func (g *PrimitiveGraph) Store() *db.PrimitiveStore {
+	if g == nil {
+		return nil
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.ps
 }
 
 // HasStore reports whether a PostgreSQL store is currently attached.
@@ -177,7 +203,127 @@ func (g *PrimitiveGraph) HasStore() bool {
 	return g.ps != nil && g.taskID > 0
 }
 
-// HydrateFromStore loads active primitives from PostgreSQL into the graph.
+// PersistedEdges returns a snapshot of hydrated/persisted capability DAG edges.
+func (g *PrimitiveGraph) PersistedEdges() []PrimitiveDAGEdge {
+	if g == nil {
+		return nil
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	var out []PrimitiveDAGEdge
+	for _, list := range g.dagEdges {
+		out = append(out, list...)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TargetID != out[j].TargetID {
+			return out[i].TargetID < out[j].TargetID
+		}
+		if out[i].SourceID != out[j].SourceID {
+			return out[i].SourceID < out[j].SourceID
+		}
+		return out[i].CapabilityKey < out[j].CapabilityKey
+	})
+	return out
+}
+
+func normalizePrincipalTier(raw string) string {
+	t := strings.ToLower(strings.TrimSpace(raw))
+	switch t {
+	case "":
+		return ""
+	case "anonymous", "unauthenticated", "unauth", "public", "guest":
+		return "anon"
+	case "root":
+		return "local_root"
+	default:
+		return t
+	}
+}
+
+func derivePrimitivePrincipalTier(ctxMap map[string]any, class PrimitiveClass, name string, yields []Capability) string {
+	if ctxMap != nil {
+		for _, k := range []string{"principal_tier", "role", "session_role", "privilege"} {
+			if raw, ok := ctxMap[k].(string); ok {
+				if norm := normalizePrincipalTier(raw); norm != "" {
+					return norm
+				}
+			}
+		}
+		if unauth, ok := ctxMap["unauthenticated"].(bool); ok && unauth {
+			return "anon"
+		}
+	}
+	for _, y := range yields {
+		u := strings.ToUpper(strings.TrimSpace(y.Type + "_" + y.Key))
+		switch {
+		case strings.Contains(u, "CLOUD_IAM") || strings.Contains(u, "CLOUD_OR_CLUSTER") || strings.Contains(u, "K8S_CONTROL") || strings.Contains(u, "CLUSTER_ADMIN"):
+			return "cloud_iam"
+		case strings.Contains(u, "LOCAL_ROOT") || strings.Contains(u, "ROOT_ACCESS") || strings.Contains(u, "ROOT_OR_ADMIN") || strings.Contains(u, "ROOT_SHELL"):
+			return "local_root"
+		case strings.Contains(u, "ADMIN_SESSION") || strings.Contains(u, "ADMIN_JWT") || strings.Contains(u, "FORGED_JWT"):
+			return "admin"
+		case strings.Contains(u, "SERVICE_API_KEY") || strings.Contains(u, "SERVICE_AUTH"):
+			return "service"
+		case strings.Contains(u, "USER_B"):
+			return "user_b"
+		case strings.Contains(u, "USER_A") || strings.Contains(u, "SESSION_TOKEN") || strings.Contains(u, "REUSED_CREDENTIAL") || strings.Contains(u, "PRIVILEGED_SESSION"):
+			return "user_a"
+		}
+	}
+	lowName := strings.ToLower(name)
+	switch class {
+	case ClassPrivEsc:
+		switch {
+		case strings.Contains(lowName, "root") || strings.Contains(lowName, "sudo") || strings.Contains(lowName, "suid") || strings.Contains(lowName, "kernel"):
+			return "local_root"
+		case strings.Contains(lowName, "iam") || strings.Contains(lowName, "k8s") || strings.Contains(lowName, "cluster"):
+			return "cloud_iam"
+		default:
+			return "admin"
+		}
+	case ClassLateralMovement:
+		if strings.Contains(lowName, "iam") || strings.Contains(lowName, "cloud") || strings.Contains(lowName, "k8s") {
+			return "cloud_iam"
+		}
+	case ClassCodeExecution:
+		if strings.Contains(lowName, "local_root") || strings.Contains(lowName, "root shell") || strings.Contains(lowName, "root_access") {
+			return "local_root"
+		}
+	}
+	return ""
+}
+
+func (g *PrimitiveGraph) resolveDirectSourceTaskIDs(ctx context.Context, taskID int64, ps *db.PrimitiveStore) []int64 {
+	if taskID <= 0 {
+		return nil
+	}
+	oodaTaskStoresMu.RLock()
+	ts := oodaTaskStores[taskID].ts
+	oodaTaskStoresMu.RUnlock()
+	if ts != nil {
+		if sources, err := ts.DirectSourceStores(); err == nil {
+			out := make([]int64, 0, len(sources))
+			for _, src := range sources {
+				if src.Task.TaskID > 0 {
+					out = append(out, src.Task.TaskID)
+					if len(out) >= db.MaxTaskSourceCount {
+						break
+					}
+				}
+			}
+			return out
+		}
+	}
+	if ps != nil {
+		if ids, err := ps.DirectSourceTaskIDs(ctx, taskID); err == nil {
+			return ids
+		}
+	}
+	return nil
+}
+
+// HydrateFromStore loads active primitives (and direct source inherited primitives + DAG edges)
+// from PostgreSQL into the graph, and hydrates TaskBlackboard persisted state.
 func (g *PrimitiveGraph) HydrateFromStore(ctx context.Context) error {
 	g.mu.RLock()
 	ps := g.ps
@@ -187,13 +333,17 @@ func (g *PrimitiveGraph) HydrateFromStore(ctx context.Context) error {
 	if ps == nil || taskID <= 0 {
 		return nil
 	}
-	rows, err := ps.ListByTask(ctx, taskID, "")
+	sourceIDs := g.resolveDirectSourceTaskIDs(ctx, taskID, ps)
+	rows, err := ps.ListByTaskWithSources(ctx, taskID, sourceIDs)
 	if err != nil {
 		return err
 	}
+	edges, _ := ps.ListEdgesByTaskWithSources(ctx, taskID, sourceIDs)
 
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	if g.dagEdges == nil {
+		g.dagEdges = make(map[string][]PrimitiveDAGEdge)
+	}
 	for _, row := range rows {
 		if row == nil {
 			continue
@@ -213,22 +363,55 @@ func (g *PrimitiveGraph) HydrateFromStore(ctx context.Context) error {
 		if row.SourceNodeID != nil {
 			sourceNode = *row.SourceNodeID
 		}
+		class := normalizePrimitiveClass(row.Class)
+		inherited := row.Inherited || row.TaskID != taskID
+		tier := derivePrimitivePrincipalTier(ctxMap, class, row.Name, yields)
 
 		p := Primitive{
-			ID:         fmt.Sprintf("prim_%d", row.ID),
-			Class:      normalizePrimitiveClass(row.Class),
-			Name:       row.Name,
-			Confidence: row.Confidence,
-			State:      row.State,
-			SourceNode: sourceNode,
-			AssetID:    assetID,
-			Yields:     yields,
-			Requires:   reqs,
-			Context:    ctxMap,
-			CreatedAt:  row.CreatedAt,
+			ID:            fmt.Sprintf("prim_%d", row.ID),
+			Class:         class,
+			Name:          row.Name,
+			Confidence:    row.Confidence,
+			State:         row.State,
+			SourceNode:    sourceNode,
+			AssetID:       assetID,
+			Inherited:     inherited,
+			PrincipalTier: tier,
+			Yields:        yields,
+			Requires:      reqs,
+			Context:       ctxMap,
+			CreatedAt:     row.CreatedAt,
+		}
+		if prev, exists := g.primitives[p.ID]; exists && inherited && strings.EqualFold(prev.State, "consumed") {
+			p.State = prev.State
 		}
 		g.primitives[p.ID] = p
 	}
+	edgeSeen := make(map[string]bool, len(edges))
+	g.dagEdges = make(map[string][]PrimitiveDAGEdge)
+	for _, e := range edges {
+		srcID := fmt.Sprintf("prim_%d", e.SourcePrimID)
+		dstID := fmt.Sprintf("prim_%d", e.TargetPrimID)
+		capType := strings.ToUpper(strings.TrimSpace(e.CapabilityType))
+		capKey := strings.ToUpper(strings.TrimSpace(e.CapabilityKey))
+		k := srcID + "|" + dstID + "|" + capType + "|" + capKey
+		if edgeSeen[k] {
+			continue
+		}
+		edgeSeen[k] = true
+		g.dagEdges[dstID] = append(g.dagEdges[dstID], PrimitiveDAGEdge{
+			TaskID:         e.TaskID,
+			SourceID:       srcID,
+			TargetID:       dstID,
+			CapabilityType: capType,
+			CapabilityKey:  capKey,
+		})
+	}
+	g.mu.Unlock()
+
+	tb := GetTaskBlackboard(taskID)
+	tb.AttachPrimitiveStore(ps)
+	_ = tb.HydrateState(ctx)
 	return nil
 }
 
@@ -286,10 +469,30 @@ func (g *PrimitiveGraph) Register(p Primitive) Primitive {
 	p.Class = normalizePrimitiveClass(string(p.Class))
 	p.Context = sanitizePrimitiveContext(p.Context)
 	inferDefaultPrimitiveYields(&p)
+	p.PrincipalTier = normalizePrincipalTier(p.PrincipalTier)
+	if p.PrincipalTier == "" {
+		p.PrincipalTier = derivePrimitivePrincipalTier(p.Context, p.Class, p.Name, p.Yields)
+	}
+	if p.PrincipalTier != "" {
+		cloned := make(map[string]any, len(p.Context)+1)
+		for k, v := range p.Context {
+			cloned[k] = v
+		}
+		cloned["principal_tier"] = p.PrincipalTier
+		p.Context = cloned
+	}
 
-	// Persist new or updated primitives to PostgreSQL outside the mutex lock so we obtain canonical row IDs.
+	g.mu.RLock()
+	prevExisting, hasPrevExisting := g.primitives[p.ID]
+	g.mu.RUnlock()
+	isInherited := p.Inherited || (hasPrevExisting && prevExisting.Inherited)
+	if isInherited {
+		p.Inherited = true
+	}
+
+	// Persist new or updated non-inherited primitives to PostgreSQL outside the mutex lock so we obtain canonical row IDs.
 	var insertedDBID int64
-	if ps != nil && taskID > 0 {
+	if ps != nil && taskID > 0 && !isInherited {
 		if existingID, isNumeric := parseDBPrimitiveID(p.ID); isNumeric {
 			insertedDBID = existingID
 			if !stateExplicit {
@@ -482,9 +685,10 @@ func (g *PrimitiveGraph) UpdateConfidence(id string, confidence string) bool {
 	}
 	g.primitives[id] = p
 	ps := g.ps
+	inherited := p.Inherited
 	g.mu.Unlock()
 
-	if ps != nil {
+	if ps != nil && !inherited {
 		if dbID, valid := parseDBPrimitiveID(id); valid {
 			ctx := context.Background()
 			if strings.EqualFold(confidence, "remediated") || strings.EqualFold(confidence, "mitigated") {
@@ -498,7 +702,7 @@ func (g *PrimitiveGraph) UpdateConfidence(id string, confidence string) bool {
 }
 
 // UpdateState updates the lifecycle state of an existing primitive ('active', 'consumed', 'superseded', 'mitigated')
-// and persists it to PostgreSQL when attached.
+// and persists it to PostgreSQL when attached (unless the primitive is inherited from a source task).
 func (g *PrimitiveGraph) UpdateState(id string, state string) bool {
 	norm := db.NormalizePrimitiveState(state)
 	g.mu.Lock()
@@ -510,9 +714,10 @@ func (g *PrimitiveGraph) UpdateState(id string, state string) bool {
 	p.State = norm
 	g.primitives[id] = p
 	ps := g.ps
+	inherited := p.Inherited
 	g.mu.Unlock()
 
-	if ps != nil {
+	if ps != nil && !inherited {
 		if dbID, valid := parseDBPrimitiveID(id); valid {
 			_ = ps.UpdateState(context.Background(), dbID, norm)
 		}
@@ -794,13 +999,10 @@ func (g *PrimitiveGraph) resolveDependenciesWithProviders(p Primitive, providers
 
 	var prerequisiteSteps []Primitive
 
-	// For each requirement, backtrack across sorted providers using isolated branch visited state
+	// For each requirement, backtrack across sorted providers (and persisted DAG edges) using isolated branch visited state
 	for _, req := range p.Requires {
 		reqKey := fmt.Sprintf("%s:%s", strings.ToUpper(req.Type), strings.ToUpper(req.Key))
 		cands := providers[reqKey]
-		if len(cands) == 0 {
-			return nil, false
-		}
 		resolved := false
 		for _, provider := range cands {
 			if provider.ID == p.ID {
@@ -811,6 +1013,21 @@ func (g *PrimitiveGraph) resolveDependenciesWithProviders(p Primitive, providers
 				prerequisiteSteps = append(prerequisiteSteps, subSteps...)
 				resolved = true
 				break
+			}
+		}
+		if !resolved && len(g.dagEdges[p.ID]) > 0 {
+			for _, edge := range g.dagEdges[p.ID] {
+				if !strings.EqualFold(edge.CapabilityType, req.Type) || !strings.EqualFold(edge.CapabilityKey, req.Key) {
+					continue
+				}
+				if provider, exists := g.primitives[edge.SourceID]; exists && provider.ID != p.ID {
+					subSteps, ok := g.resolveDependenciesWithProviders(provider, providers, branchVisited)
+					if ok {
+						prerequisiteSteps = append(prerequisiteSteps, subSteps...)
+						resolved = true
+						break
+					}
+				}
 			}
 		}
 		if !resolved {

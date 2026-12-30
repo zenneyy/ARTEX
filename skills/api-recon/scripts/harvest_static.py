@@ -71,32 +71,78 @@ def matched_block(s, end_brace_idx):
     return ""
 
 def parse_chunk_maps(js_text):
-    """Return list of (publicPath_hint, {id: hash}) for every `}[x]+".js"` map
-    (webpack __webpack_require__.u) found in the text."""
+    """Return list of (publicPath_hint, {id: filename_or_hash}) for webpack, Vite,
+    Next.js, Nuxt, and ES dynamic import manifests found in the text."""
     maps = []
     # publicPath hints in this file: .p="..."  or publicPath="..."
     pubs = re.findall(r'(?:\.p|publicPath)\s*=\s*"([^"]*)"', js_text)
-    for m in re.finditer(r'\}\[[A-Za-z_$]\]\s*\+\s*"\.js"', js_text):
+    # Standard webpack numeric/string id->hash maps: {0:"deadbeef",1:"cafebabe"}[x]+".js"
+    for m in re.finditer(r'\}\[[A-Za-z_$][\w$]*\]\s*\+\s*"\.(?:m?js)"', js_text):
         body = matched_block(js_text, m.start())
-        pairs = re.findall(r'(\d+):"([0-9a-fA-F]{6,16})"', body)
+        pairs = re.findall(r'["\']?([A-Za-z0-9_.\-]+)["\']?\s*:\s*["\']([0-9a-fA-F]{6,20})["\']', body)
         if pairs:
             maps.append((pubs, dict(pairs)))
+    # Next.js / webpack named+hashed chunk maps: ({0:"chunkA"}[e]||e)+"."+{0:"abc123"}[e]+".js"
+    for m in re.finditer(
+        r'\}\[[A-Za-z_$][\w$]*\]\s*(?:\|\|\s*[A-Za-z_$][\w$]*)?\s*\)?\s*\+\s*["\']\.["\']\s*\+\s*\{([^{}]+)\}\[[A-Za-z_$][\w$]*\]\s*\+\s*["\']\.(?:m?js)["\']',
+        js_text,
+    ):
+        name_body = matched_block(js_text, m.start())
+        hash_body = m.group(1)
+        names = dict(re.findall(r'["\']?([A-Za-z0-9_.\-]+)["\']?\s*:\s*["\']([^"\']+)["\']', name_body))
+        hashes = dict(re.findall(r'["\']?([A-Za-z0-9_.\-]+)["\']?\s*:\s*["\']([0-9a-fA-F]{6,20})["\']', hash_body))
+        if hashes:
+            resolved = {}
+            for cid, h in hashes.items():
+                nm = names.get(cid, cid)
+                resolved[f"{nm}.{h}.js"] = "__raw__"
+            maps.append((pubs, resolved))
     # Vite style: __vite__mapDeps map of "assets/xx.js"
-    for fn in re.findall(r'"(assets/[^"]+\.js)"', js_text):
-        maps.append((["/"], {"__vite__": fn}))
+    for fn in re.findall(r'["\'](assets/[^"\']+\.m?js)["\']', js_text):
+        maps.append((["/"], {fn: "__raw__"}))
+    # Next.js _buildManifest.js / _ssgManifest.js / _next/static/chunks/
+    for fn in re.findall(r'["\'](/?(?:_next/static|static)/[^"\']+\.m?js)["\']', js_text):
+        clean_fn = fn.lstrip("/")
+        if clean_fn.startswith("static/"):
+            maps.append((["/_next/", "/"], {clean_fn: "__raw__"}))
+        else:
+            maps.append((["/"], {clean_fn: "__raw__"}))
+    # Nuxt /_nuxt/ chunks
+    for fn in re.findall(r'["\'](/?_nuxt/[^"\']+\.m?js)["\']', js_text):
+        maps.append((["/"], {fn.lstrip("/"): "__raw__"}))
+    # ES dynamic import() chunks: import("./chunks/foo.js"), import('/assets/bar.mjs')
+    for fn in re.findall(r'\bimport\s*\(\s*["\']([^"\']+\.(?:m?js|cjs)(?:\?[^"\']*)?)["\']\s*\)', js_text):
+        maps.append((["__rel__"], {fn: "__raw__"}))
     return maps
 
-def chunk_urls(base, js_text):
+def chunk_urls(base, js_text, source_url=None):
     """Yield absolute chunk URLs reconstructable from this file's manifest(s)."""
     origin = origin_of(base)
+    rel_base = source_url or base
     out = set()
     for pubs, idmap in parse_chunk_maps(js_text):
         paths = pubs or ["/assets/", "/"]
         for cid, h in idmap.items():
-            if cid == "__vite__":
-                fn = h  # already "assets/xx.js"
+            if h == "__raw__":
+                fn = cid
+                if "__rel__" in paths:
+                    out.add(urllib.parse.urljoin(rel_base, fn))
+                    continue
+                if fn.startswith("http://") or fn.startswith("https://"):
+                    out.add(fn)
+                    continue
                 for pp in paths:
-                    out.add(urllib.parse.urljoin(origin + "/", fn))
+                    if pp.startswith("http"):
+                        prefix = pp.rstrip("/") + "/"
+                        out.add(urllib.parse.urljoin(prefix, fn.lstrip("/")))
+                    else:
+                        prefix = pp if pp.startswith("/") else "/" + pp
+                        if not prefix.endswith("/"):
+                            prefix += "/"
+                        out.add(urllib.parse.urljoin(origin + prefix, fn.lstrip("/")))
+                continue
+            if cid == "__vite__":
+                out.add(urllib.parse.urljoin(origin + "/", h))
                 continue
             for pp in paths:
                 if pp.startswith("http"): bareorigin = ""; prefix = pp
@@ -107,7 +153,16 @@ def chunk_urls(base, js_text):
 
 # ---- endpoint / route extraction -------------------------------------------
 API_HINT = re.compile(r'/(?:api|rest|service|services|gateway|graphql|v\d|web|admin|backend|open)\b', re.I)
-ASSET_EXT = re.compile(r'\.(js|css|png|jpe?g|svg|gif|woff2?|ttf|ico|map|json|mp4|webp)(\?|$)', re.I)
+HIGH_VALUE_SINGLE_ROUTE = re.compile(
+    r'^/(?:graphql|graphiql|playground|login|logout|signin|signup|register|upload|download|'
+    r'token|oauth|oauth2|auth|sso|callback|metrics|prometheus|health|status|version|config|'
+    r'settings|profile|users?|accounts?|search|export|import|proxy|redirect|debug|swagger|'
+    r'openapi|docs|redoc|actuator|console|dashboard|internal|session|refresh|verify|reset|'
+    r'forgot|2fa|mfa|otp|checkout|orders?|cart|pay|billing|invoice|webhook|ws|socket|rpc|'
+    r'env|info|dump|trace|heapdump|mappings|beans)(?:$|[/?#])',
+    re.I,
+)
+ASSET_EXT = re.compile(r'\.(js|mjs|cjs|css|png|jpe?g|svg|gif|woff2?|ttf|ico|map|json|mp4|webp)(\?|$)', re.I)
 
 def extract_endpoints(js_text):
     paths = set()
@@ -120,8 +175,10 @@ def extract_endpoints(js_text):
     api, other = set(), set()
     for p in paths:
         if ASSET_EXT.search(p): continue
-        if p.count('/') < 2 and not API_HINT.search(p): continue
-        (api if API_HINT.search(p) else other).add(p)
+        is_high_single = bool(HIGH_VALUE_SINGLE_ROUTE.match(p))
+        is_api = bool(API_HINT.search(p)) or is_high_single
+        if p.count('/') < 2 and not is_api: continue
+        (api if is_api else other).add(p)
     return api, other
 
 def extract_routes(js_text):
@@ -132,13 +189,27 @@ def extract_routes(js_text):
                 r.add(m)
     return r
 
+def _resolve_max_rounds(cli_val=None) -> int:
+    if cli_val is not None:
+        return max(1, int(cli_val))
+    raw = (os.environ.get("ARTEX_HARVEST_MAX_ROUNDS") or "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except Exception:
+            pass
+    return 32
+
+
 # ---- main -------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description="Static SPA bundle harvester")
     ap.add_argument("base_url")
     ap.add_argument("outdir")
     ap.add_argument("--insecure", action="store_true", help="Allow self-signed/invalid TLS certificates")
+    ap.add_argument("--max-rounds", type=int, default=None, help="Maximum manifest expansion rounds (default 32 or ARTEX_HARVEST_MAX_ROUNDS)")
     args = ap.parse_args()
+    max_rounds = _resolve_max_rounds(args.max_rounds)
     global CTX
     CTX = _build_ssl_context(args.insecure)
     base, outdir = args.base_url, args.outdir
@@ -151,15 +222,16 @@ def main():
         fh.write(html)
     origin = origin_of(base)
 
-    # initial scripts from HTML
-    srcs = set(re.findall(r'<script[^>]+src="([^"]+\.js[^"]*)"', html))
-    srcs |= set(re.findall(r'(?:src|href)="([^"]*\.js)"', html))
-    seed = set()
+    # initial scripts from HTML (including Next.js _buildManifest/_next, Nuxt _nuxt, modulepreload, and inline import())
+    srcs = set(re.findall(r'''<script[^>]+src=['"]([^'"]+\.(?:m?js|cjs)(?:\?[^'"]*)?)['"]''', html, re.I))
+    srcs |= set(re.findall(r'''(?:src|href)=['"]([^'"]+\.(?:m?js|cjs)(?:\?[^'"]*)?)['"]''', html, re.I))
+    seed = set(chunk_urls(base, html, source_url=base))
     for s in srcs:
         seed.add(s if s.startswith("http") else urllib.parse.urljoin(base, s))
     print(f"[*] {len(seed)} scripts referenced in HTML")
 
     have = {}  # url -> local path
+    local_to_url = {}
     used_paths = set()
     dl_lock = threading.Lock()
 
@@ -173,7 +245,7 @@ def main():
 
     def dl(url):
         fn = os.path.basename(urllib.parse.urlparse(url).path)
-        if not fn.endswith(".js"): return None
+        if not fn.endswith((".js", ".mjs", ".cjs")): return None
         with dl_lock:
             if url in have:
                 return have[url]
@@ -185,6 +257,7 @@ def main():
                 lp = _unique_js_path(url, fn)
                 used_paths.add(lp)
                 have[url] = lp
+                local_to_url[lp] = url
             with open(lp, "wb") as fh:
                 fh.write(data)
             return lp
@@ -196,7 +269,7 @@ def main():
     # iteratively expand via chunk manifests (chunks reference more chunks)
     seen_urls = set(have.keys()); frontier = list(have.values())
     rounds = 0
-    while frontier and rounds < 6:
+    while frontier and rounds < max_rounds:
         rounds += 1
         new_urls = set()
         for lp in frontier:
@@ -205,7 +278,7 @@ def main():
                     txt = fh.read()
             except Exception:
                 continue
-            for cu in chunk_urls(base, txt):
+            for cu in chunk_urls(base, txt, source_url=local_to_url.get(lp, base)):
                 if cu not in seen_urls: new_urls.add(cu)
         seen_urls |= new_urls
         if not new_urls: break
@@ -220,7 +293,7 @@ def main():
     for lp in list(have.values()):
         try:
             with open(lp, encoding="utf-8", errors="replace") as fh:
-                all_manifest |= chunk_urls(base, fh.read())
+                all_manifest |= chunk_urls(base, fh.read(), source_url=local_to_url.get(lp, base))
         except Exception:
             pass
     missing = [u for u in all_manifest if u not in have]

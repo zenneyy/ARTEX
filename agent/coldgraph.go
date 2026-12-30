@@ -44,6 +44,16 @@ type coldParams struct {
 
 func defaultColdParams() coldParams { return coldParams{R: 6, K: 2} }
 
+func (p coldParams) normalize() coldParams {
+	if p.R <= 0 {
+		p.R = 6
+	}
+	if p.K < 2 {
+		p.K = 2
+	}
+	return p
+}
+
 // coldGraph is an in-memory adjacency view over real exploration edges. The
 // derived view layer (kind=digest nodes, rel=covers edges) is filtered out at
 // construction so it can never distort causal reachability or grouping (§2/§3).

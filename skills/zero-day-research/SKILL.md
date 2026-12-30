@@ -113,19 +113,22 @@ $$\text{Hypothesis} = \langle \text{Trigger Precondition}, \text{Faulty State / 
 
 ---
 
-## 6. 报告标准与最小验证原则
+## 6. 报告标准与 `ExploitationMode` 分层验证原则
 
 1. **确定性证据**：
-   - 内存漏洞必须提供崩溃现场详细信息（ASan 堆栈报告、寄存器快照、最小触发 Payload 二进制文件）。
-   - 逻辑漏洞必须提供对比维度的基准与攻击请求响应对。
-2. **严格遵守授权红线**：
-   - 0-day 验证必须遵循“最小证明”原则：证明漏洞存在即可（如读出特定无害环境变量或验证崩溃发生），严禁在真实系统上执行破坏性渗透。
+   - 内存漏洞必须提供崩溃现场详细信息（ASan 堆栈报告、寄存器快照、最小触发 Payload 二进制文件、`debugger_triage_binary` + `cpg_analyze_root_cause` 根因切片与 `sandbox_verify_deterministic_pov` 10x 稳定性收据）。
+   - 逻辑/API 漏洞必须提供对比维度的基准与攻击请求响应对，以及签名验证标记（`validate:` / `povverify:`）。
+2. **`ExploitationMode` 分层授权深度（严守 `task_scope` 与 `ProgramProfile`）**：
+   - **`dry_run`**：严格只读静态分析、CPG 污点检索、Gadget/符号审计与非侵入性观察，不执行破坏性/状态变更 payload。
+   - **`non_destructive`**：在可控范围内执行深度多记录提取、自建测试对象写回读、LibFuzzer/ASan 崩溃复现、10x 确定性 PoV 校验（`sandbox_verify_deterministic_pov`）与多跳非破坏性链式验证（`forge_verify_chain_pov`）。
+   - **`maximum_destructive`**：在完全授权靶场或 `maximum_destructive` 下，从 Crash/泄漏原语推进完整多 Gadget ROP/堆布局构造（`forge_find_gadgets` -> `forge_model_heap_layout` -> `forge_solve_constraints` -> `forge_synthesize_pov`）、后渗透串联（`post_exploit_handoff`）与全链路 PoV 实证，随后走双准则补丁修复验证（`remediation_*`）。
    - 验证脚本需封装为独立、自包含且零依赖的 PoC。
 
-## 7. ARTEX 可执行工具路由（Closed-Loop Binding）
+## 7. ARTEX 可执行工具路由（Live CRS Closed-Loop Binding）
 
-- **假设生成与代码/二进制取证**：源码补丁差分与不完全修复定位调用 `patch_diff`、`cpg_find_interprocedural_taint`、`cpg_extract_semantic_slice` 与 `cpg_generate_vulnerability_hypotheses`；无源码二进制先调 `hexstrike_binary_forensics`（`checksec`/`radare2`/`binwalk`）与 `build_extract_api_signatures` 梳理安全缓解与入口签名。
-- **多协议 / 多消毒器持续模糊测试**：
-  - Native C/C++/Rust：走 `build_compile_instrumented` -> `fuzz_build_sanitizer_matrix`（ASan/MSan/UBSan） -> `fuzz_extract_dictionary` / `fuzz_generate_grammar_corpus` -> `fuzz_start_daemon`；遇平台期自动/手动触发 `fuzz_cmp_mutate`、`forge_concolic_solve_path` 与 `fuzz_inject_seed`。
-  - HTTP / API / 状态机：走 `api_ingest_surface` -> `api_synthesize_viable_harness` -> `api_fuzz_start_daemon` -> `api_fuzz_triage_anomaly`；HTTP 解析差异/并发竞态配合 `web_test_race_condition`、`web_audit_protocol` 与 `diff_responses`。
-- **崩溃根因与确定性 PoV 闭环**：崩溃经 `fuzz_triage_crash`、`fuzz_normalize_trace`、`fuzz_dedup_crashes`、`debugger_triage_binary`、`cpg_analyze_root_cause` 与 `forge_dissect_binary_crash` 定级后，调 `forge_solve_constraints`/`forge_synthesize_pov` + `sandbox_verify_deterministic_pov` 实证，并通过 `record_primitive` + `resolve_exploit_chains` 与 `blackboard_promote_chain` 完成链式升级。
+- **静态 CPG 与跨函数假设生成**：源码/补丁差分调用 `patch_diff`、`cpg_build_whole_program_graph` -> `cpg_find_interprocedural_taint`（导出 `--target-sinks-json`）-> `cpg_scan_taint_paths` / `cpg_extract_semantic_slice` / `cpg_generate_vulnerability_hypotheses`；无源码二进制先调 `hexstrike_binary_forensics`（`checksec`/`radare2`/`binwalk`）与 `build_extract_api_signatures`。
+- **闭环编译、混合模糊测试与符号求解**：
+  - Native C/C++/Rust：`build_ingest_project` -> `build_synthesize_viable_harness`（双编译 LibFuzzer + CMPLog）-> `fuzz_build_sanitizer_matrix`（ASan/MSan/UBSan）-> `fuzz_extract_dictionary` / `fuzz_generate_grammar_corpus` -> `fuzz_start_daemon` / `fuzz_start_protocol_daemon`；遇平台期基于 `fuzz_get_coverage_bitmap` 联动 `fuzz_cmp_mutate`、`forge_concolic_solve_path`（`--target-sinks` + `--coverage-bitmap`）与 `fuzz_inject_seed`。
+  - JVM / API：`java_synthesize_jazzer_harness` -> `java_run_fuzzer`；HTTP/API 走 `api_ingest_surface` -> `api_synthesize_viable_harness` -> `api_fuzz_start_daemon` -> `api_fuzz_triage_anomaly`，配合 `web_test_race_condition`、`web_audit_protocol`、`diff_responses`。
+- **崩溃取证、Exploit Forge 与 10x PoV 闭环**：崩溃经 `fuzz_normalize_trace` -> `fuzz_dedup_crashes` -> `fuzz_triage_crash` -> `debugger_triage_binary` -> `cpg_analyze_root_cause` -> `forge_dissect_binary_crash` 定级后，走 `forge_find_gadgets` + `forge_model_heap_layout` + `forge_solve_constraints` + `forge_synthesize_exploit_layout` + `forge_synthesize_pov` -> `sandbox_verify_deterministic_pov`（10x）实证，并经 `record_primitive` + `resolve_exploit_chains` + `blackboard_promote_chain` + `forge_verify_chain_pov` 打穿全链。
+- **双准则自动修复验证（Remediation）**：已确认 PoV 与根因交由 `remediation_synthesize_patch` -> `remediation_differential_fuzz` -> `remediation_benchmark_patch` -> `remediation_verify_dual_criteria` -> `remediation_apply_patch` 完成漏洞消除与回归门禁。

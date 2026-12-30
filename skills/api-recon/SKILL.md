@@ -15,7 +15,10 @@ tags:
 
 ## 分工与衔接（Agent 必读）
 
-本 skill 负责 **API / 参数面与前端路由侦察**；当侦察阶段发现可疑鉴权绕过、注入、IDOR 或业务异常信号时，记录事实并将接口清单与参数候选移交 **`api-fuzz-brain`**、**`web-hunter`** 或 **`api-security-testing`** 接力深测，不在本阶段混跑暴力重放或破坏性操作。
+本 skill 负责 **API / 参数面与前端路由全量侦察**，并按当前任务 `ExploitationMode` 与 ARTEX 活水线衔接深测：
+- **`dry_run`**：仅静态提取与只读契约/路由测绘（`api_recon_harvest_static`、`api_contract`、`js_audit`）。
+- **`non_destructive`**：结合 `api_recon_spider_mpa`、`api_recon_route_perm_tree`、`web_crawl_spa` / `web_crawl_state_graph`、`api_ingest_surface` 形成完整端点与参数图谱，移交 `api_synthesize_viable_harness` -> `api_fuzz_start_daemon` / `web_test_auth_matrix` / `fuzz_param` 开展多记录/多身份/多跳无害实证。
+- **`maximum_destructive`**：在完整接口与权限树测绘后，联动 `api_fuzz_start_daemon`、`post_exploit_handoff` 与 `forge_verify_chain_pov` 打通完整跨端点利用链；源码与二进制资产同步衔接 `cpg_*` -> `forge_concolic_solve_path` -> `build_synthesize_viable_harness` -> `fuzz_*` -> `debugger_triage_binary` -> `forge_*` -> `remediation_*` 与 `hexstrike_*`。
 
 ### 职责划分与移交
 
@@ -167,8 +170,8 @@ api_contract(base_url="https://target.example.com")
 
 **拿到契约后**：
 - 契约里的接口清单 → 直接写入接口清单与 `api_surface_ingest` 种子，加速进入 Phase 1b（参数逆向）与 Phase 4（权限树还原）；
-- 契约里的 `auth_required` 标记 → **需要鉴权的那批接口是越权挖掘的核心对象**，单独列出来移交 `web-hunter` / `api-security-testing`；
-- **不要因拿到契约而无条件跳过 Phase 1/3**：若目标包含前端 SPA/JS bundle，仍需运行 Phase 1 抓取 `recon/js/*.js`（Phase 4 权限树还原依赖它）并补齐契约未记载的隐藏前端/运行时接口；仅在纯后端 API、确认无前端 bundle 时才精简前端动态步骤。
+- 契约里的 `auth_required` 标记 → **需要鉴权的那批接口是越权挖掘的核心对象**，单独列出来移交 `api_ingest_surface` -> `api_synthesize_viable_harness` -> `api_fuzz_start_daemon` / `web_test_auth_matrix` 深测；
+- **不要因拿到契约而无条件跳过 Phase 1/3**：若目标包含前端 SPA/JS bundle，仍需运行 Phase 1（`api_recon_harvest_static` / `harvest_static.py` / `js_audit`）抓取 `recon/js/*.js`（Phase 4 权限树还原依赖它）并补齐契约未记载的隐藏前端/运行时接口、Next.js/Nuxt chunks 与动态 ES `import()` 路由；仅在纯后端 API、确认无前端 bundle 时才精简前端动态步骤。
 
 **没找到契约很常见**（很多站点不暴露）→ 直接进 Phase 1，不要在这里耗时间。
 
@@ -400,9 +403,11 @@ stub 检查：外层 `response_code` 与拦截器门一致；flat codes 与 tree
 
 从 `param_samples.json` diff，**无通用合并脚本**。置信度规则见 reference J7（高/中/低/待触发）。
 
-### 5c — 错误反推与移交
+### 5c — 错误反推、CRS 水线移交与链路联动
 
-授权范围内可发不完整请求读 400（补全必填字段约束）：`field 'x' is required`、枚举错误等。注意 `data` 包装、`variables`、加密前 `bizData`。完成 `site_map.json` / `api_merged.txt` / `params_merged.json` 后，将可测端点与参数候选移交 `api-fuzz-brain`、`web-hunter` 或 `api-security-testing`。
+授权范围内按 `ExploitationMode` 发探针校验必填约束（`field 'x' is required`、枚举错误、405 方法切换等）。完成 `site_map.json` / `api_merged.txt` / `params_merged.json` 后：
+- **API 模糊与越权链**：调用 `api_ingest_surface` -> `api_synthesize_viable_harness` -> `api_fuzz_start_daemon` -> `api_fuzz_triage_anomaly`（或 `web_test_auth_matrix` / `fuzz_param`），并通过 `record_primitive` + `forge_verify_chain_pov` 串联多跳升级链；
+- **外部 CLI 与白盒/二进制联动**：按需调 `hexstrike_web_surface` / `hexstrike_active_web`，源码/服务接口同步衔接 `cpg_build_whole_program_graph` -> `cpg_find_interprocedural_taint` -> `forge_concolic_solve_path` -> `build_synthesize_viable_harness` -> `fuzz_*` -> `debugger_triage_binary` -> `forge_*` -> `remediation_*`。
 
 报告须注明：runtimeMode、静态/运行时 API 数、参数置信度、未覆盖模块、相对参考脚本的 `CHANGES.md` 摘要。
 

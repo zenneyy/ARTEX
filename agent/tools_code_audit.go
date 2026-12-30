@@ -393,8 +393,58 @@ func codeDetectFrameworks(root string, files []codeFile) (frameworks, manifests 
 type codeRouteHit struct {
 	File   string `json:"file"`
 	Line   int    `json:"line"`
+	Method string `json:"method,omitempty"`
 	Path   string `json:"path"`
 	Source string `json:"source"` // java-annotation / flask-route / express-router …
+}
+
+var (
+	reCodeJavaMapVerb    = regexp.MustCompile(`@(Get|Post|Put|Delete|Patch)Mapping\b`)
+	reCodeJavaReqMethod  = regexp.MustCompile(`RequestMethod\.(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b`)
+	reCodePyMethods      = regexp.MustCompile(`methods\s*=\s*[\[\(]([^\]\)]+)[\]\)]`)
+	reCodeCSharpHTTPVerb = regexp.MustCompile(`\[Http(Get|Post|Put|Delete|Patch)\b`)
+	reCodeDotOrPHPVerb   = regexp.MustCompile(`(?:\.|Route::|->)(get|post|put|delete|patch|GET|POST|PUT|DELETE|PATCH)\s*\(`)
+	reCodeRubyVerb       = regexp.MustCompile(`\b(get|post|put|delete|patch)\s+["']`)
+	reCodeVerbToken      = regexp.MustCompile(`(?i)\b(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b`)
+)
+
+func extractCodeRouteMethods(lang, line string) []string {
+	seen := map[string]bool{}
+	var methods []string
+	add := func(m string) {
+		up := strings.ToUpper(strings.TrimSpace(m))
+		if up == "" || seen[up] {
+			return
+		}
+		seen[up] = true
+		methods = append(methods, up)
+	}
+	if m := reCodeJavaMapVerb.FindStringSubmatch(line); len(m) >= 2 {
+		add(m[1])
+	}
+	for _, m := range reCodeJavaReqMethod.FindAllStringSubmatch(line, 8) {
+		add(m[1])
+	}
+	if m := reCodePyMethods.FindStringSubmatch(line); len(m) >= 2 {
+		for _, tok := range reCodeVerbToken.FindAllStringSubmatch(m[1], 8) {
+			add(tok[1])
+		}
+	}
+	if m := reCodeCSharpHTTPVerb.FindStringSubmatch(line); len(m) >= 2 {
+		add(m[1])
+	}
+	if m := reCodeDotOrPHPVerb.FindStringSubmatch(line); len(m) >= 2 {
+		add(m[1])
+	}
+	if lang == "ruby" {
+		if m := reCodeRubyVerb.FindStringSubmatch(line); len(m) >= 2 {
+			add(m[1])
+		}
+	}
+	if len(methods) == 0 {
+		return []string{"GET"}
+	}
+	return methods
 }
 
 func codeScanRoutes(files []codeFile, limit int) []codeRouteHit {
@@ -416,9 +466,14 @@ func codeScanRoutes(files []codeFile, limit int) []codeRouteHit {
 				if len(m) < 2 || !strings.HasPrefix(m[1], "/") {
 					continue
 				}
-				out = append(out, codeRouteHit{File: f.Rel, Line: i + 1, Path: clipText(m[1], 120), Source: f.Lang + "-route"})
-				if limit > 0 && len(out) >= limit {
-					return out
+				for _, method := range extractCodeRouteMethods(f.Lang, line) {
+					out = append(out, codeRouteHit{
+						File: f.Rel, Line: i + 1, Method: method,
+						Path: clipText(m[1], 120), Source: f.Lang + "-route",
+					})
+					if limit > 0 && len(out) >= limit {
+						return out
+					}
 				}
 			}
 		}
@@ -557,7 +612,7 @@ func (t *ToolSet) repoMap() actool.CoreTool {
 						strings.Contains(strings.ToLower(r.Path), "user") ||
 						strings.Contains(strings.ToLower(r.File), "auth")
 					rt.QueueEndpoint(CRSSeedEndpoint{
-						Method:       "GET",
+						Method:       normalizeReconHTTPMethod(r.Method),
 						URL:          r.Path,
 						AuthRequired: authReq,
 						Source:       "repo_map:" + r.Source,
@@ -1409,29 +1464,6 @@ func (t *ToolSet) patchVariants() actool.CoreTool {
 				}
 				sameCall = kept
 			}
-			reportPath := ""
-			if dir := ensureCodeDir(t.runDir); dir != "" {
-				reportPath = filepath.Join(dir, "patch_variants.json")
-				if b, mErr := json.MarshalIndent(map[string]any{
-					"changed_files": parsed.Files,
-					"removed":       parsed.Removed,
-					"added":         parsed.Added,
-					"copy_paste":    copyPaste,
-					"same_call":     sameCall,
-				}, "", "  "); mErr == nil {
-					_ = os.WriteFile(reportPath, b, 0o644)
-				}
-			}
-			var varPatterns, sinkLines []string
-			for _, cp := range copyPaste {
-				varPatterns = append(varPatterns, cp.Snippet)
-			}
-			for _, sc := range sameCall {
-				varPatterns = append(varPatterns, sc.Snippet)
-			}
-			for _, pl := range parsed.Added {
-				sinkLines = append(sinkLines, pl.Text)
-			}
 			var addedSinks []variantHit
 			for _, pl := range parsed.Added {
 				norm := patchLineSignature(pl.Text)
@@ -1448,6 +1480,30 @@ func (t *ToolSet) patchVariants() actool.CoreTool {
 					})
 				}
 			}
+			reportPath := ""
+			if dir := ensureCodeDir(t.runDir); dir != "" {
+				reportPath = filepath.Join(dir, "patch_variants.json")
+				if b, mErr := json.MarshalIndent(map[string]any{
+					"changed_files":     parsed.Files,
+					"removed":           parsed.Removed,
+					"added":             parsed.Added,
+					"copy_paste":        copyPaste,
+					"same_call":         sameCall,
+					"added_regressions": addedSinks,
+				}, "", "  "); mErr == nil {
+					_ = os.WriteFile(reportPath, b, 0o644)
+				}
+			}
+			var varPatterns, sinkLines []string
+			for _, cp := range copyPaste {
+				varPatterns = append(varPatterns, cp.Snippet)
+			}
+			for _, sc := range sameCall {
+				varPatterns = append(varPatterns, sc.Snippet)
+			}
+			for _, pl := range parsed.Added {
+				sinkLines = append(sinkLines, pl.Text)
+			}
 			candRoutes := extractCandidateRoutesFromTexts(varPatterns, sinkLines)
 			forwarded := forwardStaticSinksToFuzzers(t, "patch_variants", varPatterns, sinkLines, candRoutes)
 			for i, cp := range copyPaste {
@@ -1461,6 +1517,13 @@ func (t *ToolSet) patchVariants() actool.CoreTool {
 					break
 				}
 				emitStaticFindingsToCRS(t, "patch_variants", codeLangByExt[strings.ToLower(filepath.Ext(sc.File))], "same_call", sc.File, sc.Line, sc.Pattern, sc.Snippet, candRoutes, sc.Snippet, false, "sibling call site of patched function")
+			}
+			for i, ar := range addedSinks {
+				if i >= 12 && !EffectiveCapabilityProfile(t.taskID).IsUnlimited {
+					break
+				}
+				fwd := emitStaticFindingsToCRS(t, "patch_variants", codeLangByExt[strings.ToLower(filepath.Ext(ar.File))], "added_sink_regression", ar.File, ar.Line, ar.Pattern, ar.Snippet, candRoutes, ar.Snippet, false, "patch added potential sink regression")
+				forwarded = append(forwarded, fwd...)
 			}
 			outMap := map[string]any{
 				"changed_files":     parsed.Files,

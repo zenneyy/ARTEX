@@ -15,16 +15,15 @@ tags:
 
 ---
 
-## 边界与禁止（Agent 必读 · 违反即越界）
+## 边界与 `ExploitationMode` 分层深度（Agent 必读 · 严守授权与作用域）
 
-| 允许 | 禁止 |
-|---|---|
-| 在授权范围内做深度功能验证（读/写/状态跃迁/绕过证明） | 破坏性操作（删库、格式化、勒索、不可逆篡改他人数据） |
-| 用**两个身份**做对照（低权账号 vs 高权/peer 账号） | 未经授权提权到真实业务他人账号并篡改其资产 |
-| 并发/竞态验证优先用 HTTP/2 单包并发或同步屏障（默认 **20–50 并发**，仅 `ARTEX_STEALTH_MODE=on` 时降为 2–5） | 无边界目标的恶意持久 DoS/flood |
-| 读取授权可及对象证明越权影响（按 `ProgramProfile` / 维度 8 证明数据面规模） | 无关全库脱敏前外传 |
+| 模式 | 允许深度 | 禁止边界 |
+|---|---|---|
+| **`dry_run`** | 严格只读探测（基线抓取、只读参数反射、存在性信号与结构差异确认） | 状态变更写请求、单包并发竞态、文件写入、横向利用 |
+| **`non_destructive`** | 深度多记录读取（`>= 10` 条去重记录或全量/分页）、双身份/多身份权限矩阵、自建测试对象写回读并清理、无害多跳因果链（`forge_verify_chain_pov`）与单包并发竞态（默认 20–50 并发，`ARTEX_STEALTH_MODE=on` 时降为 2–5） | 删库、不可逆篡改生产/他人资产、无边界 DoS/flood、越出 `task_scope` |
+| **`maximum_destructive`** | 在 `non_destructive` 全部深度之上，授权推进全状态变更、多跳后渗透串联（`post_exploit_handoff`）、凭据复用与跨平面枢纽升级（`web_pivot_cloud_ssrf` / `forge_verify_chain_pov`） | 越出 `task_scope` / `ProgramProfile` 排除项、不可逆破坏宿主或未授权第三方租户 |
 
-**判定标准**：你的验证应该是「**证明存在**」，不是「**造成破坏**」。
+**判定标准**：验证目标按当前 `ExploitationMode` 逐级证明**真实危害与完整利用链**（L2 读取规模 / L3 权限矩阵 / L4 控制与链式升级），绝不以单条 L0/L1 信号草草收工。
 
 ---
 
@@ -150,11 +149,11 @@ tags:
          「状态与角色图」   ★ 这一步不能跳，跳了就是盲打
 第 3 步  逐维度过一遍    —— 按上面 7 个维度，每个维度问自己那个核心问题
 第 4 步  找到「差异点」   —— 成功/失败两种结果的差异（响应码/长度/内容/副作用）
-第 5 步  最小化验证      —— 只用最少的步骤复现，确认不是偶然
-第 6 步  换路径复现      —— 用不同参数顺序/不同客户端/不同身份再打一次
+第 5 步  深度复现与规模实证 —— 按 `ExploitationMode` 展开验证：只读面取 `>= 10` 条或全量分页/导出样本，越权面补齐匿名/低权/高权权限矩阵，多跳链调用 `forge_verify_chain_pov` 实证完整因果链
+第 6 步  换路径与绕过复现      —— 用不同参数顺序/编码/HTTP 方法/客户端再打一次（`validate_finding` 签发 `validate:` 标记）；在 `maximum_destructive` 下联动 `post_exploit_handoff` 推进下一跳
                             （★ 对抗式自检：证伪和证实同等有价值）
-第 7 步  写回            —— 真触发过 + 有可复现证据 + 通过第 6 步 → report_finding
-                            否则 → record_fact（记一条 inferred：嫌疑点 + 为何未确认）
+第 7 步  写回与图谱闭环       —— 真触发过 + 达到 L2–L4 危害深度 + 通过第 6 步 → `record_primitive` / `report_finding` / `audit_finding`
+                            否则 → `record_fact`（记一条 inferred：嫌疑点 + 为何未确认）
 ```
 
 ---
@@ -180,8 +179,8 @@ tags:
 | **只在一个维度打转** | 反复换 SQL payload 换编码 | 停下来，走完 7 个维度 |
 | **把「版本命中」当漏洞** | 查到 CVE 就报 finding | 必须**实际触发**才有 finding |
 | **不可复现就报** | 手工点一次成功就记 finding | 必须换路径复现一次 |
-| **越界** | 删数据、压测、提权到他人账号 | 只用**自己的两个账号**做对照 |
-| **大范围读取** | 一个脚本导出全库 | 证明越权只需读**一个**越权对象 |
+| **越界** | 删数据、压测、越出 `task_scope` / `ProgramProfile` | 严格遵循 `ExploitationMode` 与 `task_scope`，写测试只用自建测试对象并清理 |
+| **只取单条样本（L1 停手）** | 仅读 1 条越权对象或只贴报错就上报 | 按维度 8 证明真实数据面规模（`>= 10` 条去重记录或全量分页总数，或通过多跳链 `forge_verify_chain_pov` 升级危害），并用 `save_evidence` 存档 |
 
 ---
 
@@ -196,7 +195,9 @@ tags:
 | 参数差异对照 | `diff_responses` 工具（对两个响应做结构化差分，自动滤时间戳/trace id 等噪声） |
 | 目录/参数枚举 | `ffuf` / `feroxbuster` / `gobuster` |
 | 接口枚举 | `katana` / `api-recon` skill |
-| Web 指纹 | `whatweb` / `httpx` / `wafw00f` |
+| 自动化机械断言与 PoV 链 | `validate_finding`（签发 `validate:`）、`forge_verify_chain_pov`（签发 `povverify:`）、`post_exploit_handoff`、`blackboard_promote_chain` |
+| API 状态机与 CRS 管道 | `api_ingest_surface` -> `api_synthesize_viable_harness` -> `api_fuzz_start_daemon`；源码/二进制接 `cpg_*` -> `forge_concolic_solve_path` -> `build_synthesize_viable_harness` -> `fuzz_*` -> `debugger_triage_binary` -> `forge_*` -> `remediation_*` |
+| 外部扫描桥接 | `hexstrike_status` / `hexstrike_web_surface` / `hexstrike_active_web` / `hexstrike_binary_forensics` |
 | 主机/服务侧 | `nmap` / `naabu` |
 
 **中间件协议专项**（MQTT/AMQP/Mongo/MySQL/PostgreSQL/Redis/SOAP/GitLab/网络设备）见「宿主环境」页的「中间件协议」组——装好后可直接用对应库跟目标说话。

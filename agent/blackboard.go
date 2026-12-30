@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -133,6 +135,11 @@ type TaskBlackboard struct {
 	surfaceCheckedAt          time.Time
 	closedLoopLastSig         map[string]string
 	closedLoopZeroNovelStreak map[string]int
+	primStore                 atomic.Pointer[db.PrimitiveStore]
+	stateHydrated             bool
+	persistMu                 sync.Mutex
+	persistInFlight           bool
+	persistDirty              bool
 }
 
 // NewTaskBlackboard initializes an empty TaskBlackboard.
@@ -143,6 +150,175 @@ func NewTaskBlackboard(taskID int64) *TaskBlackboard {
 		promotedChains: make(map[string]int64),
 		settledChains:  make(map[string]bool),
 	}
+}
+
+// AttachPrimitiveStore binds a PostgreSQL PrimitiveStore for persistent blackboard state.
+func (tb *TaskBlackboard) AttachPrimitiveStore(ps *db.PrimitiveStore) {
+	if tb == nil || ps == nil {
+		return
+	}
+	tb.primStore.CompareAndSwap(nil, ps)
+	tb.AttachFailureStore(ps.FailureIntelligence())
+}
+
+func (tb *TaskBlackboard) snapshotStateForDB() db.TaskBlackboardState {
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+	settled := make(map[string]bool, len(tb.settledChains))
+	for k, v := range tb.settledChains {
+		if v {
+			settled[k] = true
+		}
+	}
+	exhausted := make(map[string]int64, len(tb.innerExhaustedAxes))
+	for k, v := range tb.innerExhaustedAxes {
+		exhausted[k] = v
+	}
+	maxStreak := 0
+	for _, s := range tb.closedLoopZeroNovelStreak {
+		if s > maxStreak {
+			maxStreak = s
+		}
+	}
+	return db.TaskBlackboardState{
+		TaskID:                    tb.taskID,
+		ConsecutiveStagnantRounds: tb.consecutiveStagnantRounds,
+		SettledChains:             settled,
+		InnerExhaustedAxes:        exhausted,
+		HasCodeOrBinarySurface:    tb.hasCodeOrBinarySurface,
+		ClosedLoopZeroNovelStreak: maxStreak,
+	}
+}
+
+func (tb *TaskBlackboard) schedulePersistState() {
+	if tb == nil || tb.taskID <= 0 || tb.primStore.Load() == nil {
+		return
+	}
+	tb.persistMu.Lock()
+	if tb.persistInFlight {
+		tb.persistDirty = true
+		tb.persistMu.Unlock()
+		return
+	}
+	tb.persistInFlight = true
+	tb.persistDirty = false
+	tb.persistMu.Unlock()
+
+	go func() {
+		for {
+			ps := tb.primStore.Load()
+			if ps != nil && tb.taskID > 0 {
+				st := tb.snapshotStateForDB()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = ps.SaveBlackboardState(ctx, st)
+				cancel()
+			}
+			tb.persistMu.Lock()
+			if tb.persistDirty {
+				tb.persistDirty = false
+				tb.persistMu.Unlock()
+				continue
+			}
+			tb.persistInFlight = false
+			tb.persistMu.Unlock()
+			return
+		}
+	}()
+}
+
+// FlushState synchronously saves the current TaskBlackboard state to PostgreSQL (safe no-op if unattached).
+func (tb *TaskBlackboard) FlushState(ctx context.Context) error {
+	if tb == nil || tb.taskID <= 0 {
+		return nil
+	}
+	ps := tb.primStore.Load()
+	if ps == nil {
+		return nil
+	}
+	return ps.SaveBlackboardState(ctx, tb.snapshotStateForDB())
+}
+
+// HydrateState loads persisted TaskBlackboard state from PostgreSQL once without clobbering newer live state.
+func (tb *TaskBlackboard) HydrateState(ctx context.Context) error {
+	if tb == nil || tb.taskID <= 0 {
+		return nil
+	}
+	ps := tb.primStore.Load()
+	if ps == nil {
+		return nil
+	}
+	tb.mu.RLock()
+	already := tb.stateHydrated
+	tb.mu.RUnlock()
+	if already {
+		return nil
+	}
+	st, err := ps.LoadBlackboardState(ctx, tb.taskID)
+	if err != nil {
+		return err
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	if tb.stateHydrated {
+		return nil
+	}
+	tb.stateHydrated = true
+	if st == nil {
+		return nil
+	}
+	if st.ConsecutiveStagnantRounds > tb.consecutiveStagnantRounds {
+		tb.consecutiveStagnantRounds = st.ConsecutiveStagnantRounds
+	}
+	if len(st.SettledChains) > 0 {
+		if tb.settledChains == nil {
+			tb.settledChains = make(map[string]bool, len(st.SettledChains))
+		}
+		for k, v := range st.SettledChains {
+			if v {
+				tb.settledChains[k] = true
+			}
+		}
+	}
+	if len(st.InnerExhaustedAxes) > 0 {
+		if tb.innerExhaustedAxes == nil {
+			tb.innerExhaustedAxes = make(map[string]int64, len(st.InnerExhaustedAxes))
+		}
+		for k, ts := range st.InnerExhaustedAxes {
+			if ts > tb.innerExhaustedAxes[k] {
+				tb.innerExhaustedAxes[k] = ts
+			}
+		}
+	}
+	if st.HasCodeOrBinarySurface && !tb.surfaceClassified {
+		tb.hasCodeOrBinarySurface = true
+		tb.surfaceClassified = true
+		tb.surfaceCheckedAt = time.Now()
+	}
+	if st.ClosedLoopZeroNovelStreak > 0 {
+		if tb.closedLoopZeroNovelStreak == nil {
+			tb.closedLoopZeroNovelStreak = make(map[string]int)
+		}
+		if st.ClosedLoopZeroNovelStreak > tb.closedLoopZeroNovelStreak["_hydrated"] {
+			tb.closedLoopZeroNovelStreak["_hydrated"] = st.ClosedLoopZeroNovelStreak
+		}
+	}
+	return nil
+}
+
+// ClosedLoopZeroNovelStreak returns the highest active closed-loop zero-novelty streak on this blackboard.
+func (tb *TaskBlackboard) ClosedLoopZeroNovelStreak() int {
+	if tb == nil {
+		return 0
+	}
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+	maxStreak := 0
+	for _, s := range tb.closedLoopZeroNovelStreak {
+		if s > maxStreak {
+			maxStreak = s
+		}
+	}
+	return maxStreak
 }
 
 // MarkChainPromoted records an active promoted chain goal ID -> dispatched intent ID.
@@ -170,6 +346,7 @@ func (tb *TaskBlackboard) MarkChainSettled(goalID string) {
 	tb.settledChains[goalID] = true
 	delete(tb.promotedChains, goalID)
 	tb.mu.Unlock()
+	tb.schedulePersistState()
 }
 
 func (tb *TaskBlackboard) isChainSettledLocked(goalID string) bool {
@@ -226,7 +403,6 @@ func GetTaskBlackboard(taskID int64) *TaskBlackboard {
 // RecordRound updates progress metrics to accurately compute velocity and stagnation.
 func (tb *TaskBlackboard) RecordRound(newPrimitiveCount, newFindingCount int) {
 	tb.mu.Lock()
-	defer tb.mu.Unlock()
 
 	hasProgress := (newPrimitiveCount > tb.lastPrimitiveCount) || (newFindingCount > tb.lastFindingCount)
 	tb.lastPrimitiveCount = newPrimitiveCount
@@ -241,12 +417,13 @@ func (tb *TaskBlackboard) RecordRound(newPrimitiveCount, newFindingCount int) {
 	} else {
 		tb.consecutiveStagnantRounds++
 	}
+	tb.mu.Unlock()
+	tb.schedulePersistState()
 }
 
 // RecordExplorationMetrics updates stagnation tracking across primitives, findings, facts, assets, and fuzzer coverage deltas.
 func (tb *TaskBlackboard) RecordExplorationMetrics(newPrimitiveCount, newFindingCount, newFactCount, newAssetCount, daemonCovScore int) {
 	tb.mu.Lock()
-	defer tb.mu.Unlock()
 
 	hasProgress := (newPrimitiveCount > tb.lastPrimitiveCount) ||
 		(newFindingCount > tb.lastFindingCount) ||
@@ -275,6 +452,8 @@ func (tb *TaskBlackboard) RecordExplorationMetrics(newPrimitiveCount, newFinding
 	} else {
 		tb.consecutiveStagnantRounds++
 	}
+	tb.mu.Unlock()
+	tb.schedulePersistState()
 }
 
 // RecordFailure logs a structured block/failure classification and its concrete strategy-rotation directive.
@@ -321,12 +500,13 @@ func (tb *TaskBlackboard) RecordAdaptationDirective(directive string) {
 // ResetStagnation resets the stagnant rounds counter upon a successful breakthrough action.
 func (tb *TaskBlackboard) ResetStagnation() {
 	tb.mu.Lock()
-	defer tb.mu.Unlock()
 	tb.consecutiveStagnantRounds = 0
 	tb.lastProgressAt = time.Now()
 	for k := range tb.closedLoopZeroNovelStreak {
 		tb.closedLoopZeroNovelStreak[k] = 0
 	}
+	tb.mu.Unlock()
+	tb.schedulePersistState()
 }
 
 // RecordInnerExhaustion records that inner adaptive waves (e.g. WAF/Rate/Schema) for a host+axis
@@ -342,6 +522,7 @@ func (tb *TaskBlackboard) RecordInnerExhaustion(host, axis string) {
 	}
 	tb.innerExhaustedAxes[k] = time.Now().Unix()
 	tb.mu.Unlock()
+	tb.schedulePersistState()
 }
 
 // IsInnerWaveExhausted reports whether an inner loop recently exhausted full adaptive waves on host+axis (within 10m).
@@ -362,13 +543,18 @@ func (tb *TaskBlackboard) ClearInnerExhaustion(host string) {
 		return
 	}
 	pfx := strings.ToLower(strings.TrimSpace(host)) + "|"
+	changed := false
 	tb.mu.Lock()
 	for k := range tb.innerExhaustedAxes {
 		if host == "" || strings.HasPrefix(k, pfx) {
 			delete(tb.innerExhaustedAxes, k)
+			changed = true
 		}
 	}
 	tb.mu.Unlock()
+	if changed {
+		tb.schedulePersistState()
+	}
 }
 
 // RecordClosedLoopProgress updates zero-novelty repeat tracking for a closed-loop scope
@@ -390,14 +576,19 @@ func (tb *TaskBlackboard) RecordClosedLoopProgress(scopeKey, sig string, hasNove
 		tb.closedLoopZeroNovelStreak = make(map[string]int)
 	}
 	if hasNovelty || (normSig != "" && tb.closedLoopLastSig[scopeKey] != normSig) {
+		prevStreak := tb.closedLoopZeroNovelStreak[scopeKey]
 		tb.closedLoopLastSig[scopeKey] = normSig
 		tb.closedLoopZeroNovelStreak[scopeKey] = 0
 		tb.mu.Unlock()
+		if prevStreak > 0 {
+			tb.schedulePersistState()
+		}
 		return 0, false
 	}
 	tb.closedLoopZeroNovelStreak[scopeKey]++
 	streak = tb.closedLoopZeroNovelStreak[scopeKey]
 	tb.mu.Unlock()
+	tb.schedulePersistState()
 
 	if cutoff > 0 && streak >= cutoff {
 		return streak, true
@@ -411,9 +602,14 @@ func (tb *TaskBlackboard) ResetClosedLoopScope(scopeKey string) {
 		return
 	}
 	tb.mu.Lock()
+	_, hasSig := tb.closedLoopLastSig[scopeKey]
+	prevStreak, hasStreak := tb.closedLoopZeroNovelStreak[scopeKey]
 	delete(tb.closedLoopLastSig, scopeKey)
 	delete(tb.closedLoopZeroNovelStreak, scopeKey)
 	tb.mu.Unlock()
+	if hasSig || (hasStreak && prevStreak > 0) {
+		tb.schedulePersistState()
+	}
 }
 
 // RecordChainAttemptOutcome tracks chain promotion attempts and only returns true (settled) on
@@ -426,7 +622,6 @@ func (tb *TaskBlackboard) RecordChainAttemptOutcome(goalID string, maxAttempts i
 		maxAttempts = 1
 	}
 	tb.mu.Lock()
-	defer tb.mu.Unlock()
 	if tb.chainFailCounts == nil {
 		tb.chainFailCounts = make(map[string]int)
 	}
@@ -437,8 +632,11 @@ func (tb *TaskBlackboard) RecordChainAttemptOutcome(goalID string, maxAttempts i
 			tb.settledChains = make(map[string]bool)
 		}
 		tb.settledChains[goalID] = true
+		tb.mu.Unlock()
+		tb.schedulePersistState()
 		return attempts, true
 	}
+	tb.mu.Unlock()
 	return attempts, false
 }
 
@@ -486,10 +684,14 @@ func (tb *TaskBlackboard) SetCodeOrBinarySurface(hasCodeOrBinary bool) {
 		return
 	}
 	tb.mu.Lock()
+	changed := !tb.surfaceClassified || tb.hasCodeOrBinarySurface != hasCodeOrBinary
 	tb.hasCodeOrBinarySurface = hasCodeOrBinary
 	tb.surfaceClassified = true
 	tb.surfaceCheckedAt = time.Now()
 	tb.mu.Unlock()
+	if changed {
+		tb.schedulePersistState()
+	}
 }
 
 func (tb *TaskBlackboard) activeBreakthroughCycleLocked() []string {
@@ -737,11 +939,12 @@ func bridgeCRSRuntimeToPrimitiveGraph(taskID int64, pg *PrimitiveGraph) {
 			}
 		}
 		pg.Register(Primitive{
-			ID:         id,
-			Class:      ClassCredentialReuse,
-			Name:       fmt.Sprintf("CRS Auth Artifact (%s/%s)", a.PrincipalTier, a.Kind),
-			Confidence: "observed",
-			Yields:     yields,
+			ID:            id,
+			Class:         ClassCredentialReuse,
+			Name:          fmt.Sprintf("CRS Auth Artifact (%s/%s)", a.PrincipalTier, a.Kind),
+			Confidence:    "observed",
+			PrincipalTier: a.PrincipalTier,
+			Yields:        yields,
 			Context: map[string]any{
 				"origin_url":     a.OriginURL,
 				"principal_tier": a.PrincipalTier,
@@ -825,6 +1028,11 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	}
 	tb.mu.RUnlock()
 
+	if pg != nil && tb.primStore.Load() == nil {
+		if ps := pg.Store(); ps != nil {
+			tb.AttachPrimitiveStore(ps)
+		}
+	}
 	if taskID > 0 && pg != nil {
 		bridgeCRSRuntimeToPrimitiveGraph(taskID, pg)
 	}
@@ -1121,78 +1329,25 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	}
 
 	// Pass 2: General cross-domain N-hop compositional synthesis (up to 6 hops) across primitives.
-	// Transition graph edges model realistic multi-stage attack composition across binary, web, auth, and cloud.
-	isOpenWorldClass := func(c PrimitiveClass) bool {
-		if c == "" {
+	// Transition graph edges model realistic multi-stage attack composition across binary, web, auth, and cloud,
+	// enforcing monotonic PrincipalTier elevation, trust-boundary isolation, and capability-flow compatibility.
+	compEdgeOK := func(from, to Primitive) bool {
+		if !compEdgeClassOK(from.Class, to.Class) {
 			return false
 		}
-		switch c {
-		case ClassInfoLeak, ClassArbitraryRead, ClassCredentialReuse, ClassAuthBypass, ClassPrivEsc,
-			ClassArbitraryWrite, ClassCodeExecution, ClassLateralMovement, ClassMemoryCorruption, ClassXSS, ClassSSRFPivot:
-			return false
-		default:
-			return true
-		}
-	}
-	compEdgeOK := func(from, to PrimitiveClass) bool {
-		if from == "" || to == "" || from == to {
+		if !sameHostOrCrossBridge(from, to) {
 			return false
 		}
-		if isOpenWorldClass(to) {
-			if from == ClassWeb3DeFi || to == ClassWeb3DeFi {
-				return false
-			}
-			// Chain enabler/access-building, RCE, and causally distinct open-world primitives into
-			// open-world goal classes while keeping Web3DeFi strictly isolated from Web2 chains.
-			switch from {
-			case ClassInfoLeak, ClassArbitraryRead, ClassSSRFPivot, ClassAuthBypass,
-				ClassCredentialReuse, ClassXSS, ClassPrivEsc, ClassMemoryCorruption,
-				ClassArbitraryWrite, ClassLateralMovement, ClassCodeExecution,
-				ClassSmugglingDesync, ClassCachePoisoning, ClassRaceCondition,
-				ClassBusinessLogic, ClassCryptoWeakness, ClassAIInjection:
-				return true
-			default:
-				return from != to
-			}
+		hf := primitiveHostScope(from)
+		ht := primitiveHostScope(to)
+		isCrossHostPivot := hf != "" && ht != "" && hf != ht &&
+			(from.Class == ClassLateralMovement || from.Class == ClassCredentialReuse ||
+				from.Class == ClassCodeExecution || from.Class == ClassSSRFPivot ||
+				hasCrossPlaneBridgeYield(from))
+		if !compEdgePrincipalAndBoundaryOK(from, to, isCrossHostPivot) {
+			return false
 		}
-		switch from {
-		case ClassSSRFPivot:
-			return to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassCredentialReuse || to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassMemoryCorruption || to == ClassXSS || to == ClassSmugglingDesync || to == ClassBusinessLogic
-		case ClassInfoLeak, ClassArbitraryRead:
-			return to == ClassMemoryCorruption || to == ClassCredentialReuse || to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassXSS || to == ClassCryptoWeakness || to == ClassBusinessLogic
-		case ClassCredentialReuse:
-			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassXSS || to == ClassBusinessLogic
-		case ClassAuthBypass:
-			return to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassSSRFPivot || to == ClassLateralMovement || to == ClassXSS || to == ClassArbitraryRead || to == ClassBusinessLogic
-		case ClassXSS:
-			return to == ClassAuthBypass || to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassBusinessLogic || to == ClassCachePoisoning || to == ClassSmugglingDesync
-		case ClassPrivEsc:
-			return to == ClassCredentialReuse || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassArbitraryRead
-		case ClassMemoryCorruption:
-			return to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassPrivEsc
-		case ClassArbitraryWrite:
-			return to == ClassCodeExecution || to == ClassPrivEsc || to == ClassLateralMovement || to == ClassXSS || to == ClassAuthBypass
-		case ClassCodeExecution:
-			return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassInfoLeak || to == ClassArbitraryRead
-		case ClassLateralMovement:
-			return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassArbitraryRead || to == ClassInfoLeak || to == ClassSSRFPivot
-		case ClassCachePoisoning:
-			return to == ClassAuthBypass || to == ClassXSS || to == ClassCredentialReuse || to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassCodeExecution || to == ClassPrivEsc || to == ClassBusinessLogic
-		case ClassCryptoWeakness:
-			return to == ClassAuthBypass || to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassArbitraryRead || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassBusinessLogic
-		case ClassSmugglingDesync:
-			return to == ClassCachePoisoning || to == ClassAuthBypass || to == ClassXSS || to == ClassCredentialReuse || to == ClassSSRFPivot || to == ClassCodeExecution || to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassBusinessLogic
-		case ClassRaceCondition, ClassBusinessLogic, ClassAIInjection, ClassCustomAnomaly:
-			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassXSS || to == ClassSSRFPivot || to == ClassBusinessLogic
-		case ClassWeb3DeFi:
-			return to == ClassWeb3DeFi
-		default:
-			if strings.Contains(strings.ToUpper(string(from)), "ESCAPE") {
-				return to == ClassLateralMovement || to == ClassPrivEsc
-			}
-			// Open-world fallback: any custom UPPER_SNAKE_CASE primitive can chain upward into impact classes.
-			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite
-		}
+		return compEdgeCapabilityCompatible(from, to, providers)
 	}
 
 	supersededTrivial := make(map[string]bool)
@@ -1272,7 +1427,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			if i == j || seedComps[j].ID == seedComps[i].ID {
 				continue
 			}
-			if compEdgeOK(seedComps[j].Class, seedComps[i].Class) && sameHostOrCrossBridge(seedComps[j], seedComps[i]) {
+			if compEdgeOK(seedComps[j], seedComps[i]) {
 				compAdj[i] = append(compAdj[i], j)
 			}
 		}
@@ -1342,7 +1497,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 				if cand.ID == target.ID {
 					continue
 				}
-				if !compEdgeOK(cand.Class, target.Class) || !sameHostOrCrossBridge(cand, target) {
+				if !compEdgeOK(cand, target) {
 					continue
 				}
 				m := candMask[i]
@@ -1701,4 +1856,178 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		WinningBypasses:        winning,
 		CrossDomainRecipes:     CrossDomainRecipeTemplates(),
 	}
+}
+
+// PrincipalTierRank maps principal tiers onto a monotonic privilege lattice (0 = unset).
+func PrincipalTierRank(tier string) int {
+	t := normalizePrincipalTier(tier)
+	switch {
+	case t == "":
+		return 0
+	case t == "anon":
+		return 1
+	case t == "user" || t == "user_a" || t == "user_b" || t == "member" || t == "authenticated" || strings.HasPrefix(t, "user_"):
+		return 2
+	case t == "service" || t == "worker" || t == "internal_service" || t == "c2_loot":
+		return 3
+	case t == "admin" || t == "admin_tier" || t == "superuser" || t == "staff" || strings.HasPrefix(t, "admin_"):
+		return 4
+	case t == "cloud_iam" || t == "k8s_admin" || t == "cluster_admin" || strings.HasPrefix(t, "cloud_"):
+		return 5
+	case t == "local_root" || t == "system" || t == "kernel":
+		return 6
+	default:
+		return 0
+	}
+}
+
+func isOpenWorldPrimitiveClass(c PrimitiveClass) bool {
+	if c == "" {
+		return false
+	}
+	switch c {
+	case ClassInfoLeak, ClassArbitraryRead, ClassCredentialReuse, ClassAuthBypass, ClassPrivEsc,
+		ClassArbitraryWrite, ClassCodeExecution, ClassLateralMovement, ClassMemoryCorruption, ClassXSS, ClassSSRFPivot:
+		return false
+	default:
+		return true
+	}
+}
+
+func compEdgeClassOK(from, to PrimitiveClass) bool {
+	if from == "" || to == "" || from == to {
+		return false
+	}
+	if isOpenWorldPrimitiveClass(to) {
+		if from == ClassWeb3DeFi || to == ClassWeb3DeFi {
+			return false
+		}
+		switch from {
+		case ClassInfoLeak, ClassArbitraryRead, ClassSSRFPivot, ClassAuthBypass,
+			ClassCredentialReuse, ClassXSS, ClassPrivEsc, ClassMemoryCorruption,
+			ClassArbitraryWrite, ClassLateralMovement, ClassCodeExecution,
+			ClassSmugglingDesync, ClassCachePoisoning, ClassRaceCondition,
+			ClassBusinessLogic, ClassCryptoWeakness, ClassAIInjection:
+			return true
+		default:
+			return from != to
+		}
+	}
+	switch from {
+	case ClassSSRFPivot:
+		return to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassCredentialReuse || to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassMemoryCorruption || to == ClassXSS || to == ClassSmugglingDesync || to == ClassBusinessLogic
+	case ClassInfoLeak, ClassArbitraryRead:
+		return to == ClassMemoryCorruption || to == ClassCredentialReuse || to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassXSS || to == ClassCryptoWeakness || to == ClassBusinessLogic
+	case ClassCredentialReuse:
+		return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassXSS || to == ClassBusinessLogic
+	case ClassAuthBypass:
+		return to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassSSRFPivot || to == ClassLateralMovement || to == ClassXSS || to == ClassArbitraryRead || to == ClassBusinessLogic
+	case ClassXSS:
+		return to == ClassAuthBypass || to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassBusinessLogic || to == ClassCachePoisoning || to == ClassSmugglingDesync
+	case ClassPrivEsc:
+		return to == ClassCredentialReuse || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassArbitraryRead
+	case ClassMemoryCorruption:
+		return to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassPrivEsc
+	case ClassArbitraryWrite:
+		return to == ClassCodeExecution || to == ClassPrivEsc || to == ClassLateralMovement || to == ClassXSS || to == ClassAuthBypass
+	case ClassCodeExecution:
+		return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassInfoLeak || to == ClassArbitraryRead
+	case ClassLateralMovement:
+		return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassArbitraryRead || to == ClassInfoLeak || to == ClassSSRFPivot
+	case ClassCachePoisoning:
+		return to == ClassAuthBypass || to == ClassXSS || to == ClassCredentialReuse || to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassCodeExecution || to == ClassPrivEsc || to == ClassBusinessLogic
+	case ClassCryptoWeakness:
+		return to == ClassAuthBypass || to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassArbitraryRead || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassBusinessLogic
+	case ClassSmugglingDesync:
+		return to == ClassCachePoisoning || to == ClassAuthBypass || to == ClassXSS || to == ClassCredentialReuse || to == ClassSSRFPivot || to == ClassCodeExecution || to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassBusinessLogic
+	case ClassRaceCondition, ClassBusinessLogic, ClassAIInjection, ClassCustomAnomaly:
+		return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassXSS || to == ClassSSRFPivot || to == ClassBusinessLogic
+	case ClassWeb3DeFi:
+		return to == ClassWeb3DeFi
+	default:
+		if strings.Contains(strings.ToUpper(string(from)), "ESCAPE") {
+			return to == ClassLateralMovement || to == ClassPrivEsc
+		}
+		return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite
+	}
+}
+
+func compEdgePrincipalAndBoundaryOK(from, to Primitive, isCrossHostPivot bool) bool {
+	tFrom := normalizePrincipalTier(from.PrincipalTier)
+	if tFrom == "" {
+		tFrom = derivePrimitivePrincipalTier(from.Context, from.Class, from.Name, from.Yields)
+	}
+	tTo := normalizePrincipalTier(to.PrincipalTier)
+	if tTo == "" {
+		tTo = derivePrimitivePrincipalTier(to.Context, to.Class, to.Name, to.Yields)
+	}
+
+	// Browser client execution (XSS) must bridge through auth/token/code-exec before OS local_root.
+	if from.Class == ClassXSS && tTo == "local_root" {
+		return false
+	}
+
+	rFrom := PrincipalTierRank(tFrom)
+	rTo := PrincipalTierRank(tTo)
+	if rFrom > 0 && rTo > 0 {
+		// On the same host/trust-boundary, forbid privilege downgrades (e.g. admin -> anon/user_a).
+		// Cross-host lateral/credential pivots may land on a lower initial principal on the new host.
+		if !isCrossHostPivot && rTo < rFrom {
+			return false
+		}
+		// Horizontal tenant jumps (user_a -> user_b) require an auth/token/logic/leak pivot capability.
+		if rFrom == 2 && rTo == 2 && tFrom != "" && tTo != "" && tFrom != tTo {
+			switch from.Class {
+			case ClassAuthBypass, ClassCredentialReuse, ClassInfoLeak, ClassArbitraryRead,
+				ClassXSS, ClassRaceCondition, ClassBusinessLogic, ClassSmugglingDesync, ClassCryptoWeakness:
+			default:
+				hasAuthYield := false
+				for _, y := range from.Yields {
+					ut := strings.ToUpper(strings.TrimSpace(y.Type))
+					if ut == "TOKEN" || ut == "SECRET" || ut == "AUTH_ACCESS" {
+						hasAuthYield = true
+						break
+					}
+				}
+				if !hasAuthYield {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func compEdgeCapabilityCompatible(from, to Primitive, providers map[string][]Primitive) bool {
+	if len(to.Requires) == 0 || len(from.Yields) == 0 {
+		return true
+	}
+	// If `to` has an unsatisfied memory-layout requirement (BASE_ADDRESS / ARBITRARY_WRITE),
+	// ensure `from` isn't purely a browser/cache-only web primitive without memory/file/exec capabilities.
+	needsMemoryCap := false
+	for _, r := range to.Requires {
+		rk := fmt.Sprintf("%s:%s", strings.ToUpper(r.Type), strings.ToUpper(r.Key))
+		if len(providers[rk]) > 0 {
+			continue
+		}
+		rt := strings.ToUpper(strings.TrimSpace(r.Type))
+		if rt == "BASE_ADDRESS" || rt == "ARBITRARY_WRITE" || strings.Contains(strings.ToUpper(r.Key), "KASLR") || strings.Contains(strings.ToUpper(r.Key), "SAVED_RIP") {
+			needsMemoryCap = true
+			break
+		}
+	}
+	if needsMemoryCap {
+		hasRelevant := false
+		for _, y := range from.Yields {
+			yt := strings.ToUpper(strings.TrimSpace(y.Type))
+			if yt == "BASE_ADDRESS" || yt == "ARBITRARY_WRITE" || yt == "FILE_READ" || yt == "ADDRESS" || yt == "EXECUTION" || yt == "CODE_EXECUTION" || yt == "INTERNAL_ACCESS" || yt == "MOBILE_JNI" {
+				hasRelevant = true
+				break
+			}
+		}
+		if !hasRelevant {
+			return false
+		}
+	}
+	return true
 }
