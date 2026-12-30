@@ -546,7 +546,7 @@ func (r *taskLLMRuntime) CompactionWindowFor(agentKey string) int {
 		return cfg.CompactionWindow()
 	}
 	taskNum, err := parseTaskID(r.taskID)
-	if err != nil {
+	if err != nil || r.s == nil || r.s.m == nil || r.s.m.pg == nil {
 		return (agent.Config{}).CompactionWindow()
 	}
 	chain, err := r.s.m.pg.TaskLLMProfiles(taskNum)
@@ -714,6 +714,8 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 		plannerProxy, plannerCA := s.m.ProxyAddr(), s.m.ProxyCACert()
 		mainProxy, mainCA := s.m.ProxyAddr(), s.m.ProxyCACert()
 
+		hasInheritedSources := len(t.lifecycleSnapshot().SourceTaskIDs) > 0
+
 		window := workerRuntime.CompactionWindow()
 		wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
 		wk.SetFindingRecorder(s.evidenceStore())
@@ -721,6 +723,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 		wk.SetArtifactRecorder(s)
 		wk.SetPrimitiveStore(s.m.PrimitiveStore())
 		wk.SetProgramProfile(programProfile)
+		wk.SetScopeFlags(hasInheritedSources, false, hasInheritedSources)
 		wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
 		wk.SetCompactionWindowForRole(workerRuntime.CompactionWindowFor)
 		wk.SetNonStreaming(workerRuntime.nonStreaming) // 按任务当前激活 profile 的流式开关(每轮读)
@@ -748,10 +751,13 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 		pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 		pl.SetFindingRecorder(s.evidenceStore())
 		pl.SetFindingAuditor(s.m.pg)
+		pl.SetArtifactRecorder(s)
 		pl.SetEnrich(s.m.Enrich())
 		pl.SetPrimitiveStore(s.m.PrimitiveStore())
 		pl.SetProgramProfile(programProfile)
+		pl.SetScopeFlags(hasInheritedSources, false, hasInheritedSources)
 		pl.SetTaskAuthBlock(authBlock)
+		pl.SetTaskCredentialResolver(s)
 		pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
 		pl.SetNonStreaming(plannerRuntime.nonStreaming)
 		pl.SetVision(plannerRuntime.vision)
@@ -780,10 +786,12 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 		main.SetFindingRecorder(s.evidenceStore())
 		main.SetFindingAuditor(s.m.pg)
 		main.SetArtifactRecorder(s)
+		main.SetTaskAuthBlock(authBlock)
 		main.SetTaskCredentialResolver(s)
 		main.SetEnrich(s.m.Enrich())
 		main.SetPrimitiveStore(s.m.PrimitiveStore())
 		main.SetProgramProfile(programProfile)
+		main.SetScopeFlags(hasInheritedSources, false, hasInheritedSources)
 		main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
 		main.SetNonStreaming(mainRuntime.nonStreaming)
 		main.SetVision(mainRuntime.vision)

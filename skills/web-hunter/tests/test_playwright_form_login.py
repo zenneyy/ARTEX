@@ -27,6 +27,15 @@ class TestPlaywrightFormLogin(unittest.TestCase):
             m._normalize_url_key("https://mein.wien.gv.at/"),
         )
 
+    def test_generate_totp_rfc6238_and_selectors(self):
+        # RFC 6238 Appendix B SHA1 test vector for secret "12345678901234567890" (base32 GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ)
+        secret_b32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        self.assertEqual(m.generate_totp(secret_b32, at_time=59, digits=8), "94287082")
+        self.assertEqual(m.generate_totp(secret_b32, at_time=59, digits=6), "287082")
+        sels = m._build_totp_selectors("mfa_pin")
+        self.assertEqual(sels[0], 'input[name="mfa_pin"]')
+        self.assertIn('input[autocomplete="one-time-code"]', sels)
+
 
 if __name__ == "__main__":
     unittest.main()

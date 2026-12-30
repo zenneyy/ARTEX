@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -1062,8 +1064,14 @@ func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result 
 	if h.nudges != nil {
 		h.nudges.Store(0)
 	}
-	if isErr && h.onPostToolFail != nil {
-		h.onPostToolFail(name, result)
+	if h.onPostToolFail != nil {
+		effName := name
+		if inner, ok := guard.UnwrapDeferredToolName(name, input); ok {
+			effName = inner
+		}
+		if isErr || guard.IsSoftFailureResult(effName, result) {
+			h.onPostToolFail(effName, result)
+		}
 	}
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
@@ -2370,35 +2378,8 @@ func (e *Engine) runIntentWithCooldown(ctx context.Context, t *Task, name string
 		hooks.budgetHard, hooks.budgetLimit, hooks.budgetMinutes = budgetHard, budgetCfg.Tokens, budgetCfg.Minutes
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	var lastMidSteerCls string
-	var midSteerMu sync.Mutex
 	intentHost := intentTargetHost(intent, targetHostOf(t.Description))
-	hooks.onPostToolFail = func(toolName string, resBytes []byte) {
-		fc := agent.ClassifyFailureCatchAll(0, nil, string(resBytes), true)
-		switch fc.Class {
-		case agent.FailNone, agent.FailScopeBlock, agent.FailProviderQuota, agent.FailProviderBackoff:
-			return
-		default:
-			if wTaskID > 0 {
-				tb := agent.GetTaskBlackboard(wTaskID)
-				tb.RecordFailure(fc)
-				switch fc.Class {
-				case agent.FailWAFBlock, agent.FailRateLimited, agent.FailSchemaReject,
-					agent.FailFingerprintBlock, agent.FailContentTypeReject, agent.FailCSPOrSinkBlocked:
-					tb.RecordInnerExhaustion(intentHost, string(fc.Class))
-				}
-			}
-			midSteerMu.Lock()
-			same := lastMidSteerCls == string(fc.Class)
-			if !same {
-				lastMidSteerCls = string(fc.Class)
-			}
-			midSteerMu.Unlock()
-			if !same && fc.Directive != "" {
-				_ = e.SteerWork(iid, fmt.Sprintf("[实时失败自适应-%s] 工具 %s 遭遇 %s：%s 禁止原样重发。", fc.Class, toolName, fc.Class, fc.Directive))
-			}
-		}
-	}
+	hooks.onPostToolFail = e.newWorkPostToolFailHandler(wTaskID, iid, intentHost)
 	e.BeginLLMCall(t.ID)
 	var reason harness.TerminalReason
 	var wrote agent.WriteCounts
@@ -3326,4 +3307,49 @@ func hasActiveOrSettledChainIntent(intents []*db.Node, tb *agent.TaskBlackboard,
 		return true
 	}
 	return false
+}
+
+func (e *Engine) newWorkPostToolFailHandler(taskID, intentID int64, intentHost string) func(toolName string, resBytes []byte) {
+	var lastMidSteerCls string
+	var midSteerMu sync.Mutex
+	return func(toolName string, resBytes []byte) {
+		fc := agent.ClassifyFailureCatchAll(extractSoftHTTPStatus(resBytes), nil, string(resBytes), true)
+		switch fc.Class {
+		case agent.FailNone, agent.FailScopeBlock, agent.FailProviderQuota, agent.FailProviderBackoff:
+			return
+		default:
+			if taskID > 0 {
+				tb := agent.GetTaskBlackboard(taskID)
+				tb.RecordFailure(fc)
+				switch fc.Class {
+				case agent.FailWAFBlock, agent.FailRateLimited, agent.FailSchemaReject,
+					agent.FailFingerprintBlock, agent.FailContentTypeReject, agent.FailCSPOrSinkBlocked:
+					tb.RecordInnerExhaustion(intentHost, string(fc.Class))
+				}
+			}
+			midSteerMu.Lock()
+			same := lastMidSteerCls == string(fc.Class)
+			if !same {
+				lastMidSteerCls = string(fc.Class)
+			}
+			midSteerMu.Unlock()
+			if !same && fc.Directive != "" {
+				_ = e.SteerWork(intentID, fmt.Sprintf("[实时失败自适应-%s] 工具 %s 遭遇 %s：%s 禁止原样重发。", fc.Class, toolName, fc.Class, fc.Directive))
+			}
+		}
+	}
+}
+
+var reSoftHTTPStatus = regexp.MustCompile(`(?i)(?:HTTP/\d(?:\.\d)?\s+|"(?:status|status_code|code)"\s*:\s*)(4\d{2}|5\d{2})\b`)
+
+func extractSoftHTTPStatus(resBytes []byte) int {
+	if len(resBytes) == 0 {
+		return 0
+	}
+	if m := reSoftHTTPStatus.FindSubmatch(resBytes); len(m) == 2 {
+		if code, err := strconv.Atoi(string(m[1])); err == nil && code >= 400 && code <= 599 {
+			return code
+		}
+	}
+	return 0
 }

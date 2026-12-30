@@ -925,6 +925,7 @@ func (s *Server) restoreTaskRuntimes() {
 						}
 					}
 					agent.RegisterTaskCredentialResolver(tid, s)
+					s.hydrateTaskCRSSettings(tid)
 					rt.SetEventNotifier(t.NotifyCRSEvent)
 					if canRun {
 						authFn, oastFn := agent.BuildAPIFuzzCallbacksForTask(tid, m.Assets(), t.Store)
@@ -1089,7 +1090,14 @@ func (s *Server) reapplyActiveProfile() {
 // webSearchFor gates the global web-search opts (backend/key) by an agent's own
 // web_search flag: the backend/key come from the global config, each agent decides on/off.
 func (s *Server) webSearchFor(key string) agent.WebSearchOpts {
+	if s == nil || s.m == nil {
+		return agent.WebSearchOpts{}
+	}
 	o := s.m.WebSearchOpts()
+	if s.m.pg == nil {
+		o.Enabled = false
+		return o
+	}
 	if a, err := s.m.pg.GetAgentByKey(key); err != nil || a == nil || !a.WebSearch {
 		o.Enabled = false
 	}
@@ -3020,15 +3028,6 @@ func (s *Server) mcpGetPresets(w http.ResponseWriter, _ *http.Request) {
 			Requires:    "需 node ≥ 18；路径按需修改",
 		},
 		{
-			Name:        "hexstrike",
-			Title:       "HexStrike 工具桥",
-			Description: "桥接 150+ 安全工具（nmap/sqlmap/metasploit/nuclei/ghidra…），AI 统一调度。",
-			Transport:   "stdio",
-			Command:     "python3",
-			Args:        "mcp-servers/hexstrike-ai/hexstrike_mcp.py --server " + hexURL,
-			Requires:    "先把 hexstrike-ai 克隆到 mcp-servers/ 并启动 hexstrike_server.py (" + hexURL + ")",
-		},
-		{
 			Name:        "fofa",
 			Title:       "FOFA 资产测绘",
 			Description: "按域名/证书/端口/指纹搜资产（内置 one-fox 通道与多账号轮换）。",
@@ -3077,6 +3076,17 @@ func (s *Server) mcpGetPresets(w http.ResponseWriter, _ *http.Request) {
 			Args:        "@upstash/context7-mcp",
 			Requires:    "需 node ≥ 18；高频使用可在环境变量填 API_KEY",
 		},
+	}
+	if _, statErr := os.Stat(filepath.Join("mcp-servers", "hexstrike-ai", "hexstrike_mcp.py")); statErr == nil {
+		presets = append(presets, mcpPresetDTO{
+			Name:        "hexstrike",
+			Title:       "HexStrike 工具桥",
+			Description: "桥接 150+ 安全工具（nmap/sqlmap/metasploit/nuclei/ghidra…），AI 统一调度。",
+			Transport:   "stdio",
+			Command:     "python3",
+			Args:        "mcp-servers/hexstrike-ai/hexstrike_mcp.py --server " + hexURL,
+			Requires:    "先把 hexstrike-ai 克隆到 mcp-servers/ 并启动 hexstrike_server.py (" + hexURL + ")",
+		})
 	}
 	writeJSON(w, 200, map[string]any{
 		"os":       runtime.GOOS,
@@ -3257,6 +3267,9 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", t.ID, req.Description, req.Goal)
+	if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
+		s.refreshTaskScopeEngine(tid)
+	}
 	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
 	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
@@ -3659,6 +3672,7 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	s.refreshTaskScopeEngine(taskID)
 	writeJSON(w, 200, ts)
 }
 
@@ -3688,6 +3702,7 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "scope row not found")
 		return
 	}
+	s.refreshTaskScopeEngine(taskID)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 

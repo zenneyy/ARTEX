@@ -18,7 +18,6 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
-	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
@@ -1036,11 +1035,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// dangles when off. See docs/交互式shell设计.md §14.2.
 		if a := agentsByKey[agentKey]; a != nil {
 			if !actool.InteractiveShellDisabled() && a.InteractiveShell {
-				if sandbox.ActiveRunner().IsRemote() || sandbox.ProbeBwrap() {
-					out = append(out, agent.NewHardenedShellSessionTools()...)
-				} else {
-					out = append(out, actool.ShellSessionTools()...)
-				}
+				out = append(out, agent.NewHardenedShellSessionTools()...)
 				for i, t := range out {
 					if t.Name() == "Bash" {
 						out[i] = agent.DecorateTool(t, t.Description()+bashInteractiveShellNote, t.InputSchema())

@@ -6,12 +6,12 @@ package server
 //  1. （公开版不自动放行审批：审批门与拦截规则照常生效，提示词要求 agent 绕开需要人工审批的动作）；
 //  2. 停滞看门狗：本文件每 60s 扫一次「自主推进中」的任务，长时间无进展就唤醒 planner 重规划，
 //     连续无进展则延长 deadline（次数落库、有上限）；
-//  3. 完成优先：auto_finish 的 idle/coverage 判据对 autopilot 任务不生效（见 auto_finish.go），
+//  3. 完成优先：auto_idle / auto_coverage 收尾判据对 autopilot 任务不生效，
 //     只有 goal_met 与 auto_rounds（成本硬上限）能收尾。
 //
 // 关键事实（避免踩坑）：
 //   - engine.LastActivity 会被 planner 心跳（≥600s 一轮）刷新，不能用来判断停滞；
-//     这里用「图上事实/漏洞计数」做进度指纹（与 auto_finish 的 idle 口径一致）。
+//     这里用「图上事实/漏洞计数」做进度指纹（与空闲停滞判据一致）。
 //   - 停滞唤醒必须用独立的 trigger kind（autopilot_stall），不能复用 hint——
 //     hint 会被 freshDirection 当作新方向并重置 idle 计数，反过来污染收尾判定。
 //   - 被抑制的收尾原因必须从 Task 上清掉并让本轮继续规划，否则 plannerLoop 会在

@@ -570,7 +570,7 @@ func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
 			t.sastScan(), t.codeTrace(), t.cpgAnalyzeRootCause(), t.remediationDifferentialFuzz(),
 			t.miniappUnpack(), t.miniappAudit(), t.businessInvariantFuzz(), t.llmAppAudit(), t.paymentSecurityAudit(), t.infraMiddlewareAudit(),
 			t.listenerStart(), t.listenerStop(), t.listenerSessions(),
-			t.c2ListenerCreate(), t.c2ListenerStart(), t.c2ListenerStop(), t.c2Payload(), t.c2Sessions(), t.c2Task(), t.c2Tasks(), t.c2Events(),
+			t.c2ListenerCreate(), t.c2ListenerStart(), t.c2ListenerStop(), t.c2Payload(), t.c2Sessions(), t.c2SessionApprove(), t.c2Task(), t.c2Tasks(), t.c2TaskApprove(), t.c2TaskCancel(), t.c2Events(),
 			t.saveScript(), t.runScript(), t.readOutput(), t.hostTools(), t.cliRunAdapted(), t.cliIngestScanOutput(),
 			t.jobStart(), t.jobStatus(), t.jobOutput(), t.jobStop(),
 			t.searchAllWorkerTraces(), t.getWorkerTrace(), t.nodeDetail(), t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.kbRecord(), t.searchExperience(),

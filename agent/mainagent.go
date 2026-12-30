@@ -7,6 +7,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmguard"
 	"github.com/Autumn-27/artex/telemetry"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
@@ -22,31 +23,35 @@ import (
 // (→planner) or direct high-priority intents (→frontier). It does NOT run the
 // autonomous intent-generation loop (that is the planner's job).
 type MainAgent struct {
-	findingRecorder  FindingRecorder
-	findingAuditor   FindingAuditor
-	artifactRecorder ArtifactRecorder
-	taskCredResolver TaskCredentialResolver
-	enrich           EnrichTrigger
-	primitiveStore   *db.PrimitiveStore
-	prov             llm.Provider
-	model            string
-	tx               *transcript.Store                      // raw LLM conversation persistence (nil = off)
-	window           int                                    // context window in tokens (for compaction)
-	windowFn         func() int                             // optional dynamic task-chain minimum
-	maxTurns         int                                    // max agent turns per run (0 = unlimited)
-	proxyAddr        string                                 // recording proxy for WebFetch (empty = direct)
-	proxyAuthAddr    string                                 // authenticated proxy URL (never placed in prompt/UI)
-	proxyCACert      string                                 // recording proxy's CA cert path (HTTPS verify)
-	webSearch        WebSearchOpts                          // web_search tool backend selection (off by default)
-	workDir          string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	steerWork        func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
-	nonStreamingFn   func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn     func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn      func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
-	programProfile   *db.ProgramProfile
-	visionFn         func() bool
-	hooks            harness.HookRunner    // optional task guard hooks (scope + path jail + traps + intercept)
-	attributions     func() map[string]any // Guard failure-attribution reader
+	findingRecorder      FindingRecorder
+	findingAuditor       FindingAuditor
+	artifactRecorder     ArtifactRecorder
+	taskCredResolver     TaskCredentialResolver
+	enrich               EnrichTrigger
+	primitiveStore       *db.PrimitiveStore
+	prov                 llm.Provider
+	model                string
+	tx                   *transcript.Store                      // raw LLM conversation persistence (nil = off)
+	window               int                                    // context window in tokens (for compaction)
+	windowFn             func() int                             // optional dynamic task-chain minimum
+	maxTurns             int                                    // max agent turns per run (0 = unlimited)
+	proxyAddr            string                                 // recording proxy for WebFetch (empty = direct)
+	proxyAuthAddr        string                                 // authenticated proxy URL (never placed in prompt/UI)
+	proxyCACert          string                                 // recording proxy's CA cert path (HTTPS verify)
+	webSearch            WebSearchOpts                          // web_search tool backend selection (off by default)
+	workDir              string                                 // shared work dir (surfaced in prompt as artifact-output target)
+	steerWork            func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
+	nonStreamingFn       func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn         func() bool                            // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn          func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	programProfile       *db.ProgramProfile
+	taskAuthBlock        string
+	visionFn             func() bool
+	hooks                harness.HookRunner    // optional task guard hooks (scope + path jail + traps + intercept)
+	attributions         func() map[string]any // Guard failure-attribution reader
+	scopeWriteGuard      bool
+	scopeInheritWrites   bool
+	crossTaskNotifyDedup bool
 }
 
 // SetAttributions wires the Guard failure-attribution reader into main-agent graph_overview.
@@ -120,6 +125,16 @@ func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.
 // SetProgramProfile injects the SRC/bounty program profile for main-agent prompts & tools.
 func (m *MainAgent) SetProgramProfile(profile *db.ProgramProfile) { m.programProfile = profile }
 
+// SetTaskAuthBlock injects a summary block of task authentication credentials (IDs/roles/status only).
+func (m *MainAgent) SetTaskAuthBlock(block string) { m.taskAuthBlock = block }
+
+// SetScopeFlags configures authorization-scope write guards and cross-task dedup toggles.
+func (m *MainAgent) SetScopeFlags(scopeGuard, scopeInheritWrites, crossTaskNotifyDedup bool) {
+	m.scopeWriteGuard = scopeGuard
+	m.scopeInheritWrites = scopeInheritWrites
+	m.crossTaskNotifyDedup = crossTaskNotifyDedup
+}
+
 // SetVision wires the dynamic resolver reporting whether the current profile supports image inputs.
 func (m *MainAgent) SetVision(fn func() bool) { m.visionFn = fn }
 
@@ -155,6 +170,13 @@ func mainAgentSystemWith(goal, dataDir, workDir string, pp ProfilePrompt) string
 	return out
 }
 
+func mainAgentSystemFor(taskID int64, goal, dataDir, workDir string, pp ProfilePrompt) string {
+	out, _ := RuntimeSystem("mainagent", mainAgentDefaultTmpl,
+		MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()}, pp,
+		MainAgentTailOptionsFor(taskID, workDir))
+	return out
+}
+
 // Chat handles one human message and returns the assistant reply. emit, if
 // non-nil, receives each execution step (thinking / tool_use / tool_result /
 // text / result) so the main-agent session shows its work — exactly like the
@@ -179,6 +201,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		tsx.AttachCRSRuntime(GetTaskCRSRuntime(taskID, m.primitiveStore))
 	}
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
+	tsx.SetScopeFlags(m.scopeWriteGuard, m.scopeInheritWrites, m.crossTaskNotifyDedup)
 	tsx.SetNotify(notify)         // 通用唤醒（无专用回调的写操作走它，debounced）
 	tsx.SetResumeTask(resume)     // set_goals 新增目标 → 把已完成/暂停的任务拉回 running
 	tsx.SetNotifyGoal(notifyGoal) // set_goals 新增目标 → 给 planner 记一条「人新增了目标：…」触发
@@ -198,9 +221,18 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetEgressProxy(proxyURL, m.proxyCACert)
 	tsx.SetVision(m.vision())
 	tsx.SetProgramProfile(m.programProfile)
+	if taskID > 0 {
+		ctx = llmguard.WithAuthorizedEngagement(ctx, llmguard.AuthorizedEngagement{
+			Authorized:   true,
+			EngagementID: fmt.Sprintf("task-%d", taskID),
+		})
+	}
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	ctx = guard.WithPathPolicy(ctx, taskPathPolicy(m.workDir, mainDir))
-	mainSys := mainAgentSystemWith(goal, m.workDir, mainDir, ProfilePromptFrom(ctx)) + ProgramProfileBlock(m.programProfile) + StealthPromptBlock(EffectiveCapabilityProfile(taskID)) + GetTaskBlackboard(taskID).RenderFailureIntelligencePrompt("")
+	mainSys := mainAgentSystemFor(taskID, goal, m.workDir, mainDir, ProfilePromptFrom(ctx)) + ProgramProfileBlock(m.programProfile) + StealthPromptBlock(EffectiveCapabilityProfile(taskID)) + GetTaskBlackboard(taskID).RenderFailureIntelligencePrompt("")
+	if m.taskAuthBlock != "" {
+		mainSys += m.taskAuthBlock
+	}
 	if m.vision() {
 		mainSys += visionGuidance
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,6 +41,15 @@ func (t *ToolSet) pythonExecEnvForHost(host string) []string {
 	var tid int64
 	if t != nil {
 		tid = t.currentTaskID()
+		extraEnv = append(extraEnv, proxyEnv(t.egressProxy, t.egressCA)...)
+	}
+	if tid > 0 {
+		extraEnv = append(extraEnv, "ARTEX_TASK_ID="+strconv.FormatInt(tid, 10))
+	}
+	if statePath := GetTaskPlaywrightProfile(tid); statePath != "" {
+		extraEnv = append(extraEnv, "ARTEX_AUTH_STORAGE_STATE="+statePath)
+	} else if envState := strings.TrimSpace(os.Getenv("ARTEX_AUTH_STORAGE_STATE")); envState != "" {
+		extraEnv = append(extraEnv, "ARTEX_AUTH_STORAGE_STATE="+envState)
 	}
 	extraEnv = append(extraEnv, opsec.IdentityChildEnvForProfile(opsec.ActiveProfileForTarget(tid, host))...)
 	extraEnv = append(extraEnv, EffectiveCapabilityEnv(tid)...)
@@ -95,8 +105,18 @@ func runPythonToolWithTimeout(ctx context.Context, workDir string, args []string
 	if resolvedDir == "" {
 		resolvedDir = os.TempDir()
 	}
+	taskID := extractTaskIDFromEnv(extraEnv)
+	var teleFile string
+	if taskID > 0 && !pythonEnvHasKey(extraEnv, "ARTEX_GUARD_TELEMETRY_FILE") {
+		if tf, terr := os.CreateTemp("", "artex_guard_telemetry_*.jsonl"); terr == nil {
+			teleFile = tf.Name()
+			_ = tf.Close()
+			defer os.Remove(teleFile)
+			extraEnv = append(append([]string(nil), extraEnv...), "ARTEX_GUARD_TELEMETRY_FILE="+teleFile)
+		}
+	}
 	timeout := ResolvePythonExecTimeout(ctx, extraEnv, baseTimeout, expectedRequests)
-	return sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+	out, err := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
 		Program:    resolvePythonBin(),
 		Args:       args,
 		WorkingDir: resolvedDir,
@@ -104,6 +124,78 @@ func runPythonToolWithTimeout(ctx context.Context, workDir string, args []string
 		Stdin:      stdin,
 		Timeout:    timeout,
 	})
+	if taskID > 0 && teleFile != "" {
+		ingestPythonGuardTelemetry(taskID, teleFile)
+	}
+	return out, err
+}
+
+func extractTaskIDFromEnv(env []string) int64 {
+	for _, entry := range env {
+		if v, ok := strings.CutPrefix(entry, "ARTEX_TASK_ID="); ok {
+			if id, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && id > 0 {
+				return id
+			}
+		}
+	}
+	return 0
+}
+
+func pythonEnvHasKey(env []string, key string) bool {
+	prefix := key + "="
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func ingestPythonGuardTelemetry(taskID int64, teleFile string) {
+	if taskID <= 0 || strings.TrimSpace(teleFile) == "" {
+		return
+	}
+	raw, err := os.ReadFile(teleFile)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var ev struct {
+			Host          string  `json:"host"`
+			URL           string  `json:"url"`
+			StatusCode    int     `json:"status_code"`
+			RetryAfterSec float64 `json:"retry_after_sec"`
+			Body          string  `json:"body"`
+			Reason        string  `json:"reason"`
+			Lockout       bool    `json:"lockout"`
+		}
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		target := strings.TrimSpace(ev.URL)
+		if target == "" {
+			target = strings.TrimSpace(ev.Host)
+		}
+		if target == "" {
+			continue
+		}
+		cls := FailWAFBlock
+		switch {
+		case ev.Lockout:
+			cls = FailAuthStale
+		case ev.StatusCode == 429 || ev.RetryAfterSec > 0:
+			cls = FailRateLimited
+		}
+		sample := ev.Body
+		if sample == "" {
+			sample = ev.Reason
+		}
+		RecordTargetGuardSignal(taskID, target, ev.StatusCode, cls, int(ev.RetryAfterSec), sample)
+	}
 }
 
 // wrapUntrustedData fences external/target/history payloads inside explicit XML-style

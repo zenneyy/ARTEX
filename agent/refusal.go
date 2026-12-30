@@ -155,13 +155,30 @@ func (g *refusalGuard) streamAttempt(
 	allowRetry bool,
 	yield func(llm.StreamEvent, error) bool,
 ) (retry bool, ok bool) {
-	const decideRunes = 160
-	var (
-		buf     []llm.StreamEvent
-		text    strings.Builder
-		decided bool
-		flushed bool
+	const (
+		decideRunes         = 160
+		rollingTailMaxRunes = 1024
 	)
+	var (
+		buf        []llm.StreamEvent
+		text       strings.Builder
+		tailBuf    string
+		decided    bool
+		flushed    bool
+		sawToolUse bool
+	)
+	appendRollingTail := func(delta string) {
+		if delta == "" {
+			return
+		}
+		tailBuf += delta
+		if utf8.RuneCountInString(tailBuf) > rollingTailMaxRunes+256 {
+			runes := []rune(tailBuf)
+			if len(runes) > rollingTailMaxRunes {
+				tailBuf = string(runes[len(runes)-rollingTailMaxRunes:])
+			}
+		}
+	}
 	flush := func() bool {
 		for _, ev := range buf {
 			if !yield(ev, nil) {
@@ -181,6 +198,28 @@ func (g *refusalGuard) streamAttempt(
 			return false, false
 		}
 		if decided {
+			// 思考增量实时透传；拒答判定只看正文。
+			if ev.Type == llm.SEThinkingDelta || ev.Type == llm.SEThinkingSignature {
+				if !yield(ev, nil) {
+					return false, false
+				}
+				continue
+			}
+			if ev.Type == llm.SEToolUseStart || ev.Type == llm.SEToolInputJSON {
+				sawToolUse = true
+			}
+			if ev.Type == llm.SETextDelta {
+				appendRollingTail(ev.Text)
+			}
+			if ev.Type == llm.SEMessageStop {
+				if allowRetry && !sawToolUse && llmguard.ClassifyRefusal(tailBuf) != llmguard.RefusalNone {
+					return true, true
+				}
+				if !yield(ev, nil) {
+					return false, false
+				}
+				return false, true
+			}
 			if !yield(ev, nil) {
 				return false, false
 			}
@@ -200,19 +239,24 @@ func (g *refusalGuard) streamAttempt(
 		case llm.SEToolUseStart, llm.SEToolInputJSON:
 			// 开始调工具说明模型已接受任务，不是拒答。
 			decided = true
+			sawToolUse = true
 		}
 		if !decided && utf8.RuneCountInString(text.String()) < decideRunes && ev.Type != llm.SEMessageStop {
 			continue
 		}
 		decided = true
-		if allowRetry && llmguard.ClassifyRefusal(text.String()) != llmguard.RefusalNone {
+		if allowRetry && !sawToolUse && llmguard.ClassifyRefusal(text.String()) != llmguard.RefusalNone {
 			return true, true
 		}
+		appendRollingTail(text.String())
 		if !flush() {
 			return false, false
 		}
 	}
-	if !decided && allowRetry && llmguard.ClassifyRefusal(text.String()) != llmguard.RefusalNone {
+	if !decided && allowRetry && !sawToolUse && llmguard.ClassifyRefusal(text.String()) != llmguard.RefusalNone {
+		return true, true
+	}
+	if decided && allowRetry && !sawToolUse && llmguard.ClassifyRefusal(tailBuf) != llmguard.RefusalNone {
 		return true, true
 	}
 	if !flushed {

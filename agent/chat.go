@@ -10,6 +10,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmguard"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -212,6 +213,14 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 
 	chatSys := chatSystemWith(agentKey, c.workDir, sessionWorkDir, ProfilePromptFrom(ctx))
 	if agentKey == "pentest" || agentKey == "retester" || agentKey == "auto" {
+		engID := strings.TrimSpace(sessionID)
+		if engID == "" {
+			engID = "chat-" + agentKey
+		}
+		ctx = llmguard.WithAuthorizedEngagement(ctx, llmguard.AuthorizedEngagement{
+			Authorized:   true,
+			EngagementID: engID,
+		})
 		chatSys += StealthPromptBlock(EffectiveCapabilityProfile(0))
 		if fi := GetTaskBlackboard(0).RenderFailureIntelligencePrompt(""); fi != "" {
 			chatSys += fi

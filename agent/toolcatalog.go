@@ -18,6 +18,8 @@ type ToolCapabilities struct {
 	RequiresApproval bool     `json:"requires_approval,omitempty"`
 	SupportsStealth  bool     `json:"supports_stealth,omitempty"`
 	PinEssential     bool     `json:"pin_essential,omitempty"`
+	LocalExec        bool     `json:"local_exec,omitempty"`
+	MutatingHostExec bool     `json:"mutating_host_exec,omitempty"`
 }
 
 // ToolSpec wraps actool.Spec with declarative ToolCapabilities while preserving
@@ -53,42 +55,51 @@ func BuildTool(spec ToolSpec) actool.CoreTool {
 }
 
 var declaredToolCapabilities = map[string]ToolCapabilities{
+	"Bash":                            {Category: "exec", Mutating: true, LocalExec: true, MutatingHostExec: true, PinEssential: true},
+	"Write":                           {Category: "fs", Mutating: true, LocalExec: true, MutatingHostExec: true, PinEssential: true},
+	"Edit":                            {Category: "fs", Mutating: true, LocalExec: true, MutatingHostExec: true, PinEssential: true},
+	"MultiEdit":                       {Category: "fs", Mutating: true, LocalExec: true, MutatingHostExec: true, PinEssential: true},
+	"NotebookEdit":                    {Category: "fs", Mutating: true, LocalExec: true, MutatingHostExec: true},
+	"job_start":                       {Category: "exec", Mutating: true, LocalExec: true, MutatingHostExec: true},
+	"save_script":                     {Category: "exec", Mutating: true, LocalExec: true, MutatingHostExec: true},
+	"run_script":                      {Category: "exec", Mutating: true, LocalExec: true, MutatingHostExec: true},
+	"cli_run_adapted":                 {Category: "exec", Mutating: true, LocalExec: true, MutatingHostExec: true, SupportsStealth: true},
 	"record_fact":                     {Category: "writeback", PinEssential: true, Mutating: true},
 	"report_finding":                  {Category: "writeback", PinEssential: true, Mutating: true},
 	"insert_assets":                   {Category: "writeback", PinEssential: true, Mutating: true},
 	"save_evidence":                   {Category: "writeback", PinEssential: true, Mutating: true},
 	"list_assets":                     {Category: "recon", ReadOnly: true},
-	"list_facts":                      {Category: "writeback", ReadOnly: true, PinEssential: true},
+	"list_facts":                      {Category: "writeback", ReadOnly: true},
 	"list_findings":                   {Category: "writeback", ReadOnly: true, PinEssential: true},
 	"node_detail":                     {Category: "orchestration", ReadOnly: true, PinEssential: true},
 	"graph_overview":                  {Category: "orchestration", ReadOnly: true, PinEssential: true},
 	"http_request":                    {Category: "web", Surfaces: []string{"web", "api"}, SupportsStealth: true, PinEssential: true},
-	"http_probe":                      {Category: "recon", Surfaces: []string{"web", "api"}, ReadOnly: true, SupportsStealth: true, PinEssential: true},
-	"session_login":                   {Category: "auth", Surfaces: []string{"web", "api"}, Mutating: true, SupportsStealth: true, PinEssential: true},
-	"diff_responses":                  {Category: "web", Surfaces: []string{"web", "api"}, ReadOnly: true, PinEssential: true},
+	"http_probe":                      {Category: "recon", Surfaces: []string{"web", "api"}, ReadOnly: true, SupportsStealth: true},
+	"session_login":                   {Category: "auth", Surfaces: []string{"web", "api"}, Mutating: true, SupportsStealth: true},
+	"diff_responses":                  {Category: "web", Surfaces: []string{"web", "api"}, ReadOnly: true},
 	"validate_finding":                {Category: "exploit", Surfaces: []string{"web", "api"}, SupportsStealth: true},
-	"forge_verify_chain_pov":          {Category: "chain", Surfaces: []string{"web", "api", "cloud", "mobile"}, Mutating: true, PinEssential: true},
-	"bypass_probe_oracle":             {Category: "bypass", Surfaces: []string{"web", "api"}, SupportsStealth: true, PinEssential: true},
-	"payload_craft_adaptive":          {Category: "bypass", Surfaces: []string{"web", "api", "cloud", "mobile"}, ReadOnly: true, PinEssential: true},
-	"payload_transform_pipeline":      {Category: "bypass", Surfaces: []string{"web", "api"}, ReadOnly: true, PinEssential: true},
-	"bypass_record_winning":           {Category: "bypass", Mutating: true, PinEssential: true},
-	"web_rscan":                       {Category: "web", Surfaces: []string{"web"}, SupportsStealth: true, PinEssential: true},
-	"web_crawl_spa":                   {Category: "recon", Surfaces: []string{"web"}, ReadOnly: true, SupportsStealth: true, PinEssential: true},
-	"web_test_auth_matrix":            {Category: "auth", Surfaces: []string{"web", "api"}, SupportsStealth: true, PinEssential: true},
-	"web_test_race_condition":         {Category: "exploit", Surfaces: []string{"web", "api"}, Mutating: true, Destructive: true, PinEssential: true},
+	"forge_verify_chain_pov":          {Category: "chain", Surfaces: []string{"web", "api", "cloud", "mobile"}, Mutating: true},
+	"bypass_probe_oracle":             {Category: "bypass", Surfaces: []string{"web", "api"}, SupportsStealth: true},
+	"payload_craft_adaptive":          {Category: "bypass", Surfaces: []string{"web", "api", "cloud", "mobile"}, ReadOnly: true},
+	"payload_transform_pipeline":      {Category: "bypass", Surfaces: []string{"web", "api"}, ReadOnly: true},
+	"bypass_record_winning":           {Category: "bypass", Mutating: true},
+	"web_rscan":                       {Category: "web", Surfaces: []string{"web"}, SupportsStealth: true},
+	"web_crawl_spa":                   {Category: "recon", Surfaces: []string{"web"}, ReadOnly: true, SupportsStealth: true},
+	"web_test_auth_matrix":            {Category: "auth", Surfaces: []string{"web", "api"}, SupportsStealth: true},
+	"web_test_race_condition":         {Category: "exploit", Surfaces: []string{"web", "api"}, Mutating: true, Destructive: true},
 	"web_pivot_cloud_ssrf":            {Category: "cloud", Surfaces: []string{"web", "cloud"}, SupportsStealth: true},
 	"cloud_audit_surface":             {Category: "cloud", Surfaces: []string{"cloud"}, ReadOnly: true},
 	"k8s_surface_audit":               {Category: "cloud", Surfaces: []string{"k8s", "cloud"}},
-	"mobile_apk_audit":                {Category: "mobile", Surfaces: []string{"mobile"}, ReadOnly: true},
-	"mobile_frida_hook":               {Category: "mobile", Surfaces: []string{"mobile"}, Mutating: true},
-	"mobile_dynamic_crawl_and_fuzz":   {Category: "mobile", Surfaces: []string{"mobile"}, Mutating: true},
-	"ext_browser_matrix":              {Category: "extension", Surfaces: []string{"extension"}, ReadOnly: true, PinEssential: true},
-	"ext_acquire_and_audit":           {Category: "extension", Surfaces: []string{"extension"}, ReadOnly: true, PinEssential: true},
-	"ext_dynamic_probe":               {Category: "extension", Surfaces: []string{"extension"}, Mutating: true, PinEssential: true},
-	"ext_craft_ipc_fuzz":              {Category: "extension", Surfaces: []string{"extension"}, Mutating: true, PinEssential: true},
+	"mobile_apk_audit":                {Category: "mobile", Surfaces: []string{"mobile"}, ReadOnly: true, LocalExec: true},
+	"mobile_frida_hook":               {Category: "mobile", Surfaces: []string{"mobile"}, Mutating: true, LocalExec: true, MutatingHostExec: true},
+	"mobile_dynamic_crawl_and_fuzz":   {Category: "mobile", Surfaces: []string{"mobile"}, Mutating: true, LocalExec: true, MutatingHostExec: true},
+	"ext_browser_matrix":              {Category: "extension", Surfaces: []string{"extension"}, ReadOnly: true, LocalExec: true},
+	"ext_acquire_and_audit":           {Category: "extension", Surfaces: []string{"extension"}, ReadOnly: true, LocalExec: true},
+	"ext_dynamic_probe":               {Category: "extension", Surfaces: []string{"extension"}, Mutating: true, LocalExec: true, MutatingHostExec: true},
+	"ext_craft_ipc_fuzz":              {Category: "extension", Surfaces: []string{"extension"}, Mutating: true, LocalExec: true, MutatingHostExec: true},
 	"request_human_browser_clearance": {Category: "orchestration", RequiresApproval: true, PinEssential: true},
-	"post_exploit_handoff":            {Category: "chain", Surfaces: []string{"web", "api", "cloud", "host"}, Mutating: true, Destructive: true, PinEssential: true},
-	"fuzz_param":                      {Category: "fuzz", Surfaces: []string{"web", "api"}, SupportsStealth: true, PinEssential: true},
+	"post_exploit_handoff":            {Category: "chain", Surfaces: []string{"web", "api", "cloud", "host"}, Mutating: true, Destructive: true},
+	"fuzz_param":                      {Category: "fuzz", Surfaces: []string{"web", "api"}, SupportsStealth: true},
 }
 
 // LookupToolCapabilities resolves declarative capabilities for a tool key.
@@ -125,17 +136,38 @@ func LookupToolCapabilities(key string) (ToolCapabilities, bool) {
 		c.Category = "static"
 		c.Surfaces = []string{"binary", "code"}
 		c.ReadOnly = true
-	case strings.HasPrefix(key, "fuzz_") || strings.HasPrefix(key, "java_"):
+		if strings.HasPrefix(key, "cpg_") || key == "sast_scan" || key == "taint_spec" {
+			c.LocalExec = true
+		}
+	case strings.HasPrefix(key, "fuzz_") || strings.HasPrefix(key, "java_") || strings.HasPrefix(key, "build_"):
 		c.Category = "fuzz"
 		c.Surfaces = []string{"binary"}
 		c.Mutating = true
+		c.LocalExec = true
+		c.MutatingHostExec = true
 	case strings.HasPrefix(key, "forge_") || strings.HasPrefix(key, "debugger_") || strings.HasPrefix(key, "sandbox_"):
 		c.Category = "exploit"
 		c.Surfaces = []string{"binary"}
+		c.LocalExec = true
+		if strings.HasPrefix(key, "sandbox_") || strings.HasPrefix(key, "forge_") {
+			c.MutatingHostExec = true
+		}
 	case strings.HasPrefix(key, "vfs_") || strings.HasPrefix(key, "remediation_"):
 		c.Category = "remediation"
 		c.Surfaces = []string{"code"}
 		c.Mutating = true
+		c.LocalExec = true
+		c.MutatingHostExec = true
+	case strings.HasPrefix(key, "hexstrike_"):
+		c.Category = "exec"
+		c.Mutating = true
+		c.LocalExec = true
+		c.MutatingHostExec = true
+	case strings.HasPrefix(key, "shell_"):
+		c.Category = "exec"
+		c.Mutating = true
+		c.LocalExec = true
+		c.MutatingHostExec = true
 	case strings.HasPrefix(key, "c2_") || strings.HasPrefix(key, "listener_"):
 		c.Category = "chain"
 		c.Surfaces = []string{"host", "network"}
@@ -144,9 +176,12 @@ func LookupToolCapabilities(key string) (ToolCapabilities, bool) {
 	case strings.HasPrefix(key, "mobile_"):
 		c.Category = "mobile"
 		c.Surfaces = []string{"mobile"}
+		c.LocalExec = true
+		c.MutatingHostExec = true
 	case strings.HasPrefix(key, "ext_"):
 		c.Category = "extension"
 		c.Surfaces = []string{"extension"}
+		c.LocalExec = true
 	case strings.HasPrefix(key, "patch_"):
 		c.Category = "patch"
 		c.Surfaces = []string{"code", "api", "web"}
@@ -159,7 +194,7 @@ func LookupToolCapabilities(key string) (ToolCapabilities, bool) {
 	if essentialToolNames[key] {
 		c.PinEssential = true
 	}
-	has := c.Category != "" || len(c.Surfaces) > 0 || c.ReadOnly || c.Mutating || c.Destructive || c.PinEssential
+	has := c.Category != "" || len(c.Surfaces) > 0 || c.ReadOnly || c.Mutating || c.Destructive || c.PinEssential || c.LocalExec || c.MutatingHostExec
 	return c, has
 }
 
@@ -219,8 +254,12 @@ func (t *ToolSet) PentestTools() []actool.CoreTool {
 		t.businessInvariantFuzz(), t.llmAppAudit(), t.infraMiddlewareAudit(), t.paymentSecurityAudit(), t.smartContractAudit(),
 		t.cliRunAdapted(), t.cliIngestScanOutput(), t.repoMap(), t.sastScan(), t.codeTrace(), t.patchVariants(), t.cpgScanTaintPaths(), t.cpgExtractSemanticSlice(),
 		t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(),
+		t.payloadList(), t.payloadGenerate(), t.payloadScan(),
 		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 		t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
+		t.listenerStart(), t.listenerStop(), t.listenerSessions(),
+		t.c2ListenerCreate(), t.c2ListenerStart(), t.c2ListenerStop(), t.c2Payload(),
+		t.c2Sessions(), t.c2SessionApprove(), t.c2Task(), t.c2Tasks(), t.c2TaskApprove(), t.c2TaskCancel(), t.c2Events(),
 		t.extBrowserMatrix(), t.extAcquireAndAudit(), t.extDynamicProbe(), t.extCraftIPCFuzz(),
 		t.requestHumanBrowserClearance(),
 		t.jobStart(), t.jobStatus(), t.jobOutput(), t.jobStop(),
@@ -236,6 +275,7 @@ func (t *ToolSet) RetesterTools() []actool.CoreTool {
 		t.webRscan(), t.webCrawlSPA(), t.webTestAuthMatrix(), t.webTestRaceCondition(), t.webAuditJWT(), t.webAuditProtocol(), t.webPivotCloudSSRF(), t.jsAudit(),
 		t.webBurpSendRepeater(), t.webBurpDecodeEncode(), t.webBurpVerifyIssue(), t.webBurpAuditJWT(), t.webBurpAuditGraphQLWS(), t.oastToken(), t.oastPoll(),
 		t.cloudAuditSurface(), t.k8sSurfaceAudit(), t.mobileAPKAudit(), t.mobileFridaHook(), t.mobileDeviceManage(), t.mobileDynamicCrawlAndFuzz(),
+		t.payloadList(), t.payloadGenerate(), t.payloadScan(),
 		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 		t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
 		t.extBrowserMatrix(), t.extAcquireAndAudit(), t.extDynamicProbe(), t.extCraftIPCFuzz(),

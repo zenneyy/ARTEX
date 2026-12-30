@@ -34,6 +34,10 @@ _BLOCK_MARKER_RE = re.compile(
     r"access\s+denied.*akamai|request\s+blocked|bot\s+detection|"
     r"verify\s+you\s+are\s+human|too\s+many\s+requests|rate[\s_-]*limit(?:ed|ing)?\s+exceeded)"
 )
+_LOCKOUT_MARKER_RE = re.compile(
+    r"(?i)(?:account.{0,12}(?:locked|suspended|disabled)|locked\s+out|"
+    r"too\s+many\s+(?:failed\s+)?(?:login\s+)?attempts|exceeded\s+maximum\s+login)"
+)
 _BLOCK_HEADER_KEYS = ("cf-mitigated", "x-amzn-waf-action", "x-sucuri-block", "x-datadome", "x-waf-event")
 
 
@@ -184,8 +188,31 @@ def stealth_config(env: dict[str, str] | None = None) -> dict:
 
 _TARGET_GUARD_LOCK = threading.Lock()
 _TARGET_GUARD_STATE: dict[str, dict] = {}
+_GUARD_TELEMETRY_EVENTS: list[dict] = []
 _HOST_RATE_LOCK = threading.Lock()
 _HOST_RATE_BUCKETS: dict[str, float] = {}
+
+
+def get_guard_telemetry_events() -> list[dict]:
+    with _TARGET_GUARD_LOCK:
+        return list(_GUARD_TELEMETRY_EVENTS)
+
+
+def clear_guard_telemetry_events() -> None:
+    with _TARGET_GUARD_LOCK:
+        _GUARD_TELEMETRY_EVENTS.clear()
+
+
+def _emit_guard_telemetry(event: dict, env: dict[str, str] | None = None) -> None:
+    snap = os.environ if env is None else env
+    tele_path = (snap.get("ARTEX_GUARD_TELEMETRY_FILE") or "").strip()
+    if not tele_path:
+        return
+    try:
+        with open(tele_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
 def _extract_host_key(raw_url_or_host: str) -> str:
@@ -275,32 +302,52 @@ def record_target_guard_signal(
     env: dict[str, str] | None = None,
 ) -> None:
     cfg = stealth_config(env)
-    if not cfg["ban_guard"]:
-        return
+    is_lockout = bool(body) and bool(_LOCKOUT_MARKER_RE.search(body))
+    has_block_hdr = _has_block_headers(headers)
+    has_block_body = bool(body) and bool(_BLOCK_MARKER_RE.search(body))
     is_block = (
-        status_code == 429
+        status_code in (423, 429)
         or retry_after_sec > 0
-        or _has_block_headers(headers)
-        or (bool(body) and bool(_BLOCK_MARKER_RE.search(body)))
+        or has_block_hdr
+        or has_block_body
+        or is_lockout
         or (ban_on_403 and status_code in (403, 406, 503))
+        or (status_code == 403 and (has_block_hdr or has_block_body or is_lockout))
     )
     if not is_block:
         return
     host = _extract_host_key(raw_url_or_host)
     if not host:
         return
+    reason = "lockout" if is_lockout else ("rate_limit" if status_code == 429 or retry_after_sec > 0 else "waf_or_block")
+    tele_ev = {
+        "event": "target_guard_signal",
+        "host": host,
+        "url": str(raw_url_or_host or ""),
+        "status_code": int(status_code or 0),
+        "retry_after_sec": float(retry_after_sec or 0.0),
+        "lockout": is_lockout,
+        "reason": reason,
+        "body": (body or "")[:240],
+        "ts": time.time(),
+    }
     now = time.monotonic()
     with _TARGET_GUARD_LOCK:
-        st = _TARGET_GUARD_STATE.setdefault(host, {"last_ts": 0.0, "aimd_rps": 0.0, "pause_until": 0.0, "signals": 0})
-        st["signals"] = st.get("signals", 0) + 1
-        cur_rps = st.get("aimd_rps", 0.0)
-        new_rps = max(cfg["aimd_min_rps"], (cur_rps / 2.0) if cur_rps > 0 else max(cfg["aimd_min_rps"], 2.0))
-        st["aimd_rps"] = new_rps
-        if status_code == 429 or retry_after_sec > 0 or st["signals"] >= 3:
-            pause = float(retry_after_sec) if retry_after_sec > 0 else float(min(cfg["pause_sec"], 5))
-            if st["signals"] >= 5:
-                pause = float(cfg["pause_sec"])
-            st["pause_until"] = max(st.get("pause_until", 0.0), now + min(pause, 30.0))
+        _GUARD_TELEMETRY_EVENTS.append(tele_ev)
+        if len(_GUARD_TELEMETRY_EVENTS) > 256:
+            del _GUARD_TELEMETRY_EVENTS[:-256]
+        if cfg["ban_guard"]:
+            st = _TARGET_GUARD_STATE.setdefault(host, {"last_ts": 0.0, "aimd_rps": 0.0, "pause_until": 0.0, "signals": 0})
+            st["signals"] = st.get("signals", 0) + 1
+            cur_rps = st.get("aimd_rps", 0.0)
+            new_rps = max(cfg["aimd_min_rps"], (cur_rps / 2.0) if cur_rps > 0 else max(cfg["aimd_min_rps"], 2.0))
+            st["aimd_rps"] = new_rps
+            if status_code in (423, 429) or retry_after_sec > 0 or is_lockout or st["signals"] >= 3:
+                pause = float(retry_after_sec) if retry_after_sec > 0 else float(min(cfg["pause_sec"], 5))
+                if is_lockout or st["signals"] >= 5:
+                    pause = float(cfg["pause_sec"])
+                st["pause_until"] = max(st.get("pause_until", 0.0), now + min(pause, 30.0))
+    _emit_guard_telemetry(tele_ev, env)
 
 
 def record_target_guard_success(raw_url_or_host: str) -> None:

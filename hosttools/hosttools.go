@@ -435,6 +435,38 @@ python3 -m pip install $PIP_BREAK "git+https://github.com/Pennyw0rth/NetExec.git
 	// pwntools：漏洞利用脚本框架（agent 写 exploit 时用）。
 	{Name: "pwntools", Bin: "pwn", Purpose: "漏洞利用脚本框架(写 exploit 用)", Kind: KindPip, Category: CatExploit, Pip: "pwntools"},
 
+	// ── CRS 二进制/符号执行/AST/无头浏览器工具链（与 hostFixSystem 对齐） ──
+	{Name: "clang", Purpose: "C/C++ 插桩与 libFuzzer 编译", Kind: KindApt, Category: CatCode, Apt: "clang", Dnf: "clang"},
+	{Name: "lld", Purpose: "LLVM 高速链接器", Kind: KindApt, Category: CatCode, Apt: "lld", Dnf: "lld"},
+	{Name: "gdb", Purpose: "Linux 二进制崩溃调试", Kind: KindApt, Category: CatExploit, Apt: "gdb", Dnf: "gdb"},
+	{Name: "lldb", Purpose: "LLVM 崩溃寄存器调试", Kind: KindApt, Category: CatExploit, Apt: "lldb", Dnf: "lldb"},
+	{Name: "radare2", Purpose: "二进制逆向反汇编(r2)", Kind: KindApt, Category: CatExploit, Apt: "radare2", Dnf: "radare2"},
+	{Name: "checksec", Purpose: "二进制保护机制检查", Kind: KindApt, Category: CatExploit, Apt: "checksec", Dnf: "checksec"},
+	{Name: "binwalk", Purpose: "固件与文件结构提取", Kind: KindApt, Category: CatExploit, Apt: "binwalk", Dnf: "binwalk"},
+	{Name: "z3-solver", Purpose: "SMT 约束求解库", Kind: KindPip, Category: CatExploit, PipLibrary: true, Pip: "z3-solver", Detect: "python:z3"},
+	{Name: "angr", Purpose: "二进制符号执行引擎", Kind: KindPip, Category: CatExploit, PipLibrary: true, Pip: "angr", Detect: "python:angr"},
+	{Name: "networkx", Purpose: "CPG 图拓扑分析库", Kind: KindPip, Category: CatCode, PipLibrary: true, Pip: "networkx", Detect: "python:networkx"},
+	{Name: "tree-sitter", Purpose: "多语言 AST 语法解析库", Kind: KindPip, Category: CatCode, PipLibrary: true, Pip: "tree-sitter", Detect: "python:tree_sitter"},
+	{Name: "playwright", Purpose: "无头浏览器动态爬虫/登录", Kind: KindScript, Category: CatWeb, Detect: "python:playwright",
+		Script: `set -e
+PIP_BREAK=""
+if python3 -m pip install --help 2>/dev/null | grep -q -- --break-system-packages; then PIP_BREAK="--break-system-packages"; fi
+python3 -m pip install $PIP_BREAK playwright
+python3 -m playwright install chromium
+`},
+	{Name: "jazzer", Purpose: "JVM/Java 覆盖引导模糊器", Kind: KindScript, Category: CatExploit,
+		Detect: "any:path:/usr/local/bin/jazzer,path:/opt/jazzer/jazzer",
+		Script: `set -e
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+TAG=$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 https://api.github.com/repos/CodeIntelligenceTesting/jazzer/releases/latest | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$TAG" ] || { echo "jazzer: failed to resolve latest tag" >&2; exit 1; }
+curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -o "$TMPD/jazzer.tar.gz" "https://github.com/CodeIntelligenceTesting/jazzer/releases/download/${TAG}/jazzer-linux.tar.gz"
+rm -rf /opt/jazzer && mkdir -p /opt/jazzer && tar -xzf "$TMPD/jazzer.tar.gz" -C /opt/jazzer
+ln -sf /opt/jazzer/jazzer /usr/local/bin/jazzer
+`},
+	{Name: "mitmproxy", Purpose: "HTTPS 拦截与流量重放代理", Kind: KindPip, Category: CatWeb, Pip: "mitmproxy"},
+
 	// ── 中间件协议专项 (2026-10-22 调研新增) ──────────────────────────
 	//
 	// 依据：近 30 天 NVD 上 CVSS≥9.0 的高危漏洞，中间件占比很大

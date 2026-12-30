@@ -9,11 +9,37 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+var (
+	taskScopeMutateMu  sync.RWMutex
+	OnTaskScopeChanged func(taskID int64)
+)
+
+// SetOnTaskScopeChanged registers a callback invoked whenever task_scope is updated dynamically
+// (via add_task_scope or insert_assets auto-scope) so server-side Guard.ScopeEngine stays synchronized.
+func SetOnTaskScopeChanged(fn func(taskID int64)) {
+	taskScopeMutateMu.Lock()
+	OnTaskScopeChanged = fn
+	taskScopeMutateMu.Unlock()
+}
+
+func notifyTaskScopeChanged(taskID int64) {
+	if taskID <= 0 {
+		return
+	}
+	taskScopeMutateMu.RLock()
+	cb := OnTaskScopeChanged
+	taskScopeMutateMu.RUnlock()
+	if cb != nil {
+		cb(taskID)
+	}
+}
 
 // assetInterceptCandidates 提取一条待插入资产输入项的 域名/IP/URL 候选串，用于资产拦截匹配。
 // URL 的 host 会拆出归类，使「只带 URL」的服务/端点资产也能被 域名/IP 规则命中。
@@ -385,7 +411,9 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					if svcIP == "" {
 						svcIP = item.IP
 					}
-					_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP)
+					if scopeErr := t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP); scopeErr == nil && taskID > 0 {
+						notifyTaskScopeChanged(taskID)
+					}
 				}
 				// Trigger async background enrichment strictly within task scope when enrich engine is wired.
 				if t.enrich != nil && id > 0 {
@@ -539,6 +567,9 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 					continue
 				}
 				added = append(added, map[string]any{"kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value, "company_id": ts.CompanyID})
+			}
+			if len(added) > 0 {
+				notifyTaskScopeChanged(t.taskID)
 			}
 			out := map[string]any{"added": added}
 			if len(errs) > 0 {

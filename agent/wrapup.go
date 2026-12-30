@@ -172,13 +172,22 @@ func init() {
 		"web_crawl_spa", "web_crawl_state_graph", "web_pivot_cloud_ssrf",
 		"web_test_auth_matrix", "web_test_race_condition", "web_rscan",
 		"js_audit", "miniapp_unpack", "miniapp_audit",
-		"dns_enum", "vhost_probe", "service_fingerprint", "scan_with_nuclei",
+		"dns_enum", "vhost_probe", "service_fingerprint", "scan_with_nuclei", "fuzz_param",
 		"c2_listener_create", "c2_listener_start", "c2_listener_stop", "c2_payload",
 		"c2_session_approve", "c2_task", "c2_task_approve", "c2_task_cancel",
 		"c2_sessions", "c2_tasks", "c2_events",
 		"target_version_recon", "patch_execute_loop",
 	} {
 		settlementDisabledSet[name] = true
+	}
+	// Preserve surgical single-shot proof confirmation tools during settlement wrap-up.
+	for _, allowed := range []string{
+		"validate_finding",
+		"forge_verify_chain_pov",
+		"diff_responses",
+		"post_exploit_handoff",
+	} {
+		delete(settlementDisabledSet, allowed)
 	}
 	settlementDisabledSlice = make([]string, 0, len(settlementDisabledSet))
 	for name := range settlementDisabledSet {

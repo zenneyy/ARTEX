@@ -1974,7 +1974,7 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
 				return actool.Errorf("evidence_id 必须是本任务或直接关联任务的事实/漏洞节点"), nil
 			}
-			if msg := capabilityEvidenceError(goalNode, evidenceNode); msg != "" {
+			if msg := capabilityEvidenceErrorForTask(t.ts, t.as, t.taskID, goalNode, evidenceNode); msg != "" {
 				return actool.Errorf(msg), nil
 			}
 			_ = t.ts.Link(ev, db.RelProves, goal)

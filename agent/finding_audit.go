@@ -109,9 +109,13 @@ func hasConcreteProofSignal(evidence, summary string, refs []db.TrafficRef) bool
 		strings.Contains(comb, "302 found") || strings.Contains(comb, "401 unauthorized") ||
 		strings.Contains(comb, "403 forbidden") || strings.Contains(comb, "500 internal")
 	if hasHTTP && (strings.Contains(comb, "\"email\"") || strings.Contains(comb, "\"token\"") || strings.Contains(comb, "\"secret\"") ||
-		strings.Contains(comb, "\"password\"") || strings.Contains(comb, "admin") || strings.Contains(comb, "victim") ||
+		strings.Contains(comb, "\"password\"") || strings.Contains(comb, "secret") || strings.Contains(comb, "admin") || strings.Contains(comb, "victim") ||
 		strings.Contains(comb, "besitzerid") || strings.Contains(comb, "location:") ||
 		strings.Contains(comb, "diff:") || strings.Contains(comb, "baseline") ||
+		strings.Contains(comb, "\"diff\"") || strings.Contains(comb, "\"proof\"") || strings.Contains(comb, "\"changed_keys\"") ||
+		strings.Contains(comb, "openid") || strings.Contains(comb, "session_key") || strings.Contains(comb, "jwt") ||
+		strings.Contains(comb, "身份证") || strings.Contains(comb, "手机号") || strings.Contains(comb, "银行卡") ||
+		strings.Contains(comb, "save_evidence") || strings.Contains(comb, "artifact_id") ||
 		strings.Contains(comb, "exfiltrat") || strings.Contains(comb, "leaked") ||
 		strings.Contains(comb, "modified") || strings.Contains(comb, "deleted") ||
 		strings.Contains(comb, "traceback") || strings.Contains(comb, "exception")) {
@@ -121,7 +125,7 @@ func hasConcreteProofSignal(evidence, summary string, refs []db.TrafficRef) bool
 }
 
 var (
-	reStructuredDiffProof  = regexp.MustCompile(`(?i)(?:(?:"baseline"|baseline\s*[:=]).*(?:"proof"|"diff"|probe|variant|unauth|victim|status|diff:|vs\b)|(?:"diff"|diff)\s*[:=].*(?:200|201|204|302|401|403|500|bytes|len))`)
+	reStructuredDiffProof  = regexp.MustCompile(`(?i)(?:(?:"(?:baseline|baseline_status)"|baseline\s*[:=]).*(?:"(?:proof|proof_status|diff|status_diff|body_diff|changed_keys)"|probe|variant|unauth|victim|status|diff:|vs\b)|(?:"(?:diff|status_diff|body_diff|response_diff|changed_keys)"|diff)\s*[:=].*(?:200|201|204|302|401|403|500|bytes|len|\[|\{))`)
 	reStructuredTimeSignal = regexp.MustCompile(`(?i)\b(?:elapsed|latency|delay|duration|response[ _-]?time|timing|pg_sleep|sleep|waitfor\s+delay|benchmark)\b`)
 	reStructuredTimeUnit   = regexp.MustCompile(`(?i)\b\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds)\b`)
 	reNumericStateNoun     = regexp.MustCompile(`(?i)\b(?:balance|credits?|amount|quantity|stock|inventory|quota|counter|race|concurrent)\b`)
@@ -268,8 +272,8 @@ func evaluateProofConsistency(c findingAuditCandidate, taxRes *db.TaxonomyResolu
 		!strings.Contains(claimText, "view non-sensitive information")
 	if isSensitiveDataClaim {
 		hasNonSensitiveMeta := regexp.MustCompile(`(?i)\b(?:user_name|user_orgs|user_team|user_trained_status|user_is_student|display_name|avatar|bio)\b`).MatchString(evText)
-		hasSensitivePIIOrWrite := regexp.MustCompile(`(?i)\b(?:email|e-mail|phone|mobile|address|ssn|passport|birth|dob|iban|credit_card|card_number|invoice|payment|balance|salary|medical|password|passwd|secret|token|api_key|accesskey|private_key|private_message|admin|modify|updated|deleted|written|write|overwrite|union\s+select|root:x:0:0|uid=0)\b`).MatchString(evText) ||
-			strings.Contains(evLow, "not public") || strings.Contains(evLow, "非公开") || strings.Contains(evLow, "private") || strings.Contains(evLow, "身份证") || strings.Contains(evLow, "手机号")
+		hasSensitivePIIOrWrite := regexp.MustCompile(`(?i)\b(?:email|e-mail|phone|mobile|address|ssn|passport|birth|dob|iban|credit_card|card_number|invoice|payment|balance|salary|medical|password|passwd|secret|token|api_key|accesskey|private_key|private_message|openid|session_key|jwt|admin|modify|updated|deleted|written|write|overwrite|union\s+select|root:x:0:0|uid=0)\b`).MatchString(evText) ||
+			strings.Contains(evLow, "not public") || strings.Contains(evLow, "非公开") || strings.Contains(evLow, "private") || strings.Contains(evLow, "身份证") || strings.Contains(evLow, "手机号") || strings.Contains(evLow, "银行卡")
 		if hasNonSensitiveMeta && !hasSensitivePIIOrWrite && !hasProofRoleTrafficRef(c.TrafficRefs) {
 			return "needs_verification", false,
 				"证据仅展示普通用户元数据（如用户名/组织/团队/培训或学生标记），未证明包含私密 PII（邮箱/手机/地址/凭据/财务）或非公开状态对比，不得高估为 Sensitive Information (P3/Medium+)",

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -313,6 +314,58 @@ func TestWave2B_CLIArgsIngestUploadBridgeAndIsolation(t *testing.T) {
 		isoRes, _ := tsOther.listenerStop().Call(ctx, json.RawMessage(`{"name":"task101-iso"}`), nil)
 		if !strings.Contains(isoRes.Flatten(), "其他任务") {
 			t.Fatalf("expected cross-task listener_stop block, got: %s", isoRes.Flatten())
+		}
+	}
+}
+
+func TestSanitizeCLIExtraArgsForTool_PerToolSafeFlags(t *testing.T) {
+	runDir := t.TempDir()
+	localTpl := filepath.Join(runDir, "custom.yaml")
+	if err := os.WriteFile(localTpl, []byte("id: test\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := guard.WithPathPolicy(context.Background(), guard.DefaultTaskPathPolicy(runDir, runDir, "", "", ""))
+
+	// Valid per-tool flags must be accepted.
+	validCases := []struct {
+		tool string
+		args []string
+	}{
+		{"ffuf", []string{"-w", "/opt/SecLists/Discovery/Web-Content/common.txt", "-t", "20", "-mc", "200,302"}},
+		{"subfinder", []string{"-t", "25", "-all", "-silent"}},
+		{"gobuster", []string{"-t", "15", "-w", "/usr/share/wordlists/dirb/common.txt"}},
+		{"sqlmap", []string{"--risk=3", "--level=5", "--tamper=space2comment,between", "--threads=4"}},
+		{"nuclei", []string{"-t", "http/cves/2024/CVE-2024-0001.yaml", "-severity", "critical,high,low,info"}},
+		{"nuclei", []string{"-t", localTpl}},
+	}
+	for _, tc := range validCases {
+		got, err := sanitizeCLIExtraArgsForTool(ctx, tc.tool, runDir, tc.args)
+		if err != nil {
+			t.Fatalf("sanitizeCLIExtraArgsForTool(%s, %v) unexpected error: %v", tc.tool, tc.args, err)
+		}
+		if len(got) != len(tc.args) {
+			t.Fatalf("sanitizeCLIExtraArgsForTool(%s) len=%d want=%d", tc.tool, len(got), len(tc.args))
+		}
+	}
+
+	// Dangerous flags, traversal, out-of-bounds paths, and metacharacters must still be rejected.
+	invalidCases := []struct {
+		tool string
+		args []string
+	}{
+		{"ffuf", []string{"-w", "/etc/passwd"}},
+		{"ffuf", []string{"-w", "../secret.txt"}},
+		{"nuclei", []string{"-t", "/etc/passwd"}},
+		{"nuclei", []string{"-t", "../../etc/shadow"}},
+		{"sqlmap", []string{"--tamper=../../evil"}},
+		{"sqlmap", []string{"--risk=9"}},
+		{"sqlmap", []string{"--os-shell"}},
+		{"subfinder", []string{"-t", "20;id"}},
+		{"gobuster", []string{"-t", "9999"}},
+	}
+	for _, tc := range invalidCases {
+		if _, err := sanitizeCLIExtraArgsForTool(ctx, tc.tool, runDir, tc.args); err == nil {
+			t.Fatalf("expected sanitizeCLIExtraArgsForTool(%s, %v) to reject unsafe args", tc.tool, tc.args)
 		}
 	}
 }

@@ -32,6 +32,8 @@ var (
 	reSignedMechanicalMarker = regexp.MustCompile(`(?i)\b(?:validate|povverify|pov|burpverify|burp|apifuzz|fuzz):[a-z0-9_.:-]+:[a-f0-9]{12}:(?:pass|confirmed|verified)\b`)
 	reDebuggerCrashProof     = regexp.MustCompile(`(?i)\b(?:gdb|lldb)\b[^\n]{0,160}\b(?:sigsegv|sigabrt|backtrace|0x[0-9a-f]{4,}|rip=|rsp=|pc=)\b`)
 	reWeb3RevertProof        = regexp.MustCompile(`(?i)\b(?:forge\s+test|cast\s+call|tx_hash)\b|\brevert\b[^\n]{0,80}\b(?:0x|forge|cast|trace)\b`)
+	reSaveEvidenceProof      = regexp.MustCompile(`(?i)(?:save_evidence[^\n]{0,120}(?:artifact_id|sha256|/evidence/|evidence_id)|artifact_id\s*[:=]\s*["']?[a-z0-9_-]+|evidence_id\s*[:=]\s*["']?[a-z0-9_-]+|/evidence/[a-z0-9_.-]+)`)
+	reJSONDiffProof          = regexp.MustCompile(`(?i)(?:"(?:baseline|proof|diff|baseline_status|proof_status|status_diff|body_diff|response_diff|changed_keys)"\s*:\s*.*"(?:baseline|proof|diff|baseline_status|proof_status|status_diff|body_diff|response_diff|changed_keys)"\s*:)`)
 )
 
 func hasMechanicalVerificationForTask(taskID int64, evidence string) bool {
@@ -52,7 +54,8 @@ func hasMechanicalVerification(evidence string) bool {
 
 func hasMechanicalVerificationBody(evidence string) bool {
 	lower := strings.ToLower(evidence)
-	if reDebuggerCrashProof.MatchString(evidence) || reWeb3RevertProof.MatchString(evidence) {
+	if reDebuggerCrashProof.MatchString(evidence) || reWeb3RevertProof.MatchString(evidence) ||
+		reSaveEvidenceProof.MatchString(evidence) || reJSONDiffProof.MatchString(evidence) {
 		return true
 	}
 	strongSignals := []string{
@@ -87,10 +90,13 @@ func hasMechanicalVerificationBody(evidence string) bool {
 	if hasHTTPWire {
 		corroborators := []string{
 			"baseline", "diff:", "differential", "unauthorized", "bypass",
+			"\"diff\"", "\"baseline\"", "\"proof\"", "\"changed_keys\"", "\"status_diff\"", "\"body_diff\"",
 			"set-cookie:", "access-control-allow-credentials", "x-artex",
 			"root:x:0:0", "ami-", "instance-id", "location:", "302 ", "301 ",
 			"sql syntax", "psql:", "sqlite", "email", "password", "secret", "token", "admin",
 			"owner_id", "ownerid", "tenant_id", "user_id", "victim", "account", "has_marker: 1", "dialog",
+			"身份证", "手机号", "银行卡", "openid", "session_key", "jwt",
+			"save_evidence", "artifact_id", "evidence_id", "/evidence/",
 		}
 		for _, c := range corroborators {
 			if strings.Contains(lower, c) {

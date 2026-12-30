@@ -158,6 +158,15 @@ func TestCatalogScriptFixes(t *testing.T) {
 		}
 	}
 
+	for _, id := range []string{
+		"clang", "lld", "gdb", "lldb", "radare2", "checksec", "binwalk",
+		"z3-solver", "angr", "networkx", "tree-sitter", "playwright", "jazzer", "mitmproxy",
+	} {
+		if _, ok := Lookup(id); !ok {
+			t.Errorf("expected CRS/browser tool %q registered in hosttools catalog", id)
+		}
+	}
+
 	kc, ok := Lookup("kubectl")
 	if !ok {
 		t.Fatal("missing kubectl")

@@ -218,4 +218,18 @@ func TestAndroidLabWave2AFixes(t *testing.T) {
 	if snap2 == nil || len(snap2.DeepLinks) != 1 || snap2.DeepLinks[0] != "app://one" {
 		t.Fatalf("GetAndroidSurfaceSnapshot must return deep copy, got %+v", snap2)
 	}
+
+	// 4. Env overrides (ARTEX_ANDROID_FRIDA_ADDR / ARTEX_ANDROID_SERIAL) honored when DB config is empty.
+	SetAndroidLabConfigResolver(func() AndroidLabConfig {
+		return AndroidLabConfig{} // DB config never saved
+	})
+	t.Setenv("ARTEX_ANDROID_FRIDA_ADDR", "10.20.30.40:27042")
+	t.Setenv("ARTEX_ANDROID_SERIAL", "emulator-5556")
+	envCfg := CurrentAndroidLabConfig()
+	if !envCfg.Enabled || envCfg.FridaAddr != "10.20.30.40:27042" || envCfg.Serial != "emulator-5556" {
+		t.Fatalf("expected env overrides to enable AndroidLabConfig when DB config is empty, got %+v", envCfg)
+	}
+	if !IsConfiguredLabFridaAddr("10.20.30.40:27042") {
+		t.Fatal("expected env-configured ARTEX_ANDROID_FRIDA_ADDR to be recognized by IsConfiguredLabFridaAddr")
+	}
 }

@@ -56,18 +56,18 @@ func init() {
 // BountyScopePolicy defines program-specific Rules of Engagement.
 type BountyScopePolicy struct {
 	ProgramName          string   `json:"program_name"`
-	InScopeDomains       []string `json:"in_scope_domains"`        // e.g. "*.example.com", "api.example.com"
-	InScopeCIDRs         []string `json:"in_scope_cidrs"`          // e.g. "203.0.113.0/24"
-	InScopePorts         []int    `json:"in_scope_ports"`          // empty = any port permitted
-	OutOfScopeDomains    []string `json:"out_of_scope_domains"`    // e.g. "payment.example.com", "auth.example.com"
-	OutOfScopePatterns   []string `json:"out_of_scope_patterns"`   // regex e.g. ".*-test\\.example\\.com"
-	DisallowPrivateIPs   bool     `json:"disallow_private_ips"`    // strict RFC1918/loopback/CGNAT egress guard
-	AllowPrivateLab      bool     `json:"allow_private_lab,omitempty"`      // explicit opt-in for authorized localhost/lab targets
-	AllowIMDS            bool     `json:"allow_imds,omitempty"`             // task-level opt-in for authorized SSRF-to-IMDS verification
-	AllowCGNAT           bool     `json:"allow_cgnat,omitempty"`            // task-level opt-in for CGNAT/Tailscale lab ranges
+	InScopeDomains       []string `json:"in_scope_domains"`                  // e.g. "*.example.com", "api.example.com"
+	InScopeCIDRs         []string `json:"in_scope_cidrs"`                    // e.g. "203.0.113.0/24"
+	InScopePorts         []int    `json:"in_scope_ports"`                    // empty = any port permitted
+	OutOfScopeDomains    []string `json:"out_of_scope_domains"`              // e.g. "payment.example.com", "auth.example.com"
+	OutOfScopePatterns   []string `json:"out_of_scope_patterns"`             // regex e.g. ".*-test\\.example\\.com"
+	DisallowPrivateIPs   bool     `json:"disallow_private_ips"`              // strict RFC1918/loopback/CGNAT egress guard
+	AllowPrivateLab      bool     `json:"allow_private_lab,omitempty"`       // explicit opt-in for authorized localhost/lab targets
+	AllowIMDS            bool     `json:"allow_imds,omitempty"`              // task-level opt-in for authorized SSRF-to-IMDS verification
+	AllowCGNAT           bool     `json:"allow_cgnat,omitempty"`             // task-level opt-in for CGNAT/Tailscale lab ranges
 	AllowUnsafeTargetTLS *bool    `json:"allow_unsafe_target_tls,omitempty"` // offensive default nil/true -> InsecureSkipVerify: true
-	StrictDNS            bool     `json:"strict_dns,omitempty"`             // fail-closed if hostname DNS resolution fails
-	MaxRequestsPerSec    float64  `json:"max_requests_per_sec"`             // <= 0 means unlimited (no throttle)
+	StrictDNS            bool     `json:"strict_dns,omitempty"`              // fail-closed if hostname DNS resolution fails
+	MaxRequestsPerSec    float64  `json:"max_requests_per_sec"`              // <= 0 means unlimited (no throttle)
 	EnforceRateLimit     bool     `json:"enforce_rate_limit"`
 }
 
@@ -471,6 +471,26 @@ func (g *BountyScopeGovernor) ValidateTarget(target string) (bool, string) {
 			}
 		}
 		domainAllowed = true
+	} else if strictDNS && (domainAllowed || len(policy.InScopeDomains) == 0) {
+		if ips, err := g.lookupStrictDNS(context.Background(), hostLower, res); err == nil && len(ips) > 0 {
+			strictBlocked := DefaultBlockedCIDRsForPolicy(policy.AllowIMDS, policy.AllowCGNAT || allowCGNATScopeFromEnvOrConfig())
+			allowLab := policy.AllowPrivateLab || config.AllowInternalTargets()
+			for _, ipAddr := range ips {
+				ip := ipAddr.IP
+				if !(policy.AllowIMDS && isIMDSMetadataIP(ip)) {
+					for _, blocked := range strictBlocked {
+						if blocked.Contains(ip) {
+							g.recordAudit(target, false, "StrictDNS resolved IP in restricted CIDR", ip.String())
+							return false, fmt.Sprintf("resolved IP %s is in restricted metadata/link-local range", ip.String())
+						}
+					}
+					if policy.DisallowPrivateIPs && !allowLab && isPrivateIP(ip) {
+						g.recordAudit(target, false, "StrictDNS resolved IP in disallowed private range", ip.String())
+						return false, fmt.Sprintf("resolved IP %s is a private IP disallowed by RoE policy", ip.String())
+					}
+				}
+			}
+		}
 	}
 
 	if !domainAllowed && len(policy.InScopeDomains) > 0 {

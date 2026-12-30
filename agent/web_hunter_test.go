@@ -20,6 +20,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/port_oast"
 )
 
 func TestWorkerTools_IncludesWebHunter(t *testing.T) {
@@ -114,6 +115,7 @@ func TestSpecialistTools_WebHunterBinding(t *testing.T) {
 }
 
 func TestWebBurpTools_Execution(t *testing.T) {
+	t.Cleanup(func() { resetBurpCircuitForTask(0) })
 	ts := NewToolSet(nil, "burp-test")
 
 	// Test web_burp_proxy_history
@@ -567,6 +569,7 @@ func TestWebHunter_PhaseCChainsOODAAndSyntheticEvidence(t *testing.T) {
 }
 
 func TestWebHunter_PerTaskBurpCircuitBreakerIsolation(t *testing.T) {
+	resetBurpCircuitForTask(0)
 	tsA := NewToolSet(nil, "circuit-a")
 	tsA.taskID = 99101
 	tsB := NewToolSet(nil, "circuit-b")
@@ -802,4 +805,75 @@ func TestWebHunter_PlaywrightSlotReleasedBeforeCrawl(t *testing.T) {
 		t.Fatalf("expected slot released and re-acquirable immediately: %v", err2)
 	}
 	rel2()
+}
+
+func TestWebHunter_DiagnosticNoCircuitTripAndOASTFallbackAndDryRunPreflight(t *testing.T) {
+	// 1. "diagnostic" status must NOT trip the Burp circuit breaker, and burp_generate_collaborator
+	// diagnostic fallback must mint an ARTEX port_oast canary.
+	o, err := port_oast.Open(&memOASTStore{}, port_oast.Config{ListenAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("port_oast.Open: %v", err)
+	}
+	defer o.Close()
+	prevOAST := getOAST()
+	SetOAST(o)
+	t.Cleanup(func() { SetOAST(prevOAST) })
+
+	ts := NewToolSet(nil, "diag-oast-test")
+	ts.taskID = 99106
+	resetBurpCircuitForTask(ts.taskID)
+	t.Cleanup(func() {
+		resetBurpCircuitForTask(ts.taskID)
+		CleanupTaskBountyGovernor(ts.taskID)
+	})
+	t.Setenv("BURP_REST_URL", "http://127.0.0.1:9")
+	t.Setenv("BURP_MCP_URL", "http://127.0.0.1:9")
+
+	if isBurpConnectivityFailure("diagnostic", map[string]any{"status": "diagnostic"}) {
+		t.Fatal("diagnostic status must never be classified as a Burp connectivity failure")
+	}
+
+	collabRes, err := ts.webBurpGenerateCollaborator().Call(context.Background(), json.RawMessage(`{"custom_label":"diag-test"}`), nil)
+	if err != nil {
+		t.Fatalf("web_burp_generate_collaborator error: %v", err)
+	}
+	flat := collabRes.Flatten()
+	if !strings.Contains(flat, `"artex_native_oast_failover"`) || !strings.Contains(flat, `"payload_id"`) {
+		t.Fatalf("expected diagnostic fallback to mint port_oast canary, got: %s", flat)
+	}
+	if ts.isBurpCircuitOpen() {
+		t.Fatal("diagnostic collaborator response must not open Burp circuit breaker")
+	}
+
+	// 2. Dry-Run & preflightProgramHTTP consistency across webBurpActiveScan, webBurpVerifyIssue, authRequest, and apiContract.
+	_ = getOrInitTaskBountyGovernor(ts.taskID).SetPolicy(guard.BountyScopePolicy{
+		ProgramName:     "dryrun-lab",
+		InScopeDomains:  []string{"example.com"},
+		AllowPrivateLab: false,
+	})
+	ts.SetProgramProfile(&db.ProgramProfile{
+		DryRun:   true,
+		Excluded: []string{"/admin"},
+	})
+	ctx := context.Background()
+
+	scanRes, _ := ts.webBurpActiveScan().Call(ctx, json.RawMessage(`{"target_url":"https://example.com/api"}`), nil)
+	if !strings.Contains(scanRes.Flatten(), "Dry-Run") && !strings.Contains(scanRes.Flatten(), "dry-run") {
+		t.Fatalf("expected web_burp_active_scan to enforce dryRun, got: %s", scanRes.Flatten())
+	}
+
+	verRes, _ := ts.webBurpVerifyIssue().Call(ctx, json.RawMessage(`{"issue_type":"idor","url":"https://example.com/api","method":"POST"}`), nil)
+	if !strings.Contains(verRes.Flatten(), "dry-run") {
+		t.Fatalf("expected web_burp_verify_issue POST under dryRun to be blocked by preflightProgramHTTP, got: %s", verRes.Flatten())
+	}
+
+	verExcl, _ := ts.webBurpVerifyIssue().Call(ctx, json.RawMessage(`{"issue_type":"cors","url":"https://example.com/admin/users","method":"GET"}`), nil)
+	if !strings.Contains(verExcl.Flatten(), "excluded") {
+		t.Fatalf("expected web_burp_verify_issue GET on excluded path to be blocked by preflightProgramHTTP, got: %s", verExcl.Flatten())
+	}
+
+	contractExcl, _ := ts.apiContract().Call(ctx, json.RawMessage(`{"url":"https://example.com/admin/openapi.json"}`), nil)
+	if !strings.Contains(contractExcl.Flatten(), "excluded") {
+		t.Fatalf("expected api_contract to enforce preflightProgramHTTP excluded rules, got: %s", contractExcl.Flatten())
+	}
 }

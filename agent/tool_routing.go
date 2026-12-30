@@ -51,6 +51,20 @@ var versatileExplorationTools = map[string]bool{
 	"cloud_audit_surface":           true,
 	"k8s_surface_audit":             true,
 	"ext_dynamic_probe":             true,
+	"web_pivot_cloud_ssrf":          true,
+	"web_crawl_state_graph":         true,
+	"business_invariant_fuzz":       true,
+	"llm_app_audit":                 true,
+	"payment_security_audit":        true,
+}
+
+func isVersatileExplorationTool(name string) bool {
+	if versatileExplorationTools[name] {
+		return true
+	}
+	return strings.HasPrefix(name, "ext_") ||
+		strings.HasPrefix(name, "api_recon_") ||
+		strings.HasPrefix(name, "web_burp_")
 }
 
 // toolRoutingBlock renders the dimension-scoped tool history. Empty when there
@@ -91,7 +105,7 @@ func toolRoutingBlock(ts *db.ExplorationStore, intent *db.Node, limit int) strin
 		}
 		rate := float64(st.Errors) / float64(st.Uses)
 		thresh := 0.6
-		if versatileExplorationTools[st.Tool] {
+		if isVersatileExplorationTool(st.Tool) {
 			thresh = 0.85
 		}
 		if high && rate < thresh {

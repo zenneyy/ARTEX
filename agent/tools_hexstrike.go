@@ -351,12 +351,12 @@ func (t *ToolSet) hexstrikeWebSurface() actool.CoreTool {
 			}
 			toolName := strings.ToLower(strings.TrimSpace(in.Tool))
 			if !allowedHexStrikeWebSurface[toolName] {
-				return toolErrorf("不支持的工具 %q（仅允许 katana / gau / arjun / feroxbuster）", in.Tool), nil
+				return toolErrorf("不支持的工具 %q（支持 katana / gau / arjun / feroxbuster / ffuf / httpx / gobuster / dirb / dirsearch / waybackurls / paramspider / x8 / hakrawler / wafw00f / whatweb）", in.Tool), nil
 			}
 			if sErr := t.checkProgramScannerAllowed(toolName); sErr != nil {
 				return toolError("【Program Profile 扫描器限制】" + sErr.Error()), nil
 			}
-			safeExtra, argErr := sanitizeCLIExtraArgs(in.ExtraArgs)
+			safeExtra, argErr := sanitizeCLIExtraArgsForTool(ctx, toolName, t.runDir, in.ExtraArgs)
 			if argErr != nil {
 				return toolError("【参数安全拦截】" + argErr.Error()), nil
 			}
@@ -571,12 +571,12 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 			}
 			toolName := strings.ToLower(strings.TrimSpace(in.Tool))
 			if !allowedHexStrikeActiveWeb[toolName] {
-				return toolErrorf("不支持的工具 %q（仅允许 dalfox / nikto / wpscan）", in.Tool), nil
+				return toolErrorf("不支持的工具 %q（支持 dalfox / nikto / wpscan / nuclei / sqlmap / commix / jaeles / dotdotpwn / xsser / wfuzz / zaproxy / zap-cli / hashpump / file_upload_probe / joomscan / droopescan / tplmap / sstimap）", in.Tool), nil
 			}
 			if sErr := t.checkProgramScannerAllowed(toolName); sErr != nil {
 				return toolError("【Program Profile 扫描器限制】" + sErr.Error()), nil
 			}
-			safeExtra, argErr := sanitizeCLIExtraArgs(in.ExtraArgs)
+			safeExtra, argErr := sanitizeCLIExtraArgsForTool(ctx, toolName, t.runDir, in.ExtraArgs)
 			if argErr != nil {
 				return toolError("【参数安全拦截】" + argErr.Error()), nil
 			}
@@ -842,12 +842,12 @@ func (t *ToolSet) hexstrikeNetworkADAudit() actool.CoreTool {
 			}
 			toolName := strings.ToLower(strings.TrimSpace(in.Tool))
 			if !allowedHexStrikeNetAD[toolName] {
-				return toolErrorf("不支持的工具 %q（仅允许 enum4linux-ng / ldapsearch / smbmap / rpcclient）", in.Tool), nil
+				return toolErrorf("不支持的工具 %q（支持 enum4linux-ng / enum4linux / ldapsearch / smbmap / rpcclient / netexec / nxc / crackmapexec / impacket-* / bloodhound-python / kerbrute / responder / evil-winrm）", in.Tool), nil
 			}
 			if sErr := t.checkProgramScannerAllowed(toolName); sErr != nil {
 				return toolError("【Program Profile 扫描器限制】" + sErr.Error()), nil
 			}
-			safeExtra, argErr := sanitizeCLIExtraArgs(in.ExtraArgs)
+			safeExtra, argErr := sanitizeCLIExtraArgsForTool(ctx, toolName, t.runDir, in.ExtraArgs)
 			if argErr != nil {
 				return toolError("【参数安全拦截】" + argErr.Error()), nil
 			}
@@ -973,12 +973,12 @@ func (t *ToolSet) hexstrikeCloudIaCTrivy() actool.CoreTool {
 			}
 			toolName := strings.ToLower(strings.TrimSpace(in.Tool))
 			if !allowedHexStrikeCloudIaC[toolName] {
-				return toolErrorf("不支持的工具 %q（仅允许 trivy / checkov / prowler）", in.Tool), nil
+				return toolErrorf("不支持的工具 %q（支持 trivy / checkov / prowler / kubescape / scout / cloudmapper / kube-hunter / kube-bench / docker-bench-security / terrascan / clair / falco / pacu）", in.Tool), nil
 			}
 			if sErr := t.checkProgramScannerAllowed(toolName); sErr != nil {
 				return toolError("【Program Profile 扫描器限制】" + sErr.Error()), nil
 			}
-			safeExtra, argErr := sanitizeCLIExtraArgs(in.ExtraArgs)
+			safeExtra, argErr := sanitizeCLIExtraArgsForTool(ctx, toolName, t.runDir, in.ExtraArgs)
 			if argErr != nil {
 				return toolError("【参数安全拦截】" + argErr.Error()), nil
 			}
@@ -1178,7 +1178,7 @@ func (t *ToolSet) hexstrikeBinaryForensics() actool.CoreTool {
 			if sErr := t.checkProgramScannerAllowed(lowTool); sErr != nil {
 				return toolError("【Program Profile 扫描器限制】" + sErr.Error()), nil
 			}
-			safeExtra, argErr := sanitizeCLIExtraArgs(in.ExtraArgs)
+			safeExtra, argErr := sanitizeCLIExtraArgsForTool(ctx, lowTool, t.runDir, in.ExtraArgs)
 			if argErr != nil {
 				return toolError("【参数安全拦截】" + argErr.Error()), nil
 			}

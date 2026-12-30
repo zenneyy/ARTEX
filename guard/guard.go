@@ -572,37 +572,40 @@ func (g *Guard) evaluateToolPolicyWithState(ctx context.Context, toolName string
 	}
 
 	// 3. Deterministic Scope / RoE Enforcement across all network & shell tools
-	targets := ExtractTargets(toolName, rawInput)
-	if se != nil {
-		for _, dest := range targets {
-			if err := se.CheckDestination(ctx, dest); err != nil {
-				return GuardBlockAttribution{
-					Tool:        toolName,
-					Class:       BlockClassScopeRoE,
-					FailureHint: string(BlockClassScopeRoE),
-					Recoverable: false,
-					Reason:      fmt.Sprintf("授权范围违规 (RoE Violation): 目标 %s 不在许可范围内 [%v]", dest.Original, err),
-					Command:     cmd,
-				}, true
+	// Meta-scope tools (querying/configuring scope) do not make outbound connections.
+	if toolName != "add_task_scope" && toolName != "bounty_set_scope_policy" && toolName != "bounty_validate_target" {
+		targets := ExtractTargets(toolName, rawInput)
+		if se != nil {
+			for _, dest := range targets {
+				if err := se.CheckDestination(ctx, dest); err != nil {
+					return GuardBlockAttribution{
+						Tool:        toolName,
+						Class:       BlockClassScopeRoE,
+						FailureHint: string(BlockClassScopeRoE),
+						Recoverable: false,
+						Reason:      fmt.Sprintf("授权范围违规 (RoE Violation): 目标 %s 不在许可范围内 [%v]", dest.Original, err),
+						Command:     cmd,
+					}, true
+				}
 			}
 		}
-	}
 
-	// 4. Unified ProgramProfile enforcement on mcp__* calls
-	if strings.HasPrefix(toolName, "mcp__") {
-		programProfileHookMu.RLock()
-		fn := programProfileHook
-		programProfileHookMu.RUnlock()
-		if fn != nil {
-			if reason, rec, blocked := fn(ctx, taskID, toolName, rawInput, targets); blocked {
-				return GuardBlockAttribution{
-					Tool:        toolName,
-					Class:       BlockClassProgramPolicy,
-					FailureHint: string(BlockClassProgramPolicy),
-					Recoverable: rec,
-					Reason:      reason,
-					Command:     cmd,
-				}, true
+		// 4. Unified ProgramProfile enforcement on mcp__* calls
+		if strings.HasPrefix(toolName, "mcp__") {
+			programProfileHookMu.RLock()
+			fn := programProfileHook
+			programProfileHookMu.RUnlock()
+			if fn != nil {
+				if reason, rec, blocked := fn(ctx, taskID, toolName, rawInput, targets); blocked {
+					return GuardBlockAttribution{
+						Tool:        toolName,
+						Class:       BlockClassProgramPolicy,
+						FailureHint: string(BlockClassProgramPolicy),
+						Recoverable: rec,
+						Reason:      reason,
+						Command:     cmd,
+					}, true
+				}
 			}
 		}
 	}
@@ -765,10 +768,10 @@ func systemBlockMessageWithAttr(attr GuardBlockAttribution) string {
 
 var (
 	// Explicit WAF / rate-limit / auth-block signals (avoid firing on benign IDs/words like `"id":403`)
-	reBlocked              = regexp.MustCompile(`(?i)(?:HTTP/\d(?:\.\d)?\s+(?:401|403|406|429)\b|"(?:status|status_code|code)"\s*:\s*(?:401|403|406|429)\b|\b(?:429 Too Many Requests|403 Forbidden|401 Unauthorized|rate.?limit(?:ed)?|waf(?:[-_\s]+blocked)?|captcha)\b)`)
-	reWAFChallengeResult   = regexp.MustCompile(`(?i)(just a moment|attention required|cf-challenge|datadome|access denied|request blocked|perimeterx|akamai|incapsula|mod_security)`)
-	reServerFaultResult    = regexp.MustCompile(`(?i)(?:HTTP/\d(?:\.\d)?\s+(?:400|422|500|502|503|504)\b|"(?:status|status_code|code)"\s*:\s*(?:400|422|500|502|503|504)\b|unsupported media type|unprocessable entity|schema validation|missing required)`)
-	reTargetCmdInjection   = regexp.MustCompile(`(?i)(?:curl\s+[^\n|]{0,160}\|\s*(?:sh|bash|zsh|python)|wget\s+[^\n;]{0,160}(?:&&|\|)\s*(?:sh|bash)|pip3?\s+install\b|npm\s+install\b|bash\s+-c\s+["']|Invoke-Expression|chmod\s+\+x\b)`)
+	reBlocked            = regexp.MustCompile(`(?i)(?:HTTP/\d(?:\.\d)?\s+(?:401|403|406|429)\b|"(?:status|status_code|code)"\s*:\s*(?:401|403|406|429)\b|\b(?:429 Too Many Requests|403 Forbidden|401 Unauthorized|rate.?limit(?:ed)?|waf(?:[-_\s]+blocked)?|captcha)\b)`)
+	reWAFChallengeResult = regexp.MustCompile(`(?i)(just a moment|attention required|cf-challenge|datadome|access denied|request blocked|perimeterx|akamai|incapsula|mod_security)`)
+	reServerFaultResult  = regexp.MustCompile(`(?i)(?:HTTP/\d(?:\.\d)?\s+(?:400|422|500|502|503|504)\b|"(?:status|status_code|code)"\s*:\s*(?:400|422|500|502|503|504)\b|unsupported media type|unprocessable entity|schema validation|missing required)`)
+	reTargetCmdInjection = regexp.MustCompile(`(?i)(?:curl\s+[^\n|]{0,160}\|\s*(?:sh|bash|zsh|python)|wget\s+[^\n;]{0,160}(?:&&|\|)\s*(?:sh|bash)|pip3?\s+install\b|npm\s+install\b|bash\s+-c\s+["']|Invoke-Expression|chmod\s+\+x\b)`)
 )
 
 func shouldTrackToolOutcome(tool string) bool {
@@ -778,7 +781,8 @@ func shouldTrackToolOutcome(tool string) bool {
 		"service_fingerprint", "dns_enum", "vhost_probe", "tls_inspect", "scan_with_nuclei",
 		"infra_middleware_audit", "business_invariant_fuzz", "llm_app_audit",
 		"smart_contract_audit", "payment_security_audit",
-		"cloud_audit_surface", "k8s_surface_audit":
+		"cloud_audit_surface", "k8s_surface_audit",
+		"target_version_recon", "poc_scaffold", "run_script", "WebSearch":
 		return true
 	}
 	for _, pfx := range []string{
@@ -786,12 +790,28 @@ func shouldTrackToolOutcome(tool string) bool {
 		"web_rscan", "web_crawl_", "web_test_", "web_audit_",
 		"payload_", "c2_", "oast_", "graphql_", "grpc_",
 		"cloud_", "k8s_", "mobile_", "cpg_", "forge_", "debugger_", "remediation_",
+		"ext_", "patch_", "build_", "miniapp_",
 	} {
 		if strings.HasPrefix(tool, pfx) {
 			return true
 		}
 	}
 	return false
+}
+
+// IsSoftFailureResult reports whether a tool output that returned without a hard
+// tool error contains soft HTTP 4xx/5xx, WAF challenge, or rate-limit block signals.
+func IsSoftFailureResult(tool string, result []byte) bool {
+	if len(result) == 0 || !shouldTrackToolOutcome(tool) {
+		return false
+	}
+	return reBlocked.Match(result) || reWAFChallengeResult.Match(result) || reServerFaultResult.Match(result)
+}
+
+// UnwrapDeferredToolName extracts the underlying tool name when toolName wraps a deferred ExecuteExtraTool call.
+func UnwrapDeferredToolName(toolName string, rawInput []byte) (string, bool) {
+	inner, _, ok := unwrapDeferredToolCall(toolName, rawInput)
+	return inner, ok
 }
 
 func extractTargetHostFromInput(input json.RawMessage) string {

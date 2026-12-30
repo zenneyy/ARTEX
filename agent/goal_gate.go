@@ -95,11 +95,141 @@ func findingSeverity(n *db.Node) string {
 	return strings.ToLower(strings.TrimSpace(p.Severity))
 }
 
+// factExhaustionNegativeMarkers identify concrete exhaustive negative verification facts.
+var factExhaustionNegativeMarkers = []string{
+	"未发现", "不存在", "不可利用", "均安全", "已穷尽", "全面排查", "全量测试", "覆盖完整",
+	"exhausted", "exhaustive", "no vulnerability", "not vulnerable", "negative verification", "verified negative",
+}
+
+type factPayloadView struct {
+	Summary          string `json:"summary"`
+	Detail           string `json:"detail"`
+	Evidence         string `json:"evidence"`
+	Confidence       string `json:"confidence"`
+	ExhaustionWaiver bool   `json:"exhaustion_waiver"`
+	TaskID           int64  `json:"task_id"`
+}
+
+func factProvesExhaustiveNegative(n *db.Node) (factPayloadView, bool) {
+	var fp factPayloadView
+	if n == nil || n.Kind != db.KindFact || len(n.Payload) == 0 {
+		return fp, false
+	}
+	if err := json.Unmarshal(n.Payload, &fp); err != nil {
+		return fp, false
+	}
+	if !strings.EqualFold(strings.TrimSpace(fp.Confidence), "observed") {
+		return fp, false
+	}
+	evText := strings.TrimSpace(fp.Evidence)
+	detText := strings.TrimSpace(fp.Detail)
+	if evText == "" && detText == "" {
+		return fp, false
+	}
+	if fp.ExhaustionWaiver {
+		return fp, true
+	}
+	combined := strings.ToLower(fp.Summary + " " + detText + " " + evText)
+	for _, marker := range factExhaustionNegativeMarkers {
+		if strings.Contains(combined, marker) {
+			return fp, true
+		}
+	}
+	return fp, false
+}
+
+// CheckExhaustionWaiver evaluates the strict exhaustion_waiver allowance for capability goals:
+// all core coverage dimensions and high-impact blackboard chains must be settled,
+// CRSRuntime.HasPendingWork() must be false, no open/running intents may remain, and an
+// observed fact must supply concrete exhaustive negative verification evidence.
+func CheckExhaustionWaiver(ts *db.ExplorationStore, as *db.AssetStore, taskID int64, rt *CRSRuntime, pg *PrimitiveGraph, tb *TaskBlackboard, evidence *db.Node) (bool, string) {
+	fp, ok := factProvesExhaustiveNegative(evidence)
+	if !ok {
+		return false, "fact must have confidence=observed and concrete exhaustive negative verification evidence"
+	}
+	if taskID <= 0 {
+		taskID = fp.TaskID
+	}
+	if rt == nil && taskID > 0 {
+		rt = PeekTaskCRSRuntime(taskID)
+	}
+	if rt != nil && rt.HasPendingWork() {
+		return false, "CRSRuntime still has pending work"
+	}
+	if tb == nil && taskID > 0 {
+		tb = GetTaskBlackboard(taskID)
+	}
+	if pg == nil && rt != nil {
+		pg = rt.PG
+	}
+	if pg != nil && tb != nil {
+		snap := tb.ComputeSnapshot(pg)
+		for _, ch := range snap.ReadyChains {
+			if !tb.IsChainSettled(ch.GoalPrimitive.ID) && isHighImpactChainClass(ch.GoalPrimitive.Class) {
+				return false, "ready high-impact exploit chain remains unsettled"
+			}
+		}
+		var intents []*db.Node
+		if ts != nil {
+			intents, _ = ts.ListByKind(db.KindIntent, 300)
+		}
+		for _, inc := range snap.IncompleteChains {
+			if tb.IsChainSettled(inc.GoalPrimitive.ID) || len(inc.UnsatisfiedRequirements) == 0 || !isHighImpactChainClass(inc.GoalPrimitive.Class) {
+				continue
+			}
+			if taskID > 0 && isChainBridgeExhausted(intents, taskID, inc.GoalPrimitive.ID, inc.GoalPrimitive.Name) {
+				continue
+			}
+			return false, "incomplete high-impact exploit chain remains unsettled"
+		}
+	}
+	if ts != nil {
+		if active, err := ts.HasActiveIntent(); err == nil && active {
+			return false, "open or running intents remain active"
+		}
+	}
+	if as != nil && ts != nil && taskID > 0 {
+		if msg := checkCoverageGapObligation(CoverageMatrixForTask(as, ts, taskID)); msg != "" {
+			return false, msg
+		}
+	}
+	return true, ""
+}
+
+// capabilityEvidenceErrorForTask checks capability goal evidence with full task context so
+// verified exhaustive negative proof can invoke the strict exhaustion_waiver allowance.
+func capabilityEvidenceErrorForTask(ts *db.ExplorationStore, as *db.AssetStore, taskID int64, goal, evidence *db.Node) string {
+	if !goalRequiresCapabilityEvidence(goalText(goal)) {
+		return ""
+	}
+	if evidence != nil && evidence.Kind == db.KindFact {
+		var rt *CRSRuntime
+		var pg *PrimitiveGraph
+		if taskID > 0 {
+			rt = PeekTaskCRSRuntime(taskID)
+			if rt != nil {
+				pg = rt.PG
+			}
+		}
+		if waived, _ := CheckExhaustionWaiver(ts, as, taskID, rt, pg, GetTaskBlackboard(taskID), evidence); waived {
+			return ""
+		}
+	}
+	return capabilityEvidenceError(goal, evidence)
+}
+
 // capabilityEvidenceError returns a non-empty message when a capability goal is
 // being proved by evidence that cannot demonstrate the claimed capability.
 func capabilityEvidenceError(goal, evidence *db.Node) string {
 	if !goalRequiresCapabilityEvidence(goalText(goal)) {
 		return ""
+	}
+	if evidence != nil && evidence.Kind == db.KindFact {
+		if fp, ok := factProvesExhaustiveNegative(evidence); ok && fp.ExhaustionWaiver && fp.TaskID > 0 {
+			if waived, _ := CheckExhaustionWaiver(nil, nil, fp.TaskID, nil, nil, nil, evidence); waived {
+				return ""
+			}
+		}
 	}
 	if evidence == nil || evidence.Kind != db.KindFinding {
 		return "该目标要求拿到实际能力/高危结果（如 RCE、命令执行、控制权、敏感数据），evidence_id 必须是 high/critical/exceptional 的漏洞节点；普通 fact（包括「未发现入口」这类否定结论）不能证明此类目标。请先用 report_finding 记录可验证的 high/critical/exceptional 漏洞，再用 prove_goal 关联。"

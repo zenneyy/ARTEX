@@ -15,6 +15,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/opsec"
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 func TestWorkerTools_IncludesAllOffensiveTools(t *testing.T) {
@@ -470,5 +471,53 @@ func TestPocScaffoldRequiresProofBeyondExitZeroAndJobStartDryRun(t *testing.T) {
 	}
 	if !jobRes.IsError || !strings.Contains(jobRes.Flatten(), "dry-run") {
 		t.Fatalf("expected job_start blocked under ExploitationModeDryRun, got: %s", jobRes.Flatten())
+	}
+}
+
+type mockRemoteRunner struct {
+	lastReq sandbox.ExecRequest
+	logPath string
+}
+
+func (m *mockRemoteRunner) Exec(context.Context, sandbox.ExecRequest) (*sandbox.ExecResult, error) {
+	return &sandbox.ExecResult{ExitCode: 0}, nil
+}
+func (m *mockRemoteRunner) StartBackground(_ context.Context, jobID string, req sandbox.ExecRequest) (*sandbox.BackgroundJobStatus, error) {
+	m.lastReq = req
+	return &sandbox.BackgroundJobStatus{JobID: jobID, Command: req.ShellCommand, LogFile: m.logPath, PID: 1234, Done: false}, nil
+}
+func (m *mockRemoteRunner) StatusBackground(_ context.Context, jobID string, _ int) (*sandbox.BackgroundJobStatus, error) {
+	return &sandbox.BackgroundJobStatus{JobID: jobID, LogFile: m.logPath, PID: 1234, Done: true, ExitCode: 0}, nil
+}
+func (m *mockRemoteRunner) StopBackground(context.Context, string) error { return nil }
+func (m *mockRemoteRunner) StartStream(context.Context, sandbox.ExecRequest) (sandbox.StreamHandle, error) {
+	return nil, nil
+}
+func (m *mockRemoteRunner) Telemetry(context.Context) (*sandbox.RunnerTelemetry, error) {
+	return &sandbox.RunnerTelemetry{}, nil
+}
+func (m *mockRemoteRunner) IsRemote() bool { return true }
+
+func TestJobStart_PassesRunDirWorkingDirAndRemoteStatus(t *testing.T) {
+	prev := sandbox.ActiveRunner()
+	mr := &mockRemoteRunner{logPath: "/remote/only/nonexistent_local_path.log"}
+	sandbox.SetActiveRunner(mr)
+	t.Cleanup(func() { sandbox.SetActiveRunner(prev) })
+
+	runDir := t.TempDir()
+	ts := NewToolSet(nil, "job-dir-test")
+	ts.SetTaskID(99885)
+	ts.SetRunDir(runDir)
+
+	res, err := ts.jobStart().Call(context.Background(), json.RawMessage(`{"command":"echo ok","job_id":"job_remote_99885"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("jobStart failed: err=%v res=%s", err, res.Flatten())
+	}
+	if mr.lastReq.WorkingDir != runDir {
+		t.Fatalf("expected job_start WorkingDir=%q, got %q", runDir, mr.lastReq.WorkingDir)
+	}
+	stRes, err := ts.jobStatus().Call(context.Background(), json.RawMessage(`{"job_id":"job_remote_99885"}`), nil)
+	if err != nil || stRes.IsError || !strings.Contains(stRes.Flatten(), `"log_bytes":0`) {
+		t.Fatalf("expected remote job_status to skip local os.Stat and report log_bytes=0, got err=%v out=%s", err, stRes.Flatten())
 	}
 }

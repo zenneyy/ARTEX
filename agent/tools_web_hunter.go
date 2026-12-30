@@ -154,7 +154,7 @@ func isBurpConnectivityFailure(errMsg string, probeDoc map[string]any) bool {
 			return ce
 		}
 		if stStr, _ := probeDoc["status"].(string); strings.EqualFold(stStr, "offline") ||
-			strings.EqualFold(stStr, "unreachable") || strings.EqualFold(stStr, "diagnostic") {
+			strings.EqualFold(stStr, "unreachable") {
 			return true
 		}
 	}
@@ -191,7 +191,17 @@ func (t *ToolSet) callBurpMCPWithCircuit(ctx context.Context, mcpTool string, ar
 		if json.Unmarshal(out, &probeDoc) == nil && probeDoc != nil {
 			stStr, _ := probeDoc["status"].(string)
 			errStr, _ := probeDoc["error"].(string)
-			if strings.EqualFold(stStr, "diagnostic") || strings.EqualFold(stStr, "error") || strings.EqualFold(stStr, "offline") || strings.EqualFold(stStr, "unreachable") || strings.TrimSpace(errStr) != "" {
+			if strings.EqualFold(stStr, "diagnostic") {
+				reason := strings.TrimSpace(errStr)
+				if reason == "" {
+					reason, _ = probeDoc["message"].(string)
+				}
+				if reason == "" {
+					reason = "status=" + stStr
+				}
+				return out, fmt.Errorf("burp MCP %s returned %s: %s", mcpTool, stStr, reason)
+			}
+			if strings.EqualFold(stStr, "error") || strings.EqualFold(stStr, "offline") || strings.EqualFold(stStr, "unreachable") || strings.TrimSpace(errStr) != "" {
 				reason := strings.TrimSpace(errStr)
 				if reason == "" {
 					reason, _ = probeDoc["message"].(string)
@@ -270,9 +280,13 @@ func (t *ToolSet) authorizeRawHTTPTarget(ctx context.Context, host string, port 
 	return ok, reason
 }
 
-// authorizeWebTargetsHeld validates every non-empty URL in targets and holds 1 ProgramProfile slot for the tool call duration.
-func (t *ToolSet) authorizeWebTargetsHeld(ctx context.Context, targets []string) (bool, func(), string) {
+// authorizeWebTargetsHeldWithMethod validates every non-empty URL in targets via preflightProgramHTTP
+// with the given HTTP method (so mutating/active scanners enforce dryRun) and holds 1 ProgramProfile slot.
+func (t *ToolSet) authorizeWebTargetsHeldWithMethod(ctx context.Context, method string, targets []string) (bool, func(), string) {
 	var holdRel func()
+	if strings.TrimSpace(method) == "" {
+		method = http.MethodGet
+	}
 	for _, raw := range targets {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
@@ -282,7 +296,7 @@ func (t *ToolSet) authorizeWebTargetsHeld(ctx context.Context, targets []string)
 		if holdRel != nil {
 			preCtx = WithProgramSlotHeld(ctx)
 		}
-		rel, err := t.preflightProgramHTTP(preCtx, "GET", trimmed)
+		rel, err := t.preflightProgramHTTP(preCtx, method, trimmed)
 		if err != nil {
 			if holdRel != nil {
 				holdRel()
@@ -305,6 +319,11 @@ func (t *ToolSet) authorizeWebTargetsHeld(ctx context.Context, targets []string)
 		holdRel = func() {}
 	}
 	return true, holdRel, ""
+}
+
+// authorizeWebTargetsHeld validates every non-empty URL in targets and holds 1 ProgramProfile slot for the tool call duration.
+func (t *ToolSet) authorizeWebTargetsHeld(ctx context.Context, targets []string) (bool, func(), string) {
+	return t.authorizeWebTargetsHeldWithMethod(ctx, http.MethodGet, targets)
 }
 
 // authorizeWebTargets validates every non-empty URL in targets via preflightProgramHTTP and SSRF IP verification.
@@ -1103,11 +1122,14 @@ func (t *ToolSet) webBurpActiveScan() actool.CoreTool {
 			if err := t.checkProgramScannerAllowed("burp"); err != nil {
 				return jsonResult(map[string]any{"error": err.Error()})
 			}
+			if t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun) {
+				return jsonResult(map[string]any{"error": "【Dry-Run 模式拦截】dry-run 模式禁止执行主动漏洞扫描 web_burp_active_scan"})
+			}
 			allTargets := make([]string, 0, 1+len(in.URLs)+len(in.ScopeInclude))
 			allTargets = append(allTargets, in.TargetURL)
 			allTargets = append(allTargets, in.URLs...)
 			allTargets = append(allTargets, in.ScopeInclude...)
-			if allowed, relScan, reason := t.authorizeWebTargetsHeld(ctx, allTargets); !allowed {
+			if allowed, relScan, reason := t.authorizeWebTargetsHeldWithMethod(ctx, http.MethodPost, allTargets); !allowed {
 				return jsonResult(map[string]any{"error": reason})
 			} else {
 				defer relScan()
@@ -1209,7 +1231,14 @@ func (t *ToolSet) webBurpGenerateCollaborator() actool.CoreTool {
 			}
 			_ = json.Unmarshal(input, &in)
 			out, err := t.callBurpMCPWithCircuit(ctx, "burp_generate_collaborator", map[string]any{"custom_label": in.CustomLabel}, false)
-			if err != nil {
+			var collabRes map[string]any
+			if err == nil && len(out) > 0 {
+				if jerr := json.Unmarshal(out, &collabRes); jerr != nil {
+					collabRes = nil
+				}
+			}
+			isDiag := collabRes != nil && strings.EqualFold(fmt.Sprint(collabRes["status"]), "diagnostic")
+			if err != nil || isDiag {
 				if om := getOAST(); om != nil {
 					tok, merr := om.Mint(t.taskID, in.CustomLabel, time.Hour)
 					if merr == nil {
@@ -1230,8 +1259,7 @@ func (t *ToolSet) webBurpGenerateCollaborator() actool.CoreTool {
 				}
 				return jsonResult(map[string]any{"error": fmt.Sprintf("collaborator generate failed and native OAST unavailable: %v", err), "output": string(out)})
 			}
-			var collabRes map[string]any
-			if err := json.Unmarshal(out, &collabRes); err != nil {
+			if collabRes == nil {
 				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
 			}
 			if pid, _ := collabRes["payload_id"].(string); strings.TrimSpace(pid) != "" {
@@ -3675,6 +3703,7 @@ func (t *ToolSet) webBurpVerifyIssue() actool.CoreTool {
 			var in struct {
 				IssueType   string `json:"issue_type"`
 				URL         string `json:"url"`
+				Method      string `json:"method"`
 				RawRequest  string `json:"raw_request"`
 				TargetHost  string `json:"target_host"`
 				TargetPort  int    `json:"target_port"`
@@ -3688,16 +3717,27 @@ func (t *ToolSet) webBurpVerifyIssue() actool.CoreTool {
 			if strings.TrimSpace(in.URL) == "" && (strings.TrimSpace(in.RawRequest) == "" || strings.TrimSpace(in.TargetHost) == "") {
 				return jsonResult(map[string]any{"error": "Either url or (raw_request + target_host) is required"})
 			}
+			if sErr := t.checkProgramScannerAllowed("burp"); sErr != nil {
+				return jsonResult(map[string]any{"error": "ProgramProfile scanner policy: " + sErr.Error()})
+			}
 			if strings.TrimSpace(in.RawRequest) != "" && strings.TrimSpace(in.TargetHost) != "" {
-				if sErr := t.checkProgramScannerAllowed("burp"); sErr != nil {
-					return jsonResult(map[string]any{"error": "ProgramProfile scanner policy: " + sErr.Error()})
-				}
-				if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
+				allowed, relRaw, reason := t.authorizeRawHTTPTargetHeld(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest)
+				if !allowed {
 					return jsonResult(map[string]any{"error": reason})
 				}
+				defer relRaw()
 			} else if strings.TrimSpace(in.URL) != "" {
-				if allowed, reason := t.authorizeWebTarget(ctx, in.URL); !allowed {
-					return jsonResult(map[string]any{"error": reason})
+				method := strings.ToUpper(strings.TrimSpace(in.Method))
+				if method == "" {
+					method = http.MethodGet
+				}
+				rel, err := t.preflightProgramHTTP(ctx, method, in.URL)
+				if err != nil {
+					return jsonResult(map[string]any{"error": err.Error()})
+				}
+				defer rel()
+				if vErr := verifyProxiedTargetIPs(ctx, t.taskID, in.URL); vErr != nil {
+					return jsonResult(map[string]any{"error": vErr.Error()})
 				}
 			}
 			var argsMap map[string]any

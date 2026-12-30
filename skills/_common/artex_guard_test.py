@@ -573,6 +573,42 @@ void parse_input(char *user_buf) {
         finally:
             os.environ.pop("ARTEX_TRUNCATE_LIMIT", None)
 
+    def test_record_target_guard_signal_emits_telemetry_sidecar(self):
+        artex_guard.clear_guard_telemetry_events()
+        with tempfile.NamedTemporaryFile("r+", suffix=".jsonl", delete=False) as tf:
+            tele_path = tf.name
+        try:
+            env = {
+                "ARTEX_STEALTH_MODE": "low",
+                "ARTEX_TARGET_BAN_GUARD": "1",
+                "ARTEX_GUARD_TELEMETRY_FILE": tele_path,
+            }
+            artex_guard.record_target_guard_signal(
+                "https://lock.example.com/login",
+                403,
+                body="Account locked after too many failed attempts",
+                env=env,
+            )
+            artex_guard.record_target_guard_signal(
+                "https://rate.example.com/api",
+                429,
+                retry_after_sec=3,
+                body="Too Many Requests",
+                env=env,
+            )
+            events = artex_guard.get_guard_telemetry_events()
+            self.assertEqual(len(events), 2)
+            self.assertTrue(events[0]["lockout"])
+            self.assertEqual(events[1]["status_code"], 429)
+            with open(tele_path, "r", encoding="utf-8") as fh:
+                lines = [json.loads(ln) for ln in fh.read().splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(lines[0]["host"], "lock.example.com")
+            self.assertTrue(lines[0]["lockout"])
+            self.assertEqual(lines[1]["retry_after_sec"], 3.0)
+        finally:
+            os.unlink(tele_path)
+
 
 if __name__ == "__main__":
     unittest.main()

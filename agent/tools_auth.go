@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
 
@@ -55,16 +55,15 @@ func (t *ToolSet) authRequest() actool.CoreTool {
 			if strings.TrimSpace(a.URL) == "" {
 				return actool.Errorf("url 不能为空"), nil
 			}
-			if allowed, reason := t.authorizeWebTarget(ctx, a.URL); !allowed {
-				return actool.Errorf("【范围安全拦截】" + reason), nil
+			method := strings.ToUpper(strings.TrimSpace(a.Method))
+			if method == "" {
+				method = http.MethodGet
 			}
-			if t.programProfile != nil {
-				if u, perr := url.Parse(strings.TrimSpace(a.URL)); perr == nil {
-					if err := checkProgramEgress(u.Hostname(), time.Now(), t.programAllowedHosts, t.programDeniedHosts, t.programWindowStart, t.programWindowEnd, t.programLoc); err != nil {
-						return actool.Errorf("Program Profile 出口拦截: " + err.Error()), nil
-					}
-				}
+			rel, err := t.preflightProgramHTTP(ctx, method, a.URL)
+			if err != nil {
+				return actool.Errorf("【范围/策略安全拦截】" + err.Error()), nil
 			}
+			defer rel()
 			if err := verifyProxiedTargetIPs(ctx, t.taskID, a.URL); err != nil {
 				return actool.Errorf("目标未通过 RoE/SSRF 校验: " + err.Error()), nil
 			}

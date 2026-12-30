@@ -50,8 +50,14 @@ func CurrentAndroidLabConfig() AndroidLabConfig {
 	androidLabMu.RUnlock()
 
 	var cfg AndroidLabConfig
+	dbEmpty := fn == nil
 	if fn != nil {
 		cfg = fn()
+		dbEmpty = !cfg.Enabled &&
+			strings.TrimSpace(cfg.ADBSocket) == "" &&
+			strings.TrimSpace(cfg.Serial) == "" &&
+			strings.TrimSpace(cfg.WifiAddr) == "" &&
+			strings.TrimSpace(cfg.FridaAddr) == ""
 	} else {
 		cfg.AutoSetupFrida = true
 	}
@@ -84,7 +90,7 @@ func CurrentAndroidLabConfig() AndroidLabConfig {
 			cfg.FridaAddr = envFr
 		}
 	}
-	if !cfg.Enabled && (cfg.ADBSocket != "" || cfg.Serial != "" || cfg.WifiAddr != "" || cfg.FridaAddr != "") && fn == nil {
+	if !cfg.Enabled && (cfg.ADBSocket != "" || cfg.Serial != "" || cfg.WifiAddr != "" || cfg.FridaAddr != "") && dbEmpty {
 		cfg.Enabled = true
 	}
 	return NormalizeAndroidLabConfig(cfg)

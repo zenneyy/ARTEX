@@ -460,7 +460,7 @@ func buildSpecialistsCatalog() map[SpecialistRole]SpecialistProfile {
 				"sast_scan", "code_trace", "cpg_analyze_root_cause", "remediation_differential_fuzz",
 				"miniapp_unpack", "miniapp_audit", "business_invariant_fuzz", "llm_app_audit", "payment_security_audit", "infra_middleware_audit",
 				"listener_start", "listener_stop", "listener_sessions",
-				"c2_listener_create", "c2_listener_start", "c2_listener_stop", "c2_payload", "c2_sessions", "c2_task", "c2_tasks", "c2_events",
+				"c2_listener_create", "c2_listener_start", "c2_listener_stop", "c2_payload", "c2_sessions", "c2_session_approve", "c2_task", "c2_task_approve", "c2_task_cancel", "c2_tasks", "c2_events",
 				"save_script", "run_script", "read_output", "host_tools", "cli_run_adapted", "cli_ingest_scan_output",
 				"job_start", "job_status", "job_output", "job_stop",
 				"search_all_worker_traces", "get_worker_trace", "node_detail", "kb_search", "kb_get", "kb_mark_used", "kb_record", "search_experience",
@@ -883,5 +883,21 @@ func SpecialistSystemWith(role SpecialistRole, proxyAddr, caCert, dataDir, runDi
 		DataDir:    dataDir,
 		Now:        nowStr(),
 	}, pp, WorkerTailOptions(proxyAddr, caCert, runDir))
+	return out
+}
+
+// SpecialistSystemFor renders the task-aware complete system prompt for a specialized worker.
+func SpecialistSystemFor(taskID int64, role SpecialistRole, proxyAddr, caCert, dataDir, runDir string, pp ProfilePrompt, surfaces ...string) string {
+	profile, ok := compiledSpecialistByRole[role]
+	if !ok {
+		profile = compiledSpecialistByRole[RoleGeneral]
+	}
+
+	out, _ := RuntimeSystem(profile.AgentKey, profile.DefaultTmpl, WorkerVars{
+		ProxyAddr:  proxyAddr,
+		WorkerName: profile.Name,
+		DataDir:    dataDir,
+		Now:        nowStr(),
+	}, pp, WorkerTailOptionsFor(taskID, proxyAddr, caCert, runDir, surfaces...))
 	return out
 }

@@ -40,6 +40,8 @@ type scanTailParams struct {
 	sqlmapLevel    int
 	sqlmapRisk     int
 	sqlmapThreads  int
+	dirWordlist    string
+	nucleiSeverity string
 	authPassLimit  string
 	jitterRange    string
 }
@@ -120,6 +122,14 @@ func resolveScanTailParams(o TailOptions) scanTailParams {
 		p.sqlmapThreads = max(2, min(5, scale/4))
 	}
 
+	if p.isUnlimited || capProf.Level >= 16 {
+		p.dirWordlist = "/opt/SecLists/Discovery/Web-Content/raft-large-directories.txt"
+		p.nucleiSeverity = "critical,high,medium,low,info"
+	} else {
+		p.dirWordlist = "/opt/SecLists/Discovery/Web-Content/raft-small-directories.txt"
+		p.nucleiSeverity = "critical,high,medium"
+	}
+
 	switch mode {
 	case db.ExploitationModeDryRun:
 		p.sqlmapLevel = 1
@@ -134,7 +144,10 @@ func resolveScanTailParams(o TailOptions) scanTailParams {
 			p.authPassLimit = "按授权范围与 login_breaker 防锁号约束做充分字典/默认口令验证（遇到预置账号锁定信号立即收手）"
 		}
 	default:
-		if p.isPrivateLab || p.isUnlimited {
+		if p.isPrivateLab && (progProf == nil || progProf.ExploitationMode != db.ExploitationModeNonDestructive) {
+			p.sqlmapLevel = 5
+			p.sqlmapRisk = 3
+		} else if p.isPrivateLab || p.isUnlimited {
 			p.sqlmapLevel = 3
 			p.sqlmapRisk = 2
 		} else {
@@ -182,17 +195,17 @@ func renderScannerFirstGuidance(o TailOptions) string {
 	return fmt.Sprintf(`
 【前台超时纪律（先读这段再开扫描）】
 %s
-- **分层字典策略**：先用精简/技术栈裁剪字典快速验证信号，有命中或高价值目标再扩全量字典；避免盲目对无效静态资源跑大字典。
+- **分层字典策略**：先用精简/技术栈裁剪字典（如 raft-small-directories.txt / API 词表）快速探明信号，高价值目标与 Level ≥ 16 / Unlimited 模式直接推进全量分级字典（%s 等 SecLists 词表）；避免对无效静态资源盲目空转。
 - 前台只放交互式探测与短时可完成的验证。
 
 【扫描器优先（本机已装；只 curl 首页/读 JS 就下结论 = 不合格）】
 - **目录/路径发现**：对**已确认存活、非纯静态托管**的 HTTP 服务（主站/后台/网关）跑目录爆破，再手工看结果：
-  `+"`ffuf -u <base>/FUZZ -w /opt/SecLists/Discovery/Web-Content/raft-small-directories.txt %s -timeout 10 -H \"User-Agent: "+DefaultTargetUserAgent+"\" -mc 200,204,301,302,401,403 -o ffuf.json -of json`"+`
+  `+"`ffuf -u <base>/FUZZ -w %s %s -timeout 10 -H \"User-Agent: "+DefaultTargetUserAgent+"\" -mc 200,204,301,302,401,403 -o ffuf.json -of json`"+`
   全量字典改 `+"`job_start`"+` 后台跑。
   （或 `+"`gobuster dir -u <base> -w 同字典 -t %d %s--randomized -a \""+DefaultTargetUserAgent+"\"`"+`——`+"`--randomized`"+` 打乱字典顺序）。重点关注 401/403 与非常规 200——后台/接口常在这里。
 - **组件/已知 CVE**：先 `+"`search_vulns`"+` 拿到组件对应 CVE，再
-  `+"`nuclei -u <url> -severity critical,high,medium %s -H \"User-Agent: "+DefaultTargetUserAgent+"\" -jsonl -o out.jsonl ${EGRESS_PROXY:+-proxy \"$EGRESS_PROXY\"}`"+`
-  （或直接用 scan_with_nuclei 组命令，它会按平台出口自动带 -proxy，不要重复加）。
+  `+"`nuclei -u <url> -severity %s %s -H \"User-Agent: "+DefaultTargetUserAgent+"\" -jsonl -o out.jsonl ${EGRESS_PROXY:+-proxy \"$EGRESS_PROXY\"}`"+`
+  （或直接用 scan_with_nuclei 组命令，它会按平台出口自动带 -proxy，不要重复加；含 low/info 以便捕获可串联的链式前置暴露）。
   平台配了出口代理（Bash 里 $EGRESS_PROXY 非空）时，手工敲的 nuclei 必须补 `+"`-proxy \"$EGRESS_PROXY\"`"+`；未配置时省略。
   模板量大的全量跑改 `+"`job_start`"+` 后台。空输出 = 无命中，不是失败；有命中必须复验后 report_finding。
 - **带参数的端点**：只有 GET/POST 参数、JSON 字段、cookie 这类输入点才谈注入。先用
@@ -210,9 +223,12 @@ func renderScannerFirstGuidance(o TailOptions) string {
 - **别把扫描器当万能**：扫描器只负责把面铺开，确认与利用仍要按意图做对抗式自检。
 `,
 		bashTimeoutLine,
+		p.dirWordlist,
+		p.dirWordlist,
 		p.ffufRateFlag,
 		p.ffufThreads,
 		gobusterExtra,
+		p.nucleiSeverity,
 		p.nucleiRateFlag,
 		p.sqlmapLevel, p.sqlmapRisk, p.sqlmapThreads,
 		sqlmapModeNote,
@@ -459,16 +475,16 @@ func renderCoverageMatrixPlannerGuidance(o TailOptions) string {
 	switch {
 	case capProf.IsUnlimited:
 		batchCapLine = "**并行覆盖上限（Tier 22 Unlimited）**：不设固定「同轮最多 2 条」限制，按攻击面并行补齐全部缺口维度，同时保留高价值入口的纵深突破。"
-		assetPivotLine = "**深度与收敛（Tier 22 Unlimited）**：不设 `>50` 资产早停墙；高价值入口与 L3/L4 实证优先，并行推进其余未测攻击面直至穷尽收敛。"
+		assetPivotLine = "**基于饱和度切换（Tier 22 Unlimited）**：不设任何固定资产数早停墙；高价值入口与 L3/L4 实证优先，并行推进未测攻击面，仅在完成替代编码/参数源/WinningBypasses 向量饱和验证后再切换。"
 	case capProf.Level == db.CapabilityLevelFiniteMax:
 		batchCapLine = "**同轮矩阵补类上限 ≤ 6 条**：优先高价值入口纵深打穿，同时保持跨面并发覆盖。"
-		assetPivotLine = "**纵深优先（已登记资产 >150 且 high/critical finding = 0 时收敛）**：从已有「未授权 / 配置泄露 / 弱口令 / 对象存储 / 调试·管理接口 / 协议走私」线索选 2–3 条打穿。"
+		assetPivotLine = "**基于饱和度收敛**：不设机械资产数截断墙；确认当前高价值线索与向量组合饱和（切换编码/Content-Type/参数位及 WinningBypasses 仍无突破）后，再向其余正交线索与攻击面切换。"
 	case capProf.Level >= 13:
 		batchCapLine = "**同轮矩阵补类上限 ≤ 4 条**：已有高价值入口时优先纵深打穿，其余预算并行补齐高信号维度。"
-		assetPivotLine = "**纵深优先（已登记资产 >80 且 high/critical finding = 0 时收敛）**：从已有高价值线索选 1–2 条打穿并拿到实证后再继续扩面。"
+		assetPivotLine = "**基于饱和度收敛**：优先从高价值线索选 1–2 条打穿并拿到实证；仅在当前方向达到向量饱和后切换新入口，不因资产数量机械早停。"
 	default:
 		batchCapLine = "**同轮矩阵补类上限 ≤ 2 条**：预算集中于高信号入口，矩阵缺口合并进纵深意图顺带覆盖。"
-		assetPivotLine = "**纵深优先（已登记资产 >40 且 high/critical finding = 0 时收敛）**：停止铺新面，优先从现有线索打穿至少 1 条实证。"
+		assetPivotLine = "**基于饱和度收敛**：优先从现有线索打穿至少 1 条实证；同一入口在更换编码、请求方法与参数位达到饱和后再切换方向。"
 	}
 
 	modeLine := "**当前执行模态 = non_destructive**：只读与可控可逆验证优先，禁止破坏性写入。"
@@ -557,5 +573,5 @@ const execFacePlannerGuidance = `
 【执行面编排（后台作业与攻击链）】
 - 每轮先看 job_status：有已完成的后台作业就把结果取回（job_output）并写回 fact/finding。
 - 攻击链续跳已自动派发继任意图（report_finding 回执里的 chain_intent_id）——不要为同一维度重复派单；如需变体，改参数或换入口。
-- list_facts(q=凭据/token/shell) 复用已拿到的弹药；同一资产同一维度 ≥2 次零产出必须换维度。
+- list_facts(q=凭据/token/shell) 复用已拿到的弹药；仅在当前向量已穷尽替代编码、参数源、WinningBypasses 与协议/方法切换（达到向量饱和）仍无产出时，再切换维度或调用 blackboard_break_plateau 破局。
 `

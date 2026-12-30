@@ -54,12 +54,36 @@ func matchToolWildcard(pattern, name string) bool {
 	return false
 }
 
-func isEssentialTool(t actool.CoreTool, extraPatterns []string) bool {
+func isRoleScopedPin(agentKey, name string) bool {
+	role := strings.TrimPrefix(strings.TrimSpace(agentKey), "worker_")
+	switch SpecialistRole(role) {
+	case RoleFuzzer:
+		return strings.HasPrefix(name, "fuzz_")
+	case RoleStaticResearch:
+		return strings.HasPrefix(name, "cpg_") || strings.HasPrefix(name, "sast_") || name == "taint_spec"
+	case RoleDebuggerTriage:
+		return strings.HasPrefix(name, "debugger_") || name == "forge_dissect_binary_crash"
+	case RoleChaining:
+		return strings.HasPrefix(name, "blackboard_") || name == "forge_verify_chain_pov"
+	case RoleExploitArchitect:
+		return strings.HasPrefix(name, "forge_") || name == "sandbox_verify_deterministic_pov"
+	default:
+		return false
+	}
+}
+
+func isEssentialToolForRole(t actool.CoreTool, agentKey string, extraPatterns []string) bool {
 	if t == nil {
 		return false
 	}
 	name := t.Name()
-	if essentialToolNames[name] || ToolCapabilitiesOf(t).PinEssential {
+	if coreBackboneToolNames[name] || ToolCapabilitiesOf(t).PinEssential {
+		return true
+	}
+	if !actool.InteractiveShellDisabled() && strings.HasPrefix(name, "shell_") {
+		return true
+	}
+	if agentKey != "" && isRoleScopedPin(agentKey, name) {
 		return true
 	}
 	for _, pat := range extraPatterns {
@@ -68,6 +92,10 @@ func isEssentialTool(t actool.CoreTool, extraPatterns []string) bool {
 		}
 	}
 	return false
+}
+
+func isEssentialTool(t actool.CoreTool, extraPatterns []string) bool {
+	return isEssentialToolForRole(t, "", extraPatterns)
 }
 
 func activePinToolPatterns() []string {
@@ -85,30 +113,21 @@ func activePinToolPatterns() []string {
 	return patterns
 }
 
-// essentialToolNames are always visible. They are the "must not lose output"
-// backbone: shell/file access, graph write-back, native HTTP, goal/coverage
-// controls, and the deferred-discovery tools themselves.
-var essentialToolNames = map[string]bool{
+// coreBackboneToolNames are the compact universal backbone tools always kept visible:
+// core shell/file access, graph write-back, primary HTTP transport, and planner control.
+// Domain-specific tools are pinned per specialist role or selected via BM25 slots.
+var coreBackboneToolNames = map[string]bool{
 	"Bash": true, "Read": true, "Write": true, "Edit": true, "MultiEdit": true,
-	"LS": true, "Glob": true, "Grep": true, "WebFetch": true, "WebSearch": true,
-	"TodoWrite": true, "Skill": true,
+	"LS": true, "Glob": true, "Grep": true, "Skill": true,
 	"record_fact": true, "report_finding": true, "insert_assets": true, "save_evidence": true,
-	"node_detail": true, "list_findings": true,
-	"http_request": true, "session_login": true, "http_probe": true, "js_audit": true,
-	"add_intent": true, "prove_goal": true, "goal_met": true, "graph_overview": true,
-	"list_facts": true, "audit_finding": true, "lookup_platform_taxonomy": true, "add_task_scope": true,
-	"set_goals": true, "add_hint": true,
-	"get_finding_traffic": true, "get_task_node_detail": true,
-	"traffic_search": true, "traffic_get": true, "bind_finding_traffic": true,
-	"blackboard_get_state": true, "blackboard_promote_chain": true, "blackboard_bridge_chains": true, "blackboard_break_plateau": true,
-	"resolve_exploit_chains": true, "record_primitive": true, "forge_verify_chain_pov": true, "diff_responses": true,
-	"bypass_probe_oracle": true, "payload_craft_adaptive": true, "payload_transform_pipeline": true, "bypass_record_winning": true,
-	"payload_corpus_search": true, "payload_corpus_get": true, "payload_corpus_wordlists": true,
-	"request_human_browser_clearance": true,
-	"ext_browser_matrix":              true, "ext_acquire_and_audit": true, "ext_dynamic_probe": true, "ext_craft_ipc_fuzz": true,
-	"web_test_auth_matrix": true, "web_test_race_condition": true, "web_rscan": true, "web_crawl_spa": true,
-	"fuzz_param": true, "post_exploit_handoff": true,
+	"node_detail": true, "list_findings": true, "http_request": true,
+	"add_intent": true, "prove_goal": true, "graph_overview": true,
 }
+
+// essentialToolNames aliases coreBackboneToolNames for backward compatibility.
+var essentialToolNames = coreBackboneToolNames
+
+const minDomainBM25Slots = 28
 
 type toolQueryCtxKey struct{}
 
@@ -134,6 +153,7 @@ func applyToolVisibility(ctx context.Context, tools []actool.CoreTool, def Defer
 		return tools, def
 	}
 	pinPatterns := activePinToolPatterns()
+	agentKey := AgentKeyFromContext(ctx)
 	deferredSet := make(map[string]bool, len(def.Deferred))
 	for _, n := range def.Deferred {
 		deferredSet[n] = true
@@ -146,7 +166,7 @@ func applyToolVisibility(ctx context.Context, tools []actool.CoreTool, def Defer
 			continue
 		}
 		visible++
-		if isEssentialTool(t, pinPatterns) {
+		if isEssentialToolForRole(t, agentKey, pinPatterns) {
 			presentEssential++
 			continue
 		}
@@ -156,6 +176,9 @@ func applyToolVisibility(ctx context.Context, tools []actool.CoreTool, def Defer
 		return tools, def
 	}
 	need := limit - presentEssential
+	if limit >= defaultToolVisibilityLimit && need < minDomainBM25Slots {
+		need = minDomainBM25Slots
+	}
 	if need < 0 {
 		need = 0
 	}
@@ -165,10 +188,9 @@ func applyToolVisibility(ctx context.Context, tools []actool.CoreTool, def Defer
 
 	selected := map[string]bool{}
 	query := toolQueryFromContext(ctx)
-	var cachedIdx *bm25Index
 	if query != "" && need > 0 {
-		cachedIdx = buildToolBM25(tools)
-		for _, n := range cachedIdx.search(query, need) {
+		candIdx := buildToolBM25(candidates)
+		for _, n := range candIdx.search(query, need) {
 			selected[n] = true
 		}
 	}
@@ -201,15 +223,16 @@ func applyToolVisibility(ctx context.Context, tools []actool.CoreTool, def Defer
 			def.GlobalNames = append(def.GlobalNames, name)
 			seenGlobal[name] = true
 		}
-		if def.Unlock != nil {
-			def.Unlock.Add(name)
+		if def.Unlock == nil {
+			def.Unlock = actool.NewUnlockSet()
 		}
+		def.Unlock.Add(name)
 	}
 	if len(def.Deferred) == 0 {
 		return tools, def
 	}
 	// BM25 discovery tool: supplemental to the SDK's keyword SearchExtraTools.
-	tools = append(tools, buildToolSearchToolWithIndex(tools, deferredSet, cachedIdx))
+	tools = append(tools, buildToolSearchToolWithIndex(tools, deferredSet, nil))
 	return tools, def
 }
 

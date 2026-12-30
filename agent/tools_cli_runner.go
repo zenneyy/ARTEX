@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent/validators"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
@@ -27,21 +30,187 @@ var allowedCLIRunners = map[string]bool{
 	"httpx":     true,
 }
 
-func sanitizeCLIExtraArgs(extra []string) ([]string, error) {
+func isSafeAlphaNumTokenList(val string) bool {
+	if strings.TrimSpace(val) == "" {
+		return false
+	}
+	for _, r := range val {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == ',' || r == '.') {
+			return false
+		}
+	}
+	return !strings.Contains(val, "..")
+}
+
+func isSafePositiveIntArg(val string, minVal, maxVal int) bool {
+	n, err := strconv.Atoi(strings.TrimSpace(val))
+	if err != nil {
+		return false
+	}
+	return n >= minVal && n <= maxVal
+}
+
+func isAllowedCLIConfinedPath(ctx context.Context, runDir, rawPath string, allowedRoots []string, allowCleanRel bool) bool {
+	cleaned := strings.TrimSpace(normalizeCrossOSPath(rawPath))
+	if cleaned == "" || strings.Contains(cleaned, "..") || strings.ContainsAny(cleaned, "\r\n\x00;`$&|><") {
+		return false
+	}
+	if strings.HasPrefix(cleaned, "-") {
+		return false
+	}
+	// Check explicit allowed system directories first (clean prefix match without traversal).
+	slashPath := filepath.ToSlash(filepath.Clean(cleaned))
+	if filepath.IsAbs(cleaned) || strings.HasPrefix(slashPath, "/") {
+		for _, root := range allowedRoots {
+			r := strings.TrimSpace(root)
+			if r == "" {
+				continue
+			}
+			rc := strings.TrimSuffix(filepath.ToSlash(filepath.Clean(r)), "/")
+			if slashPath == rc || strings.HasPrefix(slashPath, rc+"/") {
+				return true
+			}
+		}
+		if strings.TrimSpace(runDir) != "" {
+			if _, err := resolveConfinedTaskPath(ctx, runDir, cleaned, false); err == nil {
+				return true
+			}
+		}
+		return false
+	}
+	if guard.IsUnsafePartialOrRootedPath(cleaned) {
+		return false
+	}
+	if allowCleanRel {
+		return !strings.HasPrefix(slashPath, "/") && !strings.HasPrefix(slashPath, "../")
+	}
+	if strings.TrimSpace(runDir) != "" {
+		if _, err := resolveConfinedTaskPath(ctx, runDir, cleaned, false); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func allowedWordlistRoots() []string {
+	roots := []string{
+		"/opt/SecLists",
+		"/usr/share/seclists",
+		"/usr/share/wordlists",
+		"/usr/share/dirb",
+		"/usr/share/dirbuster",
+	}
+	if envDir := strings.TrimSpace(os.Getenv("ARTEX_WORDLIST_DIR")); envDir != "" {
+		roots = append(roots, envDir)
+	}
+	return roots
+}
+
+func allowedNucleiTemplateRoots() []string {
+	roots := []string{
+		"/opt/nuclei-templates",
+		"/root/nuclei-templates",
+		"/usr/share/nuclei-templates",
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		roots = append(roots, filepath.Join(home, "nuclei-templates"))
+	}
+	if envDir := strings.TrimSpace(os.Getenv("NUCLEI_TEMPLATES_DIR")); envDir != "" {
+		roots = append(roots, envDir)
+	}
+	return roots
+}
+
+func validatePerToolFlagWithValue(ctx context.Context, toolName, runDir, flag, val string) error {
+	switch toolName {
+	case "ffuf":
+		switch flag {
+		case "-w", "--wordlist", "-wordlist":
+			if !isAllowedCLIConfinedPath(ctx, runDir, val, allowedWordlistRoots(), false) {
+				return fmt.Errorf("ffuf wordlist 路径超出允许的字典/任务目录: %q", val)
+			}
+			return nil
+		case "-t", "--threads":
+			if !isSafePositiveIntArg(val, 1, 200) {
+				return fmt.Errorf("ffuf -t 必须为 1..200 整数: %q", val)
+			}
+			return nil
+		case "-mc", "-fc", "-fs", "-fw", "-fl", "-mr", "-fr", "-rate", "-p", "-timeout", "-recursion-depth", "-x", "-h", "-d":
+			return nil
+		}
+	case "gobuster":
+		switch flag {
+		case "-w", "--wordlist", "-wordlist":
+			if !isAllowedCLIConfinedPath(ctx, runDir, val, allowedWordlistRoots(), false) {
+				return fmt.Errorf("gobuster wordlist 路径超出允许的字典/任务目录: %q", val)
+			}
+			return nil
+		case "-t", "--threads":
+			if !isSafePositiveIntArg(val, 1, 200) {
+				return fmt.Errorf("gobuster -t 必须为 1..200 整数: %q", val)
+			}
+			return nil
+		case "-x", "-s", "-b", "--delay", "--timeout", "-a", "-h", "-c":
+			return nil
+		}
+	case "subfinder":
+		switch flag {
+		case "-t":
+			if !isSafePositiveIntArg(val, 1, 200) {
+				return fmt.Errorf("subfinder -t 必须为 1..200 整数: %q", val)
+			}
+			return nil
+		case "-rl", "-timeout", "-sources", "-exclude-sources", "-es":
+			return nil
+		}
+	case "sqlmap":
+		switch flag {
+		case "--risk":
+			if !isSafePositiveIntArg(val, 1, 3) {
+				return fmt.Errorf("sqlmap --risk 必须为 1..3: %q", val)
+			}
+			return nil
+		case "--level":
+			if !isSafePositiveIntArg(val, 1, 5) {
+				return fmt.Errorf("sqlmap --level 必须为 1..5: %q", val)
+			}
+			return nil
+		case "--tamper":
+			if !isSafeAlphaNumTokenList(val) || strings.Contains(val, "/") || strings.Contains(val, "\\") {
+				return fmt.Errorf("sqlmap --tamper 仅允许安全脚本名列表: %q", val)
+			}
+			return nil
+		case "-p", "--dbms", "--technique", "--threads", "--delay", "--timeout", "--retries", "--user-agent", "--crawl", "--cookie", "--headers":
+			return nil
+		}
+	case "nuclei":
+		switch flag {
+		case "-t", "--templates", "-templates":
+			if !isAllowedCLIConfinedPath(ctx, runDir, val, allowedNucleiTemplateRoots(), true) {
+				return fmt.Errorf("nuclei 模板路径超出允许目录: %q", val)
+			}
+			return nil
+		case "-severity", "-s", "-tags", "-etags", "-rl", "-c", "-timeout", "-retries", "-h", "-es", "-itags":
+			return nil
+		}
+	}
+	return fmt.Errorf("extra_args 参数 %q 对工具 %q 未列入允许清单", flag, toolName)
+}
+
+func sanitizeCLIExtraArgsForTool(ctx context.Context, toolName, runDir string, extra []string) ([]string, error) {
+	tool := strings.ToLower(strings.TrimSpace(toolName))
 	out := make([]string, 0, len(extra))
-	for _, raw := range extra {
-		arg := strings.TrimSpace(raw)
+	for i := 0; i < len(extra); i++ {
+		arg := strings.TrimSpace(extra[i])
 		if arg == "" {
 			continue
 		}
-		if strings.ContainsAny(arg, "\r\n\x00;`$&|><=") {
-			return nil, fmt.Errorf("extra_args 含非法控制、赋值(=)或注入字符: %q", arg)
+		if strings.ContainsAny(arg, "\r\n\x00;`$&|><") {
+			return nil, fmt.Errorf("extra_args 含非法控制或注入字符: %q", arg)
 		}
-		low := strings.ToLower(arg)
+		flagPart, eqVal, hasEq := strings.Cut(arg, "=")
+		low := strings.ToLower(strings.TrimSpace(flagPart))
 		if low == "--eval" || low == "-e" ||
-			low == "-t" || low == "-w" ||
-			low == "--templates" || low == "-templates" ||
-			low == "--wordlist" || low == "-wordlist" ||
 			low == "--workflows" || low == "-workflows" ||
 			low == "--os-pwn" || low == "--os-bof" ||
 			low == "--sql-shell" || low == "--file-write" ||
@@ -49,9 +218,42 @@ func sanitizeCLIExtraArgs(extra []string) ([]string, error) {
 			strings.HasPrefix(low, "--exec") || strings.HasPrefix(low, "--os-cmd") || strings.HasPrefix(low, "--os-shell") {
 			return nil, fmt.Errorf("extra_args 包含禁止的高危或越界参数: %q", arg)
 		}
+		requiresPerToolCheck := hasEq ||
+			low == "-t" || low == "-w" ||
+			low == "--templates" || low == "-templates" ||
+			low == "--wordlist" || low == "-wordlist" ||
+			low == "--tamper" || low == "--risk" || low == "--level"
+		if requiresPerToolCheck {
+			val := eqVal
+			consumedNext := false
+			if !hasEq {
+				if i+1 >= len(extra) {
+					return nil, fmt.Errorf("extra_args 参数 %q 缺少值", arg)
+				}
+				nextArg := strings.TrimSpace(extra[i+1])
+				if nextArg == "" || strings.ContainsAny(nextArg, "\r\n\x00;`$&|><") {
+					return nil, fmt.Errorf("extra_args 参数 %q 的值非法: %q", arg, nextArg)
+				}
+				val = nextArg
+				consumedNext = true
+			}
+			if err := validatePerToolFlagWithValue(ctx, tool, runDir, low, val); err != nil {
+				return nil, err
+			}
+			out = append(out, arg)
+			if consumedNext {
+				out = append(out, val)
+				i++
+			}
+			continue
+		}
 		out = append(out, arg)
 	}
 	return out, nil
+}
+
+func sanitizeCLIExtraArgs(extra []string) ([]string, error) {
+	return sanitizeCLIExtraArgsForTool(context.Background(), "", "", extra)
 }
 
 // lookupRunnerBinary resolves a binary on the active execution plane (remote runner or local host).
@@ -144,7 +346,7 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 			if sErr := t.checkProgramScannerAllowed(toolName); sErr != nil {
 				return toolError("【Program Profile 扫描器限制】" + sErr.Error()), nil
 			}
-			safeExtra, argErr := sanitizeCLIExtraArgs(in.ExtraArgs)
+			safeExtra, argErr := sanitizeCLIExtraArgsForTool(ctx, toolName, t.runDir, in.ExtraArgs)
 			if argErr != nil {
 				return toolError("【参数安全拦截】" + argErr.Error()), nil
 			}

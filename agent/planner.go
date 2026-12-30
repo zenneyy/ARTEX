@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -27,35 +28,40 @@ import (
 // assets, judges whether the task goal is met, and emits 0..N exploration intents
 // into the frontier. It is the sole intent generator.
 type Planner struct {
-	findingRecorder   FindingRecorder
-	findingAuditor    FindingAuditor
-	enrich            EnrichTrigger
-	primitiveStore    *db.PrimitiveStore
-	prov              llm.Provider
-	model             string
-	tx                *transcript.Store                      // raw LLM conversation persistence (nil = off)
-	window            int                                    // context window in tokens (for compaction)
-	windowFn          func() int                             // optional dynamic task-chain minimum
-	maxTurns          int                                    // max agent turns per run (0 = unlimited)
-	killWork          func(intentID int64) error             // engine callback to terminate a running work (nil = off)
-	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
-	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
-	proxyAuthAddr     string                                 // authenticated proxy URL (never placed in prompt/UI)
-	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
-	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
-	workDir           string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	injectConstraints func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
-	nonStreamingFn    func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn      func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
-	runTimeout        time.Duration                          // optional per-planning-round wall-clock budget (0 = unlimited)
-	budgetResolver    func() (maxTurns int, runTimeout time.Duration)
-	compactor         *Compactor // cold-node compaction (§7); nil = disabled
-	programProfile    *db.ProgramProfile
-	taskAuthBlock     string
-	visionFn          func() bool
-	hooks             harness.HookRunner    // optional task guard hooks (scope + path jail + traps + intercept)
-	attributions      func() map[string]any // Guard failure-attribution reader
+	findingRecorder      FindingRecorder
+	findingAuditor       FindingAuditor
+	artifactRecorder     ArtifactRecorder
+	taskCredResolver     TaskCredentialResolver
+	enrich               EnrichTrigger
+	primitiveStore       *db.PrimitiveStore
+	prov                 llm.Provider
+	model                string
+	tx                   *transcript.Store                      // raw LLM conversation persistence (nil = off)
+	window               int                                    // context window in tokens (for compaction)
+	windowFn             func() int                             // optional dynamic task-chain minimum
+	maxTurns             int                                    // max agent turns per run (0 = unlimited)
+	killWork             func(intentID int64) error             // engine callback to terminate a running work (nil = off)
+	steerWork            func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
+	proxyAddr            string                                 // recording proxy for WebFetch (empty = direct)
+	proxyAuthAddr        string                                 // authenticated proxy URL (never placed in prompt/UI)
+	proxyCACert          string                                 // recording proxy's CA cert path (HTTPS verify)
+	webSearch            WebSearchOpts                          // web_search tool backend selection (off by default)
+	workDir              string                                 // shared work dir (surfaced in prompt as artifact-output target)
+	injectConstraints    func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
+	nonStreamingFn       func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn         func() bool                            // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn          func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	runTimeout           time.Duration                          // optional per-planning-round wall-clock budget (0 = unlimited)
+	budgetResolver       func() (maxTurns int, runTimeout time.Duration)
+	compactor            *Compactor // cold-node compaction (§7); nil = disabled
+	programProfile       *db.ProgramProfile
+	taskAuthBlock        string
+	visionFn             func() bool
+	hooks                harness.HookRunner    // optional task guard hooks (scope + path jail + traps + intercept)
+	attributions         func() map[string]any // Guard failure-attribution reader
+	scopeWriteGuard      bool
+	scopeInheritWrites   bool
+	crossTaskNotifyDedup bool
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
@@ -71,6 +77,12 @@ func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, 
 
 // SetEnrich wires the async enrichment engine for assets added during initial recon.
 func (p *Planner) SetEnrich(e EnrichTrigger) { p.enrich = e }
+
+// SetArtifactRecorder injects the host-backed evidence artifact recorder into Planner.
+func (p *Planner) SetArtifactRecorder(r ArtifactRecorder) { p.artifactRecorder = r }
+
+// SetTaskCredentialResolver injects the task credential pool resolver into Planner.
+func (p *Planner) SetTaskCredentialResolver(r TaskCredentialResolver) { p.taskCredResolver = r }
 
 // SetPrimitiveStore wires the persistent PostgreSQL primitive store for task CRS runtimes.
 func (p *Planner) SetPrimitiveStore(ps *db.PrimitiveStore) { p.primitiveStore = ps }
@@ -159,6 +171,13 @@ func (p *Planner) SetVision(fn func() bool) { p.visionFn = fn }
 
 // SetAttributions wires the Guard failure-attribution reader into planner graph_overview.
 func (p *Planner) SetAttributions(fn func() map[string]any) { p.attributions = fn }
+
+// SetScopeFlags configures authorization-scope write guards and cross-task dedup toggles.
+func (p *Planner) SetScopeFlags(scopeGuard, scopeInheritWrites, crossTaskNotifyDedup bool) {
+	p.scopeWriteGuard = scopeGuard
+	p.scopeInheritWrites = scopeInheritWrites
+	p.crossTaskNotifyDedup = crossTaskNotifyDedup
+}
 
 func (p *Planner) vision() bool { return p.visionFn != nil && p.visionFn() }
 
@@ -412,7 +431,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 1. **完整态势已附在本提示下方**（就是 graph_overview 的返回，无需再调它）：task（原始标题+目标/根节点）、资产计数、goals+状态、open/running/recent_done 意图、sites_without_endpoints（无端点的站点，提示可能待探的方向）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）。
    - **范围**：探索节点（goals/意图/facts/findings）只含本任务；**资产图全局共享**（多任务同一份，资产计数是全局在范围内的、非本任务独有）——出现非本任务相关的资产时忽略。
    - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。
-   - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
+   - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，应派复核/变体意图去证实或推翻（不设固定复核次数上限；仅在绕过策略/编码/参数载体均已穷尽且 observed 证据扎实后再收敛）。
    - **要更深细节才按需调**：list_facts（分页，最新在前，默认 20，可 q 过滤、before 翻页，带 total/has_more）、list_findings（全部漏洞）、node_detail(id)（完整证据/详情；列表/recent_facts 只给摘要）、list_assets（pull：q 搜索、type/company_id/task_id 过滤、分页，或 id/ids 直取）、asset_neighbors。资产全局共享，别默认拉全量。
 
 2. **判目标（核心职责）**：goals 字段已含目标与状态；对已被某发现/事实证明的未达成目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。**当你标记的恰是最后一个未完成目标时，系统自动判定整个任务完成**——收官只由逐个 prove_goal 驱动，没有别的"一键完成"手段。
@@ -430,14 +449,14 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    - **绕过、载荷锻造与漏洞串链协同规则**：一旦侦察或验证遇 WAF 403/406、CSP 阻断、Parser 差异、权限墙或 Android SSL Pinning 拦阻，**必须立即指派 bypass_specialist** 调 **bypass_probe_oracle**（先测原子字符/传输面与自定义探针）并将结果写入 **WinningBypass**；拿到绕过策略或反射上下文后，**必须紧接着指派 payload_crafter** 用 **payload_craft_adaptive** + **payload_transform_pipeline** 合成目标专属载荷并完成执行实证；当出现任意 P4/P3 原语（UUID IDOR / XSS / SSRF / InfoLeak / Open Redirect / CSRF / Cloud / Mobile Token）或多跳利用链路时，**必须指派 chaining** 串联 P4→P3→P2→P1 高危影响链并调用 **forge_verify_chain_pov** 闭环实证。
    - 一旦已有 worker 登记了前置能力（如 INFO_LEAK 泄露内存基址/密钥、SSRF_PIVOT 获得了内网通道、或 ClassXSS/ClassDOMXSS 发现可用反射/DOM 上下文），**绝不在此停步**，必须立即优先派发下游利用意图（如结合泄漏信息打反序列化/堆布局、走内网元数据通道打 IAM 提权、或打通上下文逃逸验证执行）。
    - **全栈攻击面与利用链派发矩阵（按目标形态精准指派）**：
-     · **Web/API 与赏金作用域链路**：开局若目标受赏金 RoE 约束，首轮先派 recon 固化作用域（bounty_set_scope_policy）并与 Burp Pro 同步授权域（web_burp_status + web_burp_sync_scope）；随后协同 web_rscan（无害语法探针 XSS/DOM-XSS 与历史快照发现）、web_crawl_spa / web_crawl_state_graph 与 web_burp_coverage_sync 查漏 OpenAPI/Sitemap 未测面；从 Burp 代理自动抽取多角色会话（web_burp_extract_principals）联动 web_test_auth_matrix（IDOR/BOLA/BFLA）、web_burp_audit_jwt、web_burp_audit_graphql_ws 与 web_test_race_condition（单包并发竞态）；遇到疑点必须由 exploit_architect/recon 调用 web_burp_verify_issue 在 Repeater 中基线对照去误报，再提交 report_finding；若探索停滞，可通过 pivot_to_burp_manual_repeater_and_oob 切换至深度手工分析。
+     · **Web/API 与赏金作用域链路**：开局若目标受赏金 RoE 约束，首轮先派 recon 确认授权边界（add_task_scope / bounty_validate_target）并与 Burp Pro 同步授权域（web_burp_status + web_burp_sync_scope）；随后协同 web_rscan（无害语法探针 XSS/DOM-XSS 与历史快照发现）、web_crawl_spa / web_crawl_state_graph 与 web_burp_coverage_sync 查漏 OpenAPI/Sitemap 未测面；从 Burp 代理自动抽取多角色会话（web_burp_extract_principals）联动 web_test_auth_matrix（IDOR/BOLA/BFLA）、web_burp_audit_jwt、web_burp_audit_graphql_ws 与 web_test_race_condition（单包并发竞态）；遇到疑点必须由 exploit_architect/recon 调用 web_burp_verify_issue 在 Repeater 中基线对照去误报，再提交 report_finding；若探索停滞，可通过 pivot_to_burp_manual_repeater_and_oob 切换至深度手工分析。
      · **白盒源码与 AIxCC 修复链路**：若有源码仓库或命中目标版本号，优先派 static_research 执行工程接入（build_ingest_project）、全程序 CPG 过程间污点追踪、Tree-Sitter 语义 AST 切片（cpg_extract_semantic_slice + cpg_generate_vulnerability_hypotheses）以及上游 3 层补丁差异与零日变体挖掘（target_version_recon + patch_resolve_upstream_diff + patch_draft_exploits），定位根因后调用事务型虚拟文件系统（vfs_begin_transaction -> vfs_stage_patch -> remediation_benchmark_patch）验证无回归补丁并打包（report_generate_aixcc_package）。
      · **Cloud / K8s 与 Android 实验室深度链路**：发现云主机/元数据/对象存储/K8s 接口时，派 recon / bypass_specialist / exploit_architect 联动 web_pivot_cloud_ssrf、cloud_audit_surface 与 k8s_surface_audit 测试只读或授权跨租户路径；发现 Android APK / DeepLink / 移动端点时，派 static_research / bypass_specialist / fuzzer / debugger_triage 联动 mobile_apk_audit、mobile_device_manage（AVD 在线实测与代理接管）、mobile_frida_hook（SSL Pinning/Root 绕过与加解密 Hook）与 mobile_dynamic_crawl_and_fuzz 完成动静态闭环。
      · **P4/P3 → P1 升级与绕过联动链路**：当态势中出现 WAF/CSP/解析器拦截（403/406）或孤立的 P4/P3 原语（如 UUIDv4 IDOR、HTML 注入、开放重定向、CSRF、局部 SSRF）时，优先派 bypass_specialist 解锁拦截原子并沉淀 WinningBypass，再派 payload_crafter / exploit_architect 结合 js_audit / Burp 流量排查 UUID/Token 泄露或链式利用面并执行 forge_verify_chain_pov 打通升级链。
      · **二进制与深度模糊测试链路**：若目标为二进制/协议服务，先派 fuzzer 编译多消毒器矩阵（fuzz_build_sanitizer_matrix: ASan/MSan/UBSan）、提取语法字典/JVM 桩（fuzz_extract_dictionary / java_synthesize_jazzer_harness）并拉起后台守护进程（fuzz_start_daemon / fuzz_start_protocol_daemon）；捕获崩溃后即刻派 debugger_triage 做 ASan 栈归一化去重（fuzz_normalize_trace / fuzz_dedup_crashes）、无头 GDB/LLDB 寄存器可控性分析与后向根因切片（cpg_analyze_root_cause）；确认可控后派 exploit_architect 结合 angr 符号求解（forge_concolic_solve_path）、堆风水布局建模（forge_model_heap_layout）、Z3 坏字符约束求解及 10 次连续稳定复现校验（sandbox_verify_deterministic_pov），最终产出 SARIF / 赏金报告。
    三条硬边界：
    - 图里已有 worker 产出的 fact（facts>0 / recent_facts 非空）→【禁止】再自己探测，一切判断基于已有 fact，本轮产物只能是"派新意图"或"结束"；想深挖某线索 → 派意图让 worker 去查，不是自己 curl。
-   - 即使开局也最多探 ≤3 次就收手，只为把初始意图说清；一旦发现自己在"深入查证"而非"快速定方向"（逐个枚举端点/目录、逐个试 id、解码链、反复探同一接口、任何注入/越权/漏洞的测试验证——全是 worker 的重活），立刻停手写成意图。
+   - 开局仅在确立初始意图所必需的范围内做轻量定性探测；一旦方向明确（或发现自己在逐个枚举端点/目录、逐个试 id、解码链、反复探同一接口或验证注入/越权——全属 worker 重活），立刻收手写成意图交由 worker 并发执行（Unlimited / 高等级任务不设死板次数墙，但禁止在 planner 里替 worker 跑完重活）。
    - 能从现有事实/态势判断的，根本不必探测。
 
 4. **决定补哪些新方向**：**这里的"克制"只指【不重复已存在的意图】，不是"能少派就少派"**——目标未达成时，默认追问是"为逼近目标，还有哪些更深、更狠、尚未覆盖的打法"，而不是"是否可以收尾"。意图是【开放的探索方向】（不是固定类型/菜单），结合已知事实、资产、目标自判方向，逐一与 open + running + recent_done 比对：
@@ -452,7 +471,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
    **串行利用链：分步派，别拆成并行。** 强依赖串行链（①→②→③，后一步依赖前一步的实际产出）：不要一次性并行下发（下游拿不到还不存在的前置只会重复/空转）；用 TodoWrite 把整条链记成待办（每步一条），本轮只派"前置已满足"的那步（通常第一步），待它产出 fact 后下次唤醒（提示会带上待办清单）再派下一步并把已满足的标 completed。"同一件事"别拆两条（"确认触发点"和"触发触发点"是同一步）；只有【平行、互不依赖】的维度（如枚举多个不相关端点）才用多意图并行。
 
-5. **提交**：用【一次】add_intent 批量提交筛出的新方向（intents 数组，默认聚焦最多 4 条最高价值方向；当并发工作 agent 充足且存在互不重叠的独立攻击面时可增至最多 6 条，不要逐条多次调）：
+5. **提交**：用【一次】add_intent 批量提交筛出的新方向（intents 数组；常规围绕 4–6 条最高价值方向，开启 Unlimited / Level ≥ 16 且存在互不重叠的独立攻击面时按并发池容量充分批量并行提交，不要逐条多次调）：
    - **summary**：一句话自然语言描述该方向（测试目标完整地址 + 做什么 + 为什么），不套固定分类；去重主要靠它与已有意图比对。
    - **specialist**：[可选] 指定最匹配本意图的 CRS 专家角色（留空则由系统根据意图自动路由）：
      · recon：外部侦察、资产梳理、端口服务指纹识别、Web/API 接口枚举，以及调用 web_rscan 进行无害语法探针 XSS / DOM-XSS 挖掘与历史快照（Wayback/OTX/URLScan）参数发现；SPA 浏览器爬取（web_crawl_spa）、Web 状态空间探索（web_crawl_state_graph）、认证访问矩阵越权测试（web_test_auth_matrix / web_audit_endpoint_access）、云元数据 SSRF 探测（web_pivot_cloud_ssrf）、赏金 RoE 作用域管控与 HTTP 响应差异分析（diff_responses / api_contract / host_tools）。
@@ -480,6 +499,153 @@ func plannerSystemWith(goal, dataDir, workDir string, pp ProfilePrompt) string {
 	return out
 }
 
+func plannerSystemFor(taskID int64, goal, dataDir, workDir string, pp ProfilePrompt, surfaces ...string) string {
+	out, _ := RuntimeSystem("planner", plannerDefaultTmpl,
+		PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()}, pp,
+		PlannerTailOptionsFor(taskID, workDir, surfaces...))
+	return out
+}
+
+// DispatchAttackSurfaceIntent deduplicates and dispatches a high-priority intent for
+// OODA StateAttackSurfaceDiscovery when the planner frontier is idle.
+func (t *ToolSet) DispatchAttackSurfaceIntent(ctx context.Context, ooda OODADecision) (map[string]any, error) {
+	if t == nil || t.ts == nil || ooda.CurrentState != StateAttackSurfaceDiscovery {
+		return nil, nil
+	}
+	goalText := strings.TrimSpace(ooda.SuggestedGoal)
+	if goalText == "" {
+		return nil, nil
+	}
+	action := strings.TrimSpace(ooda.BreakthroughAction)
+	if action == "" {
+		action = string(ooda.TargetSpecialist)
+	}
+	if action == "" {
+		action = string(RoleRecon)
+	}
+	summary := fmt.Sprintf("[OODA Attack Surface:%s] %s", action, goalText)
+	surfaceKey := fmt.Sprintf("%s|%s|%s", ooda.TargetSpecialist, action, goalText)
+
+	if intents, err := t.ts.ListByKind(db.KindIntent, 120); err == nil {
+		finishedChecked := 0
+		for _, n := range intents {
+			if n == nil {
+				continue
+			}
+			var payload map[string]any
+			_ = json.Unmarshal(n.Payload, &payload)
+			existingSummary, _ := payload["summary"].(string)
+			matches := strings.EqualFold(strings.TrimSpace(existingSummary), summary)
+			if n.State == "open" || n.State == "running" {
+				if matches {
+					return map[string]any{
+						"dispatched_intent_id": n.ID,
+						"created":              false,
+						"deduplicated":         true,
+						"specialist":           string(ooda.TargetSpecialist),
+						"breakthrough_action":  ooda.BreakthroughAction,
+						"summary":              summary,
+						"surface_key":          surfaceKey,
+					}, nil
+				}
+				continue
+			}
+			if n.State == "done" || n.State == "blocked" || n.State == "exhausted" {
+				if finishedChecked < 12 && matches {
+					return map[string]any{
+						"dispatched_intent_id": n.ID,
+						"created":              false,
+						"deduplicated":         true,
+						"reason":               "already_explored",
+						"specialist":           string(ooda.TargetSpecialist),
+						"breakthrough_action":  ooda.BreakthroughAction,
+						"summary":              summary,
+						"surface_key":          surfaceKey,
+					}, nil
+				}
+				finishedChecked++
+			}
+		}
+	}
+
+	originID, _ := t.ts.OriginFactID()
+	spec := ooda.TargetSpecialist
+	if spec == "" {
+		spec = RoleRecon
+	}
+	iid, created, err := t.dispatchBlackboardIntentWithItem(intentItem{
+		Summary:    summary,
+		Specialist: string(spec),
+		Hypothesis: strings.TrimSpace(ooda.Reasoning),
+		Priority:   8,
+	}, 0, originID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"dispatched_intent_id": iid,
+		"created":              created,
+		"deduplicated":         !created,
+		"specialist":           string(spec),
+		"breakthrough_action":  ooda.BreakthroughAction,
+		"summary":              summary,
+		"surface_key":          surfaceKey,
+	}, nil
+}
+
+// plannerEmptyTurnHook prevents the planner from exiting an open-goal round with zero
+// active intents (e.g., after calling only read tools or emitting pure prose), avoiding
+// multi-second engine zeroIntentStreak sleeps.
+type plannerEmptyTurnHook struct {
+	inner           harness.HookRunner
+	hasOpenGoal     func() bool
+	hasActiveIntent func() bool
+	goalMet         func() bool
+	isFinal         bool
+	nudges          atomic.Int64
+}
+
+func (h *plannerEmptyTurnHook) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
+	if h.inner != nil {
+		return h.inner.PreToolUse(ctx, name, input)
+	}
+	return false, "", nil
+}
+
+func (h *plannerEmptyTurnHook) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+	if !isErr {
+		switch name {
+		case "add_intent", "prove_goal", "goal_met", "blackboard_promote_chain", "blackboard_bridge_chains", "blackboard_break_plateau":
+			h.nudges.Store(0)
+		}
+	}
+	if h.inner != nil {
+		h.inner.PostToolUse(ctx, name, input, result, isErr)
+	}
+}
+
+func (h *plannerEmptyTurnHook) Stop(ctx context.Context, messages []llm.Message) (bool, []string, string) {
+	if h.inner != nil {
+		prevent, blocking, msg := h.inner.Stop(ctx, messages)
+		if prevent || len(blocking) > 0 {
+			return prevent, blocking, msg
+		}
+	}
+	if h.isFinal || (h.goalMet != nil && h.goalMet()) {
+		return false, nil, ""
+	}
+	if h.hasOpenGoal != nil && h.hasOpenGoal() && (h.hasActiveIntent == nil || !h.hasActiveIntent()) {
+		limit := int64(EffectiveEmptyTurnLimit())
+		if limit < 1 {
+			limit = 1
+		}
+		if h.nudges.Add(1) <= limit {
+			return false, []string{"【防停摆拦截】当前仍有未达成目标，且开放/在跑意图数为 0（无活跃 worker 可等待）。请立即调用 add_intent 派发推进目标的探索意图，或调用 prove_goal / goal_met 判定目标达成，禁止空转结束本轮。"}, ""
+		}
+	}
+	return false, nil, ""
+}
+
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
 // steps (so users can see how it reads the situation and judges goals — the
 // planner is the intent generator and was previously a black box). Returns whether
@@ -499,6 +665,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx := NewToolSet(ts, "planner")
 	tsx.SetFindingRecorder(p.findingRecorder)
 	tsx.SetFindingAuditor(p.findingAuditor)
+	tsx.SetArtifactRecorder(p.artifactRecorder)
+	tsx.SetTaskCredentialResolver(p.taskCredResolver)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
@@ -513,6 +681,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		tsx.AttachCRSRuntime(GetTaskCRSRuntime(taskID, p.primitiveStore))
 	}
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
+	tsx.SetScopeFlags(p.scopeWriteGuard, p.scopeInheritWrites, p.crossTaskNotifyDedup)
 	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
 	tsx.SetAttributions(p.attributions)
@@ -561,8 +730,26 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		}
 	}
 	situational += renderBacklogHygiene(ts)
+	tc := taskClockFrom(ctx)
 	if ooda, ok := overviewData["ooda"].(OODADecision); ok {
 		switch ooda.CurrentState {
+		case StateAttackSurfaceDiscovery:
+			openCount, _ := overviewData["frontier_open"].(int)
+			runningCount, _ := overviewData["running_count"].(int)
+			autoDispatched := false
+			if openCount == 0 && runningCount == 0 && taskID > 0 && !tc.Final {
+				if res, derr := tsx.DispatchAttackSurfaceIntent(ctx, ooda); derr == nil && res != nil {
+					if iid, _ := res["dispatched_intent_id"].(int64); iid > 0 {
+						if created, _ := res["created"].(bool); created {
+							autoDispatched = true
+							situational += fmt.Sprintf("\n\n【OODA 攻击面自动派发已入列】已针对攻击面（specialist=%s, action=%s）派发意图 #%d：%s；请评估其余正交攻击面，勿重复派发同方向。", ooda.TargetSpecialist, ooda.BreakthroughAction, iid, ooda.SuggestedGoal)
+						}
+					}
+				}
+			}
+			if !autoDispatched && (ooda.TargetSpecialist != "" || ooda.BreakthroughAction != "" || ooda.SuggestedGoal != "") {
+				situational += fmt.Sprintf("\n\n【OODA 攻击面发现指引】目标专家=%s | 推荐策略=%s | 建议目标：%s", ooda.TargetSpecialist, ooda.BreakthroughAction, ooda.SuggestedGoal)
+			}
 		case StateWeaponizationReady:
 			autoPromoted := false
 			if ooda.ChainToWeaponize != nil && taskID > 0 {
@@ -623,13 +810,13 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
 	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入(随 situational),让它只做最后
 	// 目标判定、不产新意图。
-	tc := taskClockFrom(ctx)
 	if tc.Final {
 		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup("planner")
 	}
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	ctx = guard.WithPathPolicy(ctx, taskPathPolicy(p.workDir, taskDir))
-	sysBody := plannerSystemWith(goal, p.workDir, taskDir, ProfilePromptFrom(ctx))
+	surfaces := detectTaskSurfaces(taskID, tsx.CRSRuntime(), tsx.PrimitiveGraph(), ts, taskDir, nil)
+	sysBody := plannerSystemFor(taskID, goal, p.workDir, taskDir, ProfilePromptFrom(ctx), surfaces...)
 	sysBody += ProgramProfileBlock(p.programProfile)
 	sysBody += StealthPromptBlock(EffectiveCapabilityProfile(taskID))
 	if p.taskAuthBlock != "" {
@@ -683,7 +870,19 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		Settlement:   settle,
 		NonStreaming: p.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    p.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
-		Hooks:        wrapToolLog(p.hooks, KindPlanner, ""),
+		Hooks: &plannerEmptyTurnHook{
+			inner: wrapToolLog(p.hooks, KindPlanner, ""),
+			hasOpenGoal: func() bool {
+				open, gErr := ts.HasOpenGoal()
+				return gErr == nil && open
+			},
+			hasActiveIntent: func() bool {
+				active, iErr := ts.HasActiveIntent()
+				return iErr == nil && active
+			},
+			goalMet: func() bool { return tsx.GoalMet },
+			isFinal: tc.Final,
+		},
 	}
 	if p.tx != nil { // persist raw LLM conversation; one accumulating file per task's planner
 		opts.Transcript = p.tx

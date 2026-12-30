@@ -1542,9 +1542,11 @@ func (t *ToolSet) apiContract() actool.CoreTool {
 				if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
 					targetURL = "http://" + targetURL
 				}
-				if allowed, reason := t.authorizeWebTarget(ctx, targetURL); !allowed {
-					return toolError("【范围安全拦截】" + reason), nil
+				rel, perr := t.preflightProgramHTTP(ctx, http.MethodGet, targetURL)
+				if perr != nil {
+					return toolError("【范围安全拦截】" + perr.Error()), nil
 				}
+				defer rel()
 				if err := verifyProxiedTargetIPs(ctx, t.taskID, targetURL); err != nil {
 					return toolError("【SSRF/范围安全拦截】" + err.Error()), nil
 				}
@@ -4114,6 +4116,7 @@ func (t *ToolSet) jobStart() actool.CoreTool {
 
 			st, startErr := sandbox.ActiveRunner().StartBackground(ctx, jobID, sandbox.ExecRequest{
 				ShellCommand: cmdStr,
+				WorkingDir:   t.runDir,
 				Env:          workerBashEnv(t.taskID, t.egressProxy, t.egressCA),
 			})
 			if startErr != nil {
@@ -4220,10 +4223,11 @@ func (t *ToolSet) jobStatus() actool.CoreTool {
 				job.mu.Lock()
 				defer job.mu.Unlock()
 
-				fi, _ := os.Stat(job.LogFile)
 				var logSize int64
-				if fi != nil {
-					logSize = fi.Size()
+				if !sandbox.ActiveRunner().IsRemote() && job.LogFile != "" {
+					if fi, serr := os.Stat(job.LogFile); serr == nil && fi != nil {
+						logSize = fi.Size()
+					}
 				}
 
 				return jsonResult(map[string]any{

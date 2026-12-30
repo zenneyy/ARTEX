@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -307,6 +310,7 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 			"etcd_port":           intp("可选：etcd 端口（默认 2379）"),
 			"docker_port":         intp("可选：Docker API 端口（默认 2375）"),
 			"check_local_posture": boolp("可选：检查当前容器进程的 CapEff CAP_SYS_ADMIN / docker.sock / SA token 状态"),
+			"command":             str("可选：授权只读自省命令（kubectl get / describe / auth can-i / version，或 id / cat /proc/self/status）；非只读或 C2 命令需审批及 maximum_destructive"),
 			"c2_session_id":       intp("可选：已审批在线的原生 C2 会话 ID（用于在远端受损主机上派发只读容器逃逸姿态检查）"),
 			"c2_stdout":           str("可选：解析已回传的远端 C2 容器检查标准输出（自动提取 CapEff / docker.sock / SA token 并写入 PrimitiveGraph）"),
 			"asset_id":            intp("关联资产 ID"),
@@ -321,6 +325,7 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 				EtcdPort          int    `json:"etcd_port"`
 				DockerPort        int    `json:"docker_port"`
 				CheckLocalPosture bool   `json:"check_local_posture"`
+				Command           string `json:"command"`
 				C2SessionID       int64  `json:"c2_session_id"`
 				C2Stdout          string `json:"c2_stdout"`
 				AssetID           int64  `json:"asset_id"`
@@ -354,6 +359,64 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 				return jsonResult(map[string]any{"status": "c2_posture_parsed", "signals": detected})
 			}
 			mode := t.EffectiveExploitationMode()
+			if cmd := strings.TrimSpace(in.Command); cmd != "" && in.C2SessionID <= 0 {
+				if t.dryRun || mode == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun) {
+					return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止执行 k8s_surface_audit 命令探查"), nil
+				}
+				argv, readOnlyOK := parseReadOnlyK8sIntrospection(cmd)
+				if !readOnlyOK {
+					if mode != db.ExploitationModeMaximumDestructive {
+						return toolError("【测试模态拦截】非只读 K8s/容器命令在 non_destructive 模式下被拒绝；只读自省仅允许 kubectl get/describe/auth can-i/version、id、cat /proc/self/status"), nil
+					}
+					return toolError("【安全拦截】k8s_surface_audit 不支持任意写操作命令，请使用受审批的 C2 或标准只读自省命令"), nil
+				}
+				var checkURLs []string
+				if strings.TrimSpace(in.Host) != "" {
+					checkURLs = append(checkURLs, "https://"+strings.TrimSpace(in.Host))
+				}
+				if strings.TrimSpace(in.APIServerURL) != "" {
+					checkURLs = append(checkURLs, strings.TrimSpace(in.APIServerURL))
+				}
+				if len(checkURLs) > 0 {
+					ok, rel, reason := t.authorizeWebTargetsHeld(ctx, checkURLs)
+					if !ok {
+						return toolError("【范围安全拦截】" + reason), nil
+					}
+					defer rel()
+				}
+				runner := sandbox.ActiveRunner()
+				binPath := argv[0]
+				if !runner.IsRemote() {
+					lp, lerr := exec.LookPath(argv[0])
+					if lerr != nil || lp == "" {
+						return jsonResult(map[string]any{"status": "unavailable", "command": cmd, "error": "binary not found in PATH: " + argv[0]})
+					}
+					binPath = lp
+				}
+				res, err := runner.Exec(ctx, sandbox.ExecRequest{
+					Program:    binPath,
+					Args:       argv[1:],
+					WorkingDir: t.runDir,
+					Timeout:    t.scaledExecTimeout(ctx, 20*time.Second),
+				})
+				outText := ""
+				exitCode := 0
+				if res != nil {
+					outText = res.Output
+					exitCode = res.ExitCode
+				}
+				if err != nil && outText == "" {
+					return jsonResult(map[string]any{"status": "error", "command": cmd, "error": err.Error()})
+				}
+				return jsonResult(map[string]any{
+					"status":            "completed",
+					"read_only":         true,
+					"exploitation_mode": mode,
+					"command":           cmd,
+					"exit_code":         exitCode,
+					"output":            outText,
+				})
+			}
 			if in.C2SessionID > 0 {
 				if t.dryRun || mode == db.ExploitationModeDryRun {
 					return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止通过 C2 会话下发远端容器检查"), nil
@@ -512,6 +575,70 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 			return jsonResult(res)
 		},
 	)
+}
+
+// parseReadOnlyK8sIntrospection validates strictly read-only Kubernetes & container
+// posture commands (kubectl get/describe/auth can-i/version, id, cat /proc/self/status)
+// so authorized non_destructive audits run without bypassing mutating/C2 gates.
+func parseReadOnlyK8sIntrospection(rawCmd string) ([]string, bool) {
+	cmd := strings.TrimSpace(rawCmd)
+	if cmd == "" || strings.ContainsAny(cmd, "\r\n\x00;`$&|><") {
+		return nil, false
+	}
+	fields := splitQuotedArgs(cmd)
+	if len(fields) == 0 {
+		return nil, false
+	}
+	bin := strings.ToLower(filepath.Base(fields[0]))
+	switch bin {
+	case "id":
+		if len(fields) == 1 {
+			return []string{"id"}, true
+		}
+		return nil, false
+	case "cat":
+		if len(fields) == 2 && fields[1] == "/proc/self/status" {
+			return []string{"cat", "/proc/self/status"}, true
+		}
+		return nil, false
+	case "kubectl":
+		if len(fields) < 2 {
+			return nil, false
+		}
+		// Reject mutating/exec verbs anywhere in the command tokens.
+		for _, tok := range fields[1:] {
+			low := strings.ToLower(strings.TrimSpace(tok))
+			switch low {
+			case "exec", "cp", "apply", "create", "delete", "patch", "edit", "replace", "run", "port-forward", "proxy", "attach", "drain", "cordon", "taint":
+				return nil, false
+			}
+		}
+		sub := strings.ToLower(fields[1])
+		// Allow flags before subcommand? Scan for the first non-flag subcommand token.
+		subIdx := 1
+		for subIdx < len(fields) && strings.HasPrefix(fields[subIdx], "-") {
+			if !strings.Contains(fields[subIdx], "=") && subIdx+1 < len(fields) {
+				subIdx += 2
+			} else {
+				subIdx++
+			}
+		}
+		if subIdx >= len(fields) {
+			return nil, false
+		}
+		sub = strings.ToLower(fields[subIdx])
+		switch sub {
+		case "get", "describe", "version":
+			return append([]string{"kubectl"}, fields[1:]...), true
+		case "auth":
+			if subIdx+1 < len(fields) && strings.ToLower(fields[subIdx+1]) == "can-i" {
+				return append([]string{"kubectl"}, fields[1:]...), true
+			}
+		}
+		return nil, false
+	default:
+		return nil, false
+	}
 }
 
 // extractAPKDeepLinks normalizes deep_links from explicit deep_links, exported_components, and intent_pocs.

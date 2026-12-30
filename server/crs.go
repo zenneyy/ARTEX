@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 )
@@ -37,11 +40,27 @@ func (s *Server) wireCRSPersistence() {
 		}
 		s.applyTaskScopeEngine(taskID, policy)
 	}
+	agent.SetOnTaskScopeChanged(func(taskID int64) {
+		if s == nil || s.m == nil || taskID <= 0 {
+			return
+		}
+		s.refreshTaskScopeEngine(taskID)
+	})
 }
 
-// applyTaskScopeEngine compiles a BountyScopePolicy into a deterministic ScopeEngine
-// and hot-swaps it onto the live task Guard so Planner/Worker/MainAgent enforce RoE immediately.
+// applyTaskScopeEngine compiles a BountyScopePolicy merged with DB task_scope and
+// intercept rules into a deterministic ScopeEngine and hot-swaps it onto the live task Guard.
 func (s *Server) applyTaskScopeEngine(taskID int64, policy guard.BountyScopePolicy) {
+	s.refreshTaskScopeEngineWithPolicy(taskID, &policy)
+}
+
+// refreshTaskScopeEngine rebuilds and hot-swaps the task's Guard.ScopeEngine from
+// any persisted BountyScopePolicy, DB task_scope rows, and global/task intercept rules.
+func (s *Server) refreshTaskScopeEngine(taskID int64) {
+	s.refreshTaskScopeEngineWithPolicy(taskID, nil)
+}
+
+func (s *Server) refreshTaskScopeEngineWithPolicy(taskID int64, explicitPolicy *guard.BountyScopePolicy) {
 	if s == nil || s.m == nil || taskID <= 0 {
 		return
 	}
@@ -49,33 +68,290 @@ func (s *Server) applyTaskScopeEngine(taskID int64, policy guard.BountyScopePoli
 	if t == nil || t.Guard == nil {
 		return
 	}
-	se, err := guard.NewScopeEngineFromBountyPolicy(policy)
-	if err != nil {
+	bountyPolicy := explicitPolicy
+	if bountyPolicy == nil && s.m.pg != nil {
+		if raw, ok, err := s.m.pg.GetSetting(taskBountySettingKey(taskID)); err == nil && ok && strings.TrimSpace(raw) != "" {
+			var pol guard.BountyScopePolicy
+			if json.Unmarshal([]byte(raw), &pol) == nil {
+				bountyPolicy = &pol
+			}
+		}
+	}
+	var (
+		scopes       []db.TaskScope
+		globalBlocks []db.AssetInterceptRule
+		taskBlocks   []db.AssetInterceptRule
+		taskAllows   []db.AssetInterceptRule
+	)
+	if as := s.m.Assets(); as != nil {
+		scopes, _ = as.ListTaskScopeWithSources(taskID)
+		globalBlocks, _ = as.ListAssetInterceptRules()
+		taskBlocks, taskAllows, _ = as.TaskInterceptRulesSplit(taskID)
+	}
+	se, err := buildTaskScopeEngine(taskID, bountyPolicy, scopes, globalBlocks, taskBlocks, taskAllows)
+	if err != nil || se == nil {
 		return
 	}
 	t.Guard.SetScopeEngine(se)
 }
 
-// hydrateTaskCRSSettings restores saved per-task BountyScopePolicy and Playwright
-// auth storageState bindings from PostgreSQL settings into the live task runtime.
-func (s *Server) hydrateTaskCRSSettings(taskID int64) {
-	if s == nil || s.m == nil || s.m.pg == nil || taskID <= 0 {
-		return
+func buildTaskScopeEngine(
+	taskID int64,
+	bountyPolicy *guard.BountyScopePolicy,
+	scopes []db.TaskScope,
+	globalBlocks []db.AssetInterceptRule,
+	taskBlocks []db.AssetInterceptRule,
+	taskAllows []db.AssetInterceptRule,
+) (*guard.ScopeEngine, error) {
+	var policy guard.ScopePolicy
+	if bountyPolicy != nil {
+		baseSE, err := guard.NewScopeEngineFromBountyPolicy(*bountyPolicy)
+		if err != nil {
+			return nil, err
+		}
+		policy = baseSE.GetPolicy()
+	} else {
+		strictDNS := strings.TrimSpace(os.Getenv("ARTEX_STRICT_DNS")) == "1"
+		baseSE := guard.NewScopeEngine(guard.ScopePolicy{
+			Name:            fmt.Sprintf("task-%d", taskID),
+			AllowPrivateLab: config.AllowInternalTargets(),
+			StrictDNS:       strictDNS,
+		})
+		policy = baseSE.GetPolicy()
 	}
-	if raw, ok, err := s.m.pg.GetSetting(taskBountySettingKey(taskID)); err == nil && ok && strings.TrimSpace(raw) != "" {
-		var policy guard.BountyScopePolicy
-		if json.Unmarshal([]byte(raw), &policy) == nil {
-			_, _ = agent.SetTaskBountyPolicy(taskID, policy)
-			s.applyTaskScopeEngine(taskID, policy)
+	policy.BlockedCIDRs = append([]*net.IPNet(nil), policy.BlockedCIDRs...)
+	policy.AllowedDomains = append([]string(nil), policy.AllowedDomains...)
+	policy.AllowedCIDRs = append([]*net.IPNet(nil), policy.AllowedCIDRs...)
+	policy.ExplicitExclusions = append([]string(nil), policy.ExplicitExclusions...)
+	policy.OutOfScopePatterns = append([]*regexp.Regexp(nil), policy.OutOfScopePatterns...)
+
+	seenDomain := make(map[string]bool, len(policy.AllowedDomains)+len(scopes))
+	hasWildcard := false
+	for _, d := range policy.AllowedDomains {
+		ld := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))
+		if ld == "*" {
+			hasWildcard = true
+		}
+		if ld != "" {
+			seenDomain[ld] = true
 		}
 	}
-	if prof := s.m.TaskPlaywrightProfile(taskID); prof != "" {
-		if statePath, ok := s.pwStatePath(prof); ok {
-			if _, statErr := os.Stat(statePath); statErr == nil {
-				agent.SetTaskPlaywrightProfile(taskID, statePath)
+	seenCIDR := make(map[string]bool, len(policy.AllowedCIDRs)+len(scopes))
+	for _, c := range policy.AllowedCIDRs {
+		if c != nil {
+			seenCIDR[c.String()] = true
+		}
+	}
+	addAllowedDomain := func(d string) {
+		ld := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))
+		if ld == "" {
+			return
+		}
+		if ld == "*" {
+			hasWildcard = true
+		}
+		if !seenDomain[ld] {
+			seenDomain[ld] = true
+			policy.AllowedDomains = append(policy.AllowedDomains, ld)
+		}
+	}
+	addAllowedCIDR := func(ipnet *net.IPNet) {
+		if ipnet == nil {
+			return
+		}
+		key := ipnet.String()
+		if !seenCIDR[key] {
+			seenCIDR[key] = true
+			policy.AllowedCIDRs = append(policy.AllowedCIDRs, ipnet)
+		}
+	}
+	ipToCIDR := func(ip net.IP) *net.IPNet {
+		if ip == nil {
+			return nil
+		}
+		if v4 := ip.To4(); v4 != nil {
+			return &net.IPNet{IP: v4, Mask: net.CIDRMask(32, 32)}
+		}
+		v16 := ip.To16()
+		if v16 == nil {
+			return nil
+		}
+		return &net.IPNet{IP: v16, Mask: net.CIDRMask(128, 128)}
+	}
+
+	for _, sc := range scopes {
+		kind := strings.ToLower(strings.TrimSpace(sc.Kind))
+		switch kind {
+		case "root_domain":
+			dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sc.Domain), "."))
+			if dom == "" {
+				dom = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sc.Value), "."))
+			}
+			if dom != "" {
+				addAllowedDomain("*." + dom)
+			}
+		case "subdomain":
+			dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sc.Domain), "."))
+			if dom == "" {
+				dom = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sc.Value), "."))
+			}
+			if dom != "" {
+				if ip := guard.NormalizeIP(dom); ip != nil {
+					addAllowedCIDR(ipToCIDR(ip))
+				} else {
+					addAllowedDomain(dom)
+				}
+			}
+		case "ip", "cidr":
+			netStr := strings.TrimSpace(sc.Net)
+			if netStr == "" {
+				netStr = strings.TrimSpace(sc.Value)
+			}
+			if netStr == "" {
+				continue
+			}
+			if !strings.Contains(netStr, "/") {
+				if ip := guard.NormalizeIP(netStr); ip != nil {
+					addAllowedCIDR(ipToCIDR(ip))
+				}
+			} else if _, ipnet, err := net.ParseCIDR(netStr); err == nil {
+				addAllowedCIDR(ipnet)
 			}
 		}
 	}
+
+	hasEnabledAllow := false
+	hasUnrepresentableAllow := false
+	for _, r := range taskAllows {
+		if !r.Enabled {
+			continue
+		}
+		hasEnabledAllow = true
+		pat := strings.TrimSpace(r.Pattern)
+		if pat == "" {
+			continue
+		}
+		switch r.Kind {
+		case "exact_domain":
+			addAllowedDomain(pat)
+		case "fuzzy_domain":
+			if strings.HasPrefix(pat, ".") && len(pat) > 1 {
+				addAllowedDomain("*" + pat)
+			} else {
+				hasUnrepresentableAllow = true
+			}
+		case "exact_ip":
+			if ip := guard.NormalizeIP(pat); ip != nil {
+				addAllowedCIDR(ipToCIDR(ip))
+			}
+		case "cidr":
+			if _, ipnet, err := net.ParseCIDR(pat); err == nil {
+				addAllowedCIDR(ipnet)
+			}
+		default:
+			hasUnrepresentableAllow = true
+		}
+	}
+
+	if hasWildcard || hasUnrepresentableAllow || (len(policy.AllowedDomains) == 0 && len(policy.AllowedCIDRs) == 0) {
+		policy.AllowUnlistedHosts = true
+	} else {
+		policy.AllowUnlistedHosts = false
+	}
+
+	scopeMatchesBuiltin := func(r db.AssetInterceptRule) bool {
+		if len(scopes) == 0 {
+			return false
+		}
+		var domains, ips, urls []string
+		for _, sc := range scopes {
+			switch strings.ToLower(strings.TrimSpace(sc.Kind)) {
+			case "root_domain", "subdomain":
+				if d := strings.TrimSpace(sc.Domain); d != "" {
+					domains = append(domains, d)
+				}
+			case "ip", "cidr":
+				if n := strings.TrimSpace(sc.Net); n != "" {
+					if ip, _, err := net.ParseCIDR(n); err == nil {
+						ips = append(ips, ip.String())
+					}
+				}
+			}
+		}
+		_, _, matched := db.MatchAssetInterceptRules([]db.AssetInterceptRule{r}, domains, ips, urls)
+		return matched
+	}
+
+	appendBlockRule := func(r db.AssetInterceptRule) {
+		if !r.Enabled {
+			return
+		}
+		if r.Builtin && (hasEnabledAllow || scopeMatchesBuiltin(r)) {
+			return
+		}
+		pat := strings.TrimSpace(r.Pattern)
+		if pat == "" {
+			return
+		}
+		switch r.Kind {
+		case "exact_domain":
+			policy.ExplicitExclusions = append(policy.ExplicitExclusions, strings.ToLower(strings.TrimSuffix(pat, ".")))
+		case "fuzzy_domain", "fuzzy_ip":
+			if rx, err := regexp.Compile("(?i)(?:^|://)[^/?#]*" + regexp.QuoteMeta(pat)); err == nil {
+				policy.OutOfScopePatterns = append(policy.OutOfScopePatterns, rx)
+			}
+		case "exact_ip":
+			if ip := guard.NormalizeIP(pat); ip != nil {
+				if c := ipToCIDR(ip); c != nil {
+					policy.BlockedCIDRs = append(policy.BlockedCIDRs, c)
+				}
+			}
+		case "exact_url":
+			if rx, err := regexp.Compile("(?i)^" + regexp.QuoteMeta(pat) + "$"); err == nil {
+				policy.OutOfScopePatterns = append(policy.OutOfScopePatterns, rx)
+			}
+		case "fuzzy_url":
+			if rx, err := regexp.Compile("(?i)" + regexp.QuoteMeta(pat)); err == nil {
+				policy.OutOfScopePatterns = append(policy.OutOfScopePatterns, rx)
+			}
+		case "cidr":
+			if _, ipnet, err := net.ParseCIDR(pat); err == nil {
+				policy.BlockedCIDRs = append(policy.BlockedCIDRs, ipnet)
+			}
+		}
+	}
+	for _, r := range globalBlocks {
+		appendBlockRule(r)
+	}
+	for _, r := range taskBlocks {
+		appendBlockRule(r)
+	}
+
+	return guard.NewScopeEngine(policy), nil
+}
+
+// hydrateTaskCRSSettings restores saved per-task BountyScopePolicy, DB task_scope/intercept
+// rules, and Playwright auth storageState bindings from PostgreSQL into the live task runtime.
+func (s *Server) hydrateTaskCRSSettings(taskID int64) {
+	if s == nil || s.m == nil || taskID <= 0 {
+		return
+	}
+	if s.m.pg != nil {
+		if raw, ok, err := s.m.pg.GetSetting(taskBountySettingKey(taskID)); err == nil && ok && strings.TrimSpace(raw) != "" {
+			var policy guard.BountyScopePolicy
+			if json.Unmarshal([]byte(raw), &policy) == nil {
+				_, _ = agent.SetTaskBountyPolicy(taskID, policy)
+			}
+		}
+		if prof := s.m.TaskPlaywrightProfile(taskID); prof != "" {
+			if statePath, ok := s.pwStatePath(prof); ok {
+				if _, statErr := os.Stat(statePath); statErr == nil {
+					agent.SetTaskPlaywrightProfile(taskID, statePath)
+				}
+			}
+		}
+	}
+	s.refreshTaskScopeEngine(taskID)
 }
 
 func (s *Server) resolveTaskNumericID(w http.ResponseWriter, r *http.Request) (*Task, int64, bool) {

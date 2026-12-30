@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmguard"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
@@ -25,7 +26,7 @@ const goalsDefaultTmpl = `你是渗透测试目标分解器。你的职责是从
 - 约束 ≠ 目标，也 ≠ 攻击步骤：它是对操作行为边界的规定。
 - **约束必须【自包含、写死具体目标】**：把「当前目标/当前端口/当前IP/当前域名/本站」这类**指代词**替换成任务目标/描述里的**具体值**。约束会被单独注入到执行阶段的提示里，脱离上下文后指代词无法判断指谁。
   例：目标是 https://abc.example.net → 写「只允许测试 abc.example.net」而不是「只允许测试当前目标」；「仅测目标端口 443，不扫其他端口」而不是「只测当前端口」。若原文只说「当前目标」但目标地址已明确，就把地址填进去。
-- **只登记目标/描述里【明确写出或强调】的约束，严禁臆造**；拿不准类型时用 deny（更保守）。
+- **只登记目标/描述里【明确写出或强调】的约束，严禁臆造或凭猜测自动归类为 deny**；若某条表述含糊（无法确定是 allow 还是 deny，或未明确禁止），**不要擅自按 deny 禁止**，应仅按原文明确声明的边界登记（未明确禁止的不额外加限制），并在目标拆解或后续规划中保留核验空间。
 - 若目标/描述里确实没有任何操作约束，则**不要**调用 set_constraints。
 登记完约束（如有）后，再进行下面的目标拆分。
 
@@ -66,6 +67,17 @@ const goalsScopeTail = `
 - reason 简述依据来自哪句话，便于审计。
 - 若目标/描述中没有任何明确资产范围，则**不要**调用 add_task_scope。
 先用 add_task_scope 登记范围（如有），再调用 set_goals 提交目标。`
+
+const defaultGoalsMaxTurns = 64
+
+// EffectiveGoalsMaxTurns returns the turn budget for goal decomposition.
+// Configurable via ARTEX_GOALS_MAX_TURNS (defaults to 64 for multi-surface decomposition).
+func EffectiveGoalsMaxTurns() int {
+	if v, ok := parseEnvInt("ARTEX_GOALS_MAX_TURNS"); ok && v > 0 {
+		return v
+	}
+	return defaultGoalsMaxTurns
+}
 
 // GoalSpec is one decomposed objective.
 type GoalSpec struct {
@@ -121,6 +133,12 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	if ts != nil {
 		ctx = transcript.WithSessionID(ctx, fmt.Sprintf("exp%d-goals", ts.ID()))
 	}
+	if taskID > 0 {
+		ctx = llmguard.WithAuthorizedEngagement(ctx, llmguard.AuthorizedEngagement{
+			Authorized:   true,
+			EngagementID: fmt.Sprintf("task-%d", taskID),
+		})
+	}
 	// worker="goals" tags the goal nodes' provenance; ts/taskID let set_goals link
 	// each goal under the task root. This is the catalog's real set_goals tool, so a
 	// web-edited description/schema on it applies here too.
@@ -160,7 +178,7 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		PermissionMode:         acperm.ModeBypass,
 		DisableBackgroundTasks: true,
 		// Allocate sufficient turns for scope extraction, constraint registration, and multi-surface decomposition.
-		MaxTurns:     36,
+		MaxTurns:     EffectiveGoalsMaxTurns(),
 		NonStreaming: nonStreaming, // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    maxTokens,    // 0 = 不发上限,由服务端默认值决定
 	}, userMsg, captureEmit)

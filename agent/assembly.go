@@ -98,6 +98,9 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 		out = resolveFn(ctx, agentKey, out)
 	}
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	if AgentKeyFromContext(ctx) == "" && agentKey != "" {
+		ctx = WithAgentKey(ctx, agentKey)
+	}
 	out, def = applyToolVisibility(ctx, out, def)
 	for i, t := range out {
 		out[i] = &tracedTool{CoreTool: &untrustedTool{CoreTool: guardPanic(t)}}
@@ -183,8 +186,12 @@ var localExecToolNames = map[string]bool{
 func DropLocalExecTools(tools []actool.CoreTool) []actool.CoreTool {
 	out := make([]actool.CoreTool, 0, len(tools))
 	for _, t := range tools {
+		if t == nil {
+			continue
+		}
 		name := t.Name()
-		if localExecToolNames[name] || strings.HasPrefix(name, "shell_") || strings.HasPrefix(name, "sandbox_") {
+		caps := ToolCapabilitiesOf(t)
+		if caps.LocalExec || caps.MutatingHostExec || localExecToolNames[name] || strings.HasPrefix(name, "shell_") || strings.HasPrefix(name, "sandbox_") {
 			continue
 		}
 		out = append(out, t)

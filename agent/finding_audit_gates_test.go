@@ -88,4 +88,32 @@ func TestEvaluateProofConsistency_IDORSensitivityAndEnumerabilityGates(t *testin
 	if rep5.Verdict != "pass" {
 		t.Fatalf("expected date path + 2 real IDs to pass audit, got %q (%v)", rep5.Verdict, rep5.Reasons)
 	}
+
+	// Case 6: Non-English PII tokens (银行卡, openid, session_key, jwt) & save_evidence / JSON diff proofs pass,
+	// while non-sensitive metadata without PII still fails.
+	for _, ev := range []string{
+		`HTTP/1.1 200 OK {"baseline_status":403,"proof_status":200,"changed_keys":["银行卡","openid"]}`,
+		`GET /api/wx/profile?uid=2 HTTP/1.1 -> 200 OK {"session_key":"sk_live_123","jwt":"eyJ..."}`,
+		`save_evidence artifact_id=ev-991 sha256=0123456789abcdef0123456789abcdef`,
+	} {
+		if !hasMechanicalVerificationBody(ev) {
+			t.Fatalf("expected hasMechanicalVerificationBody to accept %q", ev)
+		}
+		if !hasConcreteProofSignal(ev, "verified proof", nil) {
+			t.Fatalf("expected hasConcreteProofSignal to accept %q", ev)
+		}
+	}
+	nonEngIDOR := findingAuditCandidate{
+		VulnClass:      "IDOR",
+		Name:           "WeChat MiniProgram User PII & Bank Card IDOR",
+		Severity:       "high",
+		TaxonomyEntry:  "Broken Access Control (BAC) > Insecure Direct Object References (IDOR) > View Sensitive Information(Iterable Object Identifiers) [variant]",
+		Summary:        "Account A fetches Account B openid and bank card across user_id=2 and user_id=3.",
+		Evidence:       `GET /api/user?user_id=2 -> 200 OK {"user_name":"Bob","银行卡":"6222021234567890","openid":"ox123"}; GET /api/user?user_id=3 -> 200 OK {"user_name":"Carol","session_key":"sk_abc"}`,
+		ProgramProfile: pp,
+	}
+	rep6 := evaluateFindingCandidate(nonEngIDOR, nil)
+	if rep6.Verdict != "pass" {
+		t.Fatalf("expected non-English PII IDOR to pass audit, got %q (%v)", rep6.Verdict, rep6.Reasons)
+	}
 }

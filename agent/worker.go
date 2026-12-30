@@ -14,6 +14,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmguard"
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/telemetry"
@@ -109,7 +110,10 @@ type Worker struct {
 	noaEnabledFn func() bool
 	// maxTokensFn resolves the per-reply output cap in tokens, on the same
 	// per-run basis. nil or 0 = send no cap and let the endpoint decide.
-	maxTokensFn func() int
+	maxTokensFn          func() int
+	scopeWriteGuard      bool
+	scopeInheritWrites   bool
+	crossTaskNotifyDedup bool
 }
 
 // SetArtifactRecorder injects the host-backed evidence artifact recorder.
@@ -120,6 +124,13 @@ func (w *Worker) SetTaskCredentialResolver(r TaskCredentialResolver) { w.taskCre
 
 // SetTaskAuthBlock injects a summary block of task authentication credentials (IDs/roles/status only).
 func (w *Worker) SetTaskAuthBlock(block string) { w.taskAuthBlock = block }
+
+// SetScopeFlags configures authorization-scope write guards and cross-task dedup toggles.
+func (w *Worker) SetScopeFlags(scopeGuard, scopeInheritWrites, crossTaskNotifyDedup bool) {
+	w.scopeWriteGuard = scopeGuard
+	w.scopeInheritWrites = scopeInheritWrites
+	w.crossTaskNotifyDedup = crossTaskNotifyDedup
+}
 
 // SetProgramProfile injects the SRC/bounty program profile for egress/rate/prompt rules.
 func (w *Worker) SetProgramProfile(p *db.ProgramProfile) { w.programProfile = p }
@@ -512,6 +523,13 @@ func workerSystemWith(proxyAddr, caCert, dataDir, runDir string, pp ProfilePromp
 	return out
 }
 
+func workerSystemFor(taskID int64, proxyAddr, caCert, dataDir, runDir string, pp ProfilePrompt, surfaces ...string) string {
+	out, _ := RuntimeSystem("worker", workerDefaultTmpl,
+		WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()}, pp,
+		WorkerTailOptionsFor(taskID, proxyAddr, caCert, runDir, surfaces...))
+	return out
+}
+
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
 // the intent is the worker's whole job. It used to live in the system prompt; it now
 // rides in the first user turn (together with the situational overview) so the system
@@ -650,6 +668,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
 	tsx.SetCoverageEnabled(coverageEnabled)
+	tsx.SetScopeFlags(w.scopeWriteGuard, w.scopeInheritWrites, w.crossTaskNotifyDedup)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
@@ -701,10 +720,17 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
+	if taskID > 0 {
+		ctx = llmguard.WithAuthorizedEngagement(ctx, llmguard.AuthorizedEngagement{
+			Authorized:   true,
+			EngagementID: fmt.Sprintf("task-%d", taskID),
+		})
+	}
 	taskRoot := filepath.Join(w.workDir, "tasks", strconv.FormatInt(taskID, 10))
 	ctx = guard.WithPathPolicy(ctx, taskPathPolicy(w.workDir, runDir, taskRoot))
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	sysBody := SpecialistSystemWith(role, w.proxyAddr, w.proxyCACert, w.workDir, runDir, ProfilePromptFrom(ctx))
+	surfaces := detectTaskSurfaces(taskID, tsx.CRSRuntime(), tsx.PrimitiveGraph(), ts, runDir, intent)
+	sysBody := SpecialistSystemFor(taskID, role, w.proxyAddr, w.proxyCACert, w.workDir, runDir, ProfilePromptFrom(ctx), surfaces...)
 	sysBody += ProgramProfileBlock(w.programProfile)
 	sysBody += StealthPromptBlock(EffectiveCapabilityProfile(taskID))
 	if w.taskAuthBlock != "" {

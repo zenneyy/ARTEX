@@ -46,6 +46,36 @@ func TestFullDepth_CloudK8sAndMobileModeGates(t *testing.T) {
 		t.Fatalf("expected maximum_destructive to clear RoE gate and hit nativeC2 nil check, got err=%v res=%q", err, res.Flatten())
 	}
 
+	// Read-only k8s_surface_audit introspection commands must be allowed under non_destructive,
+	// blocked under dry_run, and mutating commands must remain blocked under non_destructive.
+	res, err = tsDry.k8sSurfaceAudit().Call(ctx, json.RawMessage(`{"command":"id"}`), nil)
+	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "dry-run") {
+		t.Fatalf("expected dry_run block for k8s_surface_audit command, got err=%v res=%q", err, res.Flatten())
+	}
+	res, err = tsNon.k8sSurfaceAudit().Call(ctx, json.RawMessage(`{"command":"kubectl delete pod api-0"}`), nil)
+	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "non_destructive") {
+		t.Fatalf("expected non_destructive block for mutating kubectl delete, got err=%v res=%q", err, res.Flatten())
+	}
+	res, err = tsNon.k8sSurfaceAudit().Call(ctx, json.RawMessage(`{"command":"id"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("expected non_destructive to allow read-only k8s_surface_audit id, got err=%v res=%q", err, res.Flatten())
+	}
+	if _, ok := parseReadOnlyK8sIntrospection("kubectl auth can-i --list"); !ok {
+		t.Fatal("expected kubectl auth can-i --list to be accepted as read-only introspection")
+	}
+	if _, ok := parseReadOnlyK8sIntrospection("kubectl get pods -n default"); !ok {
+		t.Fatal("expected kubectl get pods to be accepted as read-only introspection")
+	}
+	if _, ok := parseReadOnlyK8sIntrospection("kubectl describe pod api-0"); !ok {
+		t.Fatal("expected kubectl describe pod to be accepted as read-only introspection")
+	}
+	if _, ok := parseReadOnlyK8sIntrospection("cat /proc/self/status"); !ok {
+		t.Fatal("expected cat /proc/self/status to be accepted as read-only introspection")
+	}
+	if _, ok := parseReadOnlyK8sIntrospection("kubectl exec -it api-0 -- sh"); ok {
+		t.Fatal("expected kubectl exec to be rejected by read-only introspection parser")
+	}
+
 	// mobile_frida_hook remote attach gate: blocks dry_run & explicit non_destructive; clears under maximum_destructive.
 	res, _ = tsNon.mobileFridaHook().Call(ctx, json.RawMessage(`{"package":"com.example.app","remote":"127.0.0.1:27042"}`), nil)
 	if !res.IsError || !strings.Contains(res.Flatten(), "non_destructive") {

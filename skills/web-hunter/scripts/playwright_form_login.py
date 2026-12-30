@@ -9,12 +9,17 @@ login flows, then returns verification status + live cookies as JSON on stdout.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
 import re
 import socket
+import struct
 import sys
+import time
 import urllib.parse
 from typing import Any
 
@@ -115,6 +120,45 @@ def _build_pass_selectors(password_field: str) -> list[str]:
     return sels
 
 
+def _build_totp_selectors(totp_field: str = "") -> list[str]:
+    sels: list[str] = []
+    tf = (totp_field or "").strip()
+    if tf:
+        esc = tf.replace('"', '\\"')
+        sels.extend([
+            f'input[name="{esc}"]',
+            f'input[id="{esc}"]',
+        ])
+    sels.extend([
+        'input[autocomplete="one-time-code"]',
+        'input[name*="totp" i]:not([type="hidden"])',
+        'input[name*="otp" i]:not([type="hidden"])',
+        'input[name*="mfa" i]:not([type="hidden"])',
+        'input[name*="2fa" i]:not([type="hidden"])',
+        'input[name*="code" i]:not([type="hidden"])',
+        'input[id*="totp" i]:not([type="hidden"])',
+        'input[id*="otp" i]:not([type="hidden"])',
+        'input[id*="mfa" i]:not([type="hidden"])',
+        'input[id*="2fa" i]:not([type="hidden"])',
+        'input[inputmode="numeric"]:not([type="hidden"])',
+    ])
+    return sels
+
+
+def generate_totp(secret: str, at_time: int | None = None, interval: int = 30, digits: int = 6) -> str:
+    cleaned = re.sub(r"[\s=-]+", "", str(secret or "").strip()).upper()
+    if not cleaned:
+        return ""
+    pad_len = (-len(cleaned)) % 8
+    key = base64.b32decode(cleaned + ("=" * pad_len), casefold=True)
+    counter = int((time.time() if at_time is None else at_time) // max(1, int(interval)))
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return str(code_int % (10 ** int(digits))).zfill(int(digits))
+
+
 def _extract_error_banner(page: Any) -> str:
     error_selectors = [
         "#fehler",
@@ -188,6 +232,8 @@ def run_login(cfg: dict[str, Any]) -> dict[str, Any]:
     password = str(cfg.get("password") or "")
     username_field = str(cfg.get("username_field") or "username").strip()
     password_field = str(cfg.get("password_field") or "password").strip()
+    totp_secret = str(cfg.get("totp_secret") or "").strip()
+    totp_field = str(cfg.get("totp_field") or "").strip()
     success_contains = str(cfg.get("success_contains") or "").strip()
     proxy = str(cfg.get("proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "").strip()
     timeout_ms = int(_scale_timeout(int(cfg.get("timeout_ms") or 20000)))
@@ -292,12 +338,37 @@ def run_login(cfg: dict[str, Any]) -> dict[str, Any]:
             pass_input.click(timeout=3000)
             pass_input.fill(password, timeout=5000)
 
+            totp_submitted = False
+            if totp_secret:
+                same_page_totp = _first_visible(page, _build_totp_selectors(totp_field), timeout_ms=350)
+                if same_page_totp is not None:
+                    code = generate_totp(totp_secret)
+                    if code:
+                        same_page_totp.click(timeout=3000)
+                        same_page_totp.fill(code, timeout=5000)
+                        totp_submitted = True
+
             _submit_form(page, pass_input)
             try:
                 page.wait_for_load_state("networkidle", timeout=8000)
             except Exception:
                 pass
             page.wait_for_timeout(800)
+
+            if totp_secret and not totp_submitted:
+                step2_totp = _first_visible(page, _build_totp_selectors(totp_field), timeout_ms=1500)
+                if step2_totp is not None:
+                    code = generate_totp(totp_secret)
+                    if code:
+                        step2_totp.click(timeout=3000)
+                        step2_totp.fill(code, timeout=5000)
+                        totp_submitted = True
+                        _submit_form(page, step2_totp)
+                        try:
+                            page.wait_for_load_state("networkidle", timeout=8000)
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(800)
 
             final_url = page.url
             after_url_key = _normalize_url_key(final_url)
@@ -351,6 +422,7 @@ def run_login(cfg: dict[str, Any]) -> dict[str, Any]:
                 "ok": True,
                 "status_code": last_doc_status or 200,
                 "final_url": final_url,
+                "totp_submitted": totp_submitted,
                 "cookie_count": len(out_cookies),
                 "cookies": out_cookies,
                 "detail": f"无头浏览器登录成功（HTTP {last_doc_status or 200}，跳转到 {final_url}，获取 {len(out_cookies)} 个 Cookie）",

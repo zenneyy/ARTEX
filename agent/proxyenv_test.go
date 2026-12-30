@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -107,5 +109,45 @@ func TestBuildHTTPClientCheckRedirectHonorsExploitationModeDryRun(t *testing.T) 
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/start", nil)
 	if _, err := cli.Do(req); err == nil || !strings.Contains(err.Error(), "dry-run") {
 		t.Fatalf("expected CheckRedirect to block 307 POST in ExploitationModeDryRun, got err=%v", err)
+	}
+}
+
+func TestPythonExecEnvForHost_InjectsProxyCAAuthStateAndIngestsTelemetry(t *testing.T) {
+	const taskID int64 = 99872
+	RegisterTaskCapability(taskID, db.CapabilityLevelUnlimited, db.StealthBalanced)
+	SetTaskPlaywrightProfile(taskID, "/tmp/pw_state_99872.json")
+	t.Cleanup(func() {
+		SetTaskPlaywrightProfile(taskID, "")
+		CleanupTaskTargetGuards(taskID)
+		RegisterTaskCapability(taskID, 0, "")
+	})
+
+	ts := NewToolSet(nil, "py-env-test")
+	ts.SetTaskID(taskID)
+	ts.SetEgressProxy("http://127.0.0.1:8788", "/tmp/egress_ca.pem")
+
+	env := ts.pythonExecEnvForHost("api.example.com")
+	joined := strings.Join(env, "\n")
+	for _, want := range []string{
+		"HTTP_PROXY=http://127.0.0.1:8788",
+		"HTTPS_PROXY=http://127.0.0.1:8788",
+		"SSL_CERT_FILE=/tmp/egress_ca.pem",
+		"REQUESTS_CA_BUNDLE=/tmp/egress_ca.pem",
+		"ARTEX_AUTH_STORAGE_STATE=/tmp/pw_state_99872.json",
+		"ARTEX_TASK_ID=99872",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("pythonExecEnvForHost missing %q in:\n%s", want, joined)
+		}
+	}
+
+	telePath := filepath.Join(t.TempDir(), "guard_tele.jsonl")
+	payload := `{"host":"lock.example.com","url":"https://lock.example.com/login","status_code":403,"lockout":true,"body":"Account locked"}` + "\n"
+	if err := os.WriteFile(telePath, []byte(payload), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ingestPythonGuardTelemetry(taskID, telePath)
+	if !IsHostAuthLocked(taskID, "https://lock.example.com/login") {
+		t.Fatal("expected ingestPythonGuardTelemetry lockout event to update RecordTargetGuardSignal / IsHostAuthLocked")
 	}
 }
