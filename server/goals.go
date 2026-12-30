@@ -29,6 +29,9 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
+	if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
+		s.refreshTaskScopeEngine(tid)
+	}
 	s.seed(t, seedText)
 	if seedFirstIntent || (s.m != nil && s.m.pg != nil && s.m.pg.GetBool("seed_first_intent", false)) {
 		s.seedFirstIntent(t)

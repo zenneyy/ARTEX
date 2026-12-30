@@ -316,3 +316,53 @@ func TestPlan2B_BinaryAndroidAXMLDecodeAndSemanticDiff(t *testing.T) {
 		}
 	}
 }
+
+func TestPlan2B_DebuggerInputModeAndCMPLogCompanionContracts(t *testing.T) {
+	ts := NewToolSet(nil, "plan2b-contracts")
+	workDir := t.TempDir()
+	ts.SetRunDir(workDir)
+
+	binPath := filepath.Join(workDir, "fuzz_target_bin")
+	cmpPath := filepath.Join(workDir, "fuzz_target_cmplog_bin")
+	if err := os.WriteFile(binPath, []byte("\x7fELF"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cmpPath, []byte("\x7fELF"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := discoverCMPLogCompanion(binPath); got != cmpPath {
+		t.Fatalf("discoverCMPLogCompanion(%q) = %q, want %q", binPath, got, cmpPath)
+	}
+
+	// Verify debuggerTriageBinary rejects invalid input_mode and passes valid input_mode through raw_trace mode.
+	dbgTool := ts.debuggerTriageBinary()
+	badIn, _ := json.Marshal(map[string]any{
+		"binary":     binPath,
+		"input_mode": "socket",
+		"raw_trace":  "Program received signal SIGSEGV",
+	})
+	badRes, err := dbgTool.Call(context.Background(), badIn, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(badRes.Flatten(), "unsupported input_mode") {
+		t.Fatalf("expected unsupported input_mode rejection, got: %s", badRes.Flatten())
+	}
+
+	okIn, _ := json.Marshal(map[string]any{
+		"binary":     binPath,
+		"input_mode": "argv",
+		"raw_trace":  "---GDB_CRASH_INFO_START---\nProgram received signal SIGSEGV, Segmentation fault.\n---GDB_REGISTERS_START---\nrip 0x41414141\n---GDB_DISASM_START---\n---GDB_BT_START---\n---GDB_INFO_END---\n",
+	})
+	okRes, err := dbgTool.Call(context.Background(), okIn, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var outDbg map[string]any
+	if err := json.Unmarshal([]byte(okRes.Flatten()), &outDbg); err != nil {
+		t.Fatalf("decode debugger output: %v (%s)", err, okRes.Flatten())
+	}
+	if outDbg["input_mode"] != "argv" {
+		t.Fatalf("expected input_mode=argv, got %+v", outDbg)
+	}
+}

@@ -169,7 +169,7 @@ api_contract(base_url="https://target.example.com")
 ```
 
 **拿到契约后**：
-- 契约里的接口清单 → 直接写入接口清单与 `api_surface_ingest` 种子，加速进入 Phase 1b（参数逆向）与 Phase 4（权限树还原）；
+- 契约里的接口清单 → 直接写入接口清单与 `api_ingest_surface` 种子，加速进入 Phase 1b（参数逆向）与 Phase 4（权限树还原）；
 - 契约里的 `auth_required` 标记 → **需要鉴权的那批接口是越权挖掘的核心对象**，单独列出来移交 `api_ingest_surface` -> `api_synthesize_viable_harness` -> `api_fuzz_start_daemon` / `web_test_auth_matrix` 深测；
 - **不要因拿到契约而无条件跳过 Phase 1/3**：若目标包含前端 SPA/JS bundle，仍需运行 Phase 1（`api_recon_harvest_static` / `harvest_static.py` / `js_audit`）抓取 `recon/js/*.js`（Phase 4 权限树还原依赖它）并补齐契约未记载的隐藏前端/运行时接口、Next.js/Nuxt chunks 与动态 ES `import()` 路由；仅在纯后端 API、确认无前端 bundle 时才精简前端动态步骤。
 

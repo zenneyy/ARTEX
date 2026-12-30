@@ -1720,6 +1720,11 @@ func normalizePatchWatchSourceType(eco, domain string) string {
 	}
 }
 
+// DecodeBinaryAndroidAXML decodes Android Binary XML (AXML / ResXMLTree) into readable XML.
+func DecodeBinaryAndroidAXML(raw []byte) (string, error) {
+	return decodeBinaryAndroidAXML(raw)
+}
+
 // decodeBinaryAndroidAXML decodes Android Binary XML (AXML / ResXMLTree) into readable XML.
 func decodeBinaryAndroidAXML(raw []byte) (string, error) {
 	if len(raw) < 8 {

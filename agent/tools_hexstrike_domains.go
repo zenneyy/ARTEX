@@ -79,7 +79,7 @@ func (t *ToolSet) hexstrikeSubdomainOSINT() actool.CoreTool {
 			if sErr := t.checkProgramScannerAllowed(toolName); sErr != nil {
 				return toolError("【Program Profile 扫描器限制】" + sErr.Error()), nil
 			}
-			safeExtra, argErr := sanitizeCLIExtraArgs(in.ExtraArgs)
+			safeExtra, argErr := sanitizeCLIExtraArgsForTool(ctx, toolName, t.runDir, in.ExtraArgs)
 			if argErr != nil {
 				return toolError("【参数安全拦截】" + argErr.Error()), nil
 			}
@@ -320,7 +320,7 @@ func (t *ToolSet) hexstrikeNetworkFastScan() actool.CoreTool {
 			if sErr := t.checkProgramScannerAllowed(toolName); sErr != nil {
 				return toolError("【Program Profile 扫描器限制】" + sErr.Error()), nil
 			}
-			safeExtra, argErr := sanitizeCLIExtraArgs(in.ExtraArgs)
+			safeExtra, argErr := sanitizeCLIExtraArgsForTool(ctx, toolName, t.runDir, in.ExtraArgs)
 			if argErr != nil {
 				return toolError("【参数安全拦截】" + argErr.Error()), nil
 			}
@@ -471,7 +471,7 @@ func (t *ToolSet) hexstrikeCredAudit() actool.CoreTool {
 			if sErr := t.checkProgramScannerAllowed(toolName); sErr != nil {
 				return toolError("【Program Profile 扫描器限制】" + sErr.Error()), nil
 			}
-			safeExtra, argErr := sanitizeCLIExtraArgs(in.ExtraArgs)
+			safeExtra, argErr := sanitizeCLIExtraArgsForTool(ctx, toolName, t.runDir, in.ExtraArgs)
 			if argErr != nil {
 				return toolError("【参数安全拦截】" + argErr.Error()), nil
 			}

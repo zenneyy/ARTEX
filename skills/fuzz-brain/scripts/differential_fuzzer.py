@@ -334,6 +334,7 @@ def run_target(binary_path: str, input_bytes: bytes, timeout_sec: float, mode: s
     posix_split = os.name != "nt"
     eff_timeout = _scale_timeout(timeout_sec)
     try:
+        prog_cmd = [sys.executable, binary_path] if binary_path.lower().endswith(".py") else [binary_path]
         if mode == "cli_arg":
             arg_str = input_bytes.decode("utf-8", errors="replace").replace("\x00", "")[:2048]
             if cli_args_template:
@@ -341,7 +342,7 @@ def run_target(binary_path: str, input_bytes: bytes, timeout_sec: float, mode: s
                 parts = [p.replace("{input}", arg_str) for p in parts]
             else:
                 parts = [arg_str]
-            proc = subprocess.run([binary_path] + parts, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=eff_timeout)
+            proc = subprocess.run(prog_cmd + parts, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=eff_timeout)
         elif mode == "file":
             fd, tmp_path = tempfile.mkstemp(prefix="artex_dfuzz_")
             os.write(fd, input_bytes)
@@ -351,10 +352,10 @@ def run_target(binary_path: str, input_bytes: bytes, timeout_sec: float, mode: s
                 parts = [p.replace("{file}", tmp_path) for p in parts]
             else:
                 parts = [tmp_path]
-            proc = subprocess.run([binary_path] + parts, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=eff_timeout)
+            proc = subprocess.run(prog_cmd + parts, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=eff_timeout)
         else:
             proc = subprocess.run(
-                [binary_path],
+                prog_cmd,
                 input=input_bytes,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

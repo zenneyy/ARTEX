@@ -1297,7 +1297,8 @@ class FuzzSession:
                                     if os.path.isfile(src_p):
                                         sync_id = self._seeds_injected % 999999
                                         tag = re.sub(r"[^A-Za-z0-9_.-]", "_", ext_name)[:24]
-                                        dst_p = os.path.join(sync_q, f"id:{sync_id:06d},src:artex_ext_{tag}")
+                                        sync_name = f"id_{sync_id:06d},src_artex_ext_{tag}" if sys.platform == "win32" else f"id:{sync_id:06d},src:artex_ext_{tag}"
+                                        dst_p = os.path.join(sync_q, sync_name)
                                         if not os.path.exists(dst_p):
                                             with open(src_p, "rb") as sf, open(dst_p, "wb") as df:
                                                 df.write(sf.read())
@@ -1365,7 +1366,8 @@ class FuzzSession:
             try:
                 os.makedirs(sync_q, exist_ok=True)
                 sync_id = (self._seeds_injected % 999999)
-                sync_file = os.path.join(sync_q, f"id:{sync_id:06d},src:artex_{tag}")
+                sync_name = f"id_{sync_id:06d},src_artex_{tag}" if sys.platform == "win32" else f"id:{sync_id:06d},src:artex_{tag}"
+                sync_file = os.path.join(sync_q, sync_name)
                 with open(sync_file, "wb") as sf:
                     sf.write(seed_data)
             except Exception:
@@ -1608,7 +1610,8 @@ def cmd_inject(args):
         try:
             os.makedirs(sync_q, exist_ok=True)
             idx_num = int(persisted.get("seeds_injected") or 0) % 999999
-            with open(os.path.join(sync_q, f"id:{idx_num:06d},src:artex_{tag}"), "wb") as sf:
+            sync_name = f"id_{idx_num:06d},src_artex_{tag}" if sys.platform == "win32" else f"id:{idx_num:06d},src:artex_{tag}"
+            with open(os.path.join(sync_q, sync_name), "wb") as sf:
                 sf.write(data)
         except Exception:
             pass

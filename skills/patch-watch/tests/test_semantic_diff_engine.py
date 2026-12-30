@@ -26,8 +26,11 @@ class TestSemanticDiffEnginePlan2B(unittest.TestCase):
         self.assertNotIn("new_sink_regression", kinds)
         wk = [f for f in res["findings"] if f["finding_kind"] == "weakened_check"][0]
         self.assertEqual(wk["symbol_name"], "handle_export")
-        self.assertEqual(wk["ast_delta_json"]["analysis_mode"], "tree_sitter")
-        self.assertIn("ast_node_delta", wk["ast_delta_json"])
+        if sde._get_ts_parser("python") is not None:
+            self.assertEqual(wk["ast_delta_json"]["analysis_mode"], "tree_sitter")
+            self.assertIn("ast_node_delta", wk["ast_delta_json"])
+        else:
+            self.assertEqual(wk["ast_delta_json"]["analysis_mode"], "regex_fallback")
 
     def test_tree_sitter_c_ast_sanitizer_prevents_false_regression(self):
         diff = """diff --git a/copy.c b/copy.c

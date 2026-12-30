@@ -808,6 +808,8 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 				FuncName       string   `json:"func_name"`
 				HarnessSource  string   `json:"harness_source"`
 				HarnessBinary  string   `json:"harness_binary"`
+				CMPLogBinary   string   `json:"cmplog_binary"`
+				CMPLogStatus   string   `json:"cmplog_status"`
 				RoundsUsed     int      `json:"rounds_used"`
 				RepairsApplied []string `json:"repairs_applied"`
 				CompilerOutput string   `json:"compiler_output"`
@@ -817,6 +819,7 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 			}
 			loopRes.HarnessSource = fromWSLPath(loopRes.HarnessSource)
 			loopRes.HarnessBinary = fromWSLPath(loopRes.HarnessBinary)
+			loopRes.CMPLogBinary = fromWSLPath(loopRes.CMPLogBinary)
 
 			// Step 1b: Go->Python LLM repair callback for non-trivial API/type/linker errors
 			if loopRes.Status != "success" && loopRes.HarnessSource != "" {
@@ -863,6 +866,7 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 						}
 						loopRes.HarnessSource = fromWSLPath(loopRes.HarnessSource)
 						loopRes.HarnessBinary = fromWSLPath(loopRes.HarnessBinary)
+						loopRes.CMPLogBinary = fromWSLPath(loopRes.CMPLogBinary)
 						loopRes.RepairsApplied = append(prevRepairs, append([]string{fmt.Sprintf("Round LLM-%d: applied Go->Python LLM repair callback", attempt)}, loopRes.RepairsApplied...)...)
 					}
 				}
@@ -895,6 +899,8 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 				"func_name":       loopRes.FuncName,
 				"harness_source":  loopRes.HarnessSource,
 				"harness_binary":  loopRes.HarnessBinary,
+				"cmplog_binary":   loopRes.CMPLogBinary,
+				"cmplog_status":   loopRes.CMPLogStatus,
 				"rounds_used":     loopRes.RoundsUsed,
 				"repairs_applied": loopRes.RepairsApplied,
 				"compiler_output": loopRes.CompilerOutput,

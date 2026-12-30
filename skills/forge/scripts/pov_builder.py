@@ -391,11 +391,26 @@ def _substitute_placeholder(args_list, replacement):
     return out
 
 
+def _split_extra_args(raw_args):
+    if not raw_args:
+        return []
+    posix_split = os.name != "nt"
+    tokens = shlex.split(raw_args, posix=posix_split)
+    if not posix_split:
+        cleaned = []
+        for tok in tokens:
+            if len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")):
+                tok = tok[1:-1]
+            cleaned.append(tok)
+        return cleaned
+    return tokens
+
+
 def test_local_binary():
     tmp_payload_file = None
     try:
         target_bin = os.environ.get("ARTEX_VERIFY_TARGET") or TARGET
-        base_args = shlex.split(EXTRA_ARGS) if EXTRA_ARGS else []
+        base_args = _split_extra_args(EXTRA_ARGS)
         timeout_s = _scale_timeout(5.0)
         ch = CHANNEL or "stdin"
 

@@ -33,6 +33,38 @@ func isELFBinary(path string) bool {
 	return hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F'
 }
 
+func discoverCMPLogCompanion(binary string) string {
+	if strings.TrimSpace(binary) == "" {
+		return ""
+	}
+	absBin, err := filepath.Abs(binary)
+	if err != nil {
+		absBin = binary
+	}
+	dir := filepath.Dir(absBin)
+	base := filepath.Base(absBin)
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	var cands []string
+	if strings.HasSuffix(stem, "_bin") {
+		cands = append(cands, filepath.Join(dir, strings.TrimSuffix(stem, "_bin")+"_cmplog_bin"+ext))
+	}
+	cands = append(cands,
+		filepath.Join(dir, stem+"_cmplog"+ext),
+		absBin+"_cmplog",
+		absBin+".cmplog",
+	)
+	for _, cand := range cands {
+		if cand == absBin {
+			continue
+		}
+		if fi, serr := os.Stat(cand); serr == nil && !fi.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
 // ─── Fuzz Session Telemetry ──────────────────────────────────────────────
 
 // FuzzTelemetry holds a live telemetry snapshot from a running fuzzer daemon.
@@ -288,6 +320,9 @@ func (m *FuzzManager) StartSession(
 	}
 	cmpLogPath := filepath.Join(runWorkDir, "cmp_trace.log")
 	daemonEnv := []string{"ARTEX_CMP_LOG=" + convPath(cmpLogPath)}
+	if cmplogBin := discoverCMPLogCompanion(binary); cmplogBin != "" {
+		daemonEnv = append(daemonEnv, "ARTEX_CMPLOG_BINARY="+convPath(cmplogBin))
+	}
 	m.mu.RLock()
 	tid := m.taskID
 	m.mu.RUnlock()
@@ -301,7 +336,7 @@ func (m *FuzzManager) StartSession(
 		var wslKeys []string
 		for _, kv := range daemonEnv {
 			if k, _, ok := strings.Cut(kv, "="); ok && k != "" {
-				if k == "ARTEX_CMP_LOG" {
+				if k == "ARTEX_CMP_LOG" || k == "ARTEX_CMPLOG_BINARY" {
 					wslKeys = append(wslKeys, k+"/u")
 				} else {
 					wslKeys = append(wslKeys, k)

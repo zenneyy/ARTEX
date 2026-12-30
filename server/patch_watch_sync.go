@@ -2,6 +2,7 @@ package server
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -456,6 +457,22 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 			versionLabel, digest, manifest, kErr = s.pollIaCHelmOrK8sWatch(ctx, srcTypeLower, src, target, secret, watchProxy, watchCACert, dialBlockPrivate, blockPrivate)
 			if kErr != nil {
 				errMsg := config.RedactSecrets(kErr.Error())
+				store.RecordWatchPollError(ctx, src.ID, errMsg)
+				return nil, fmt.Errorf("%s", errMsg)
+			}
+		case srcTypeLower == "apk" || src.DomainKind == "android_apk":
+			var aErr error
+			versionLabel, digest, manifest, aErr = s.pollAPKWatch(ctx, target, secret, watchProxy, watchCACert, dialBlockPrivate, blockPrivate)
+			if aErr != nil {
+				errMsg := config.RedactSecrets(aErr.Error())
+				store.RecordWatchPollError(ctx, src.ID, errMsg)
+				return nil, fmt.Errorf("%s", errMsg)
+			}
+		case srcTypeLower == "browser_extension" || srcTypeLower == "chrome_extension" || srcTypeLower == "firefox_extension" || src.DomainKind == "browser_extension":
+			var eErr error
+			versionLabel, digest, manifest, eErr = s.pollBrowserExtensionWatch(ctx, target, secret, watchProxy, watchCACert, dialBlockPrivate, blockPrivate)
+			if eErr != nil {
+				errMsg := config.RedactSecrets(eErr.Error())
 				store.RecordWatchPollError(ctx, src.ID, errMsg)
 				return nil, fmt.Errorf("%s", errMsg)
 			}
@@ -1277,6 +1294,288 @@ func (s *Server) pollIaCHelmOrK8sWatch(ctx context.Context, srcType string, src 
 		"source":    "k8s_cluster",
 		"namespace": ns,
 		"preview":   preview,
+	}
+	return versionLabel, digest, manifest, nil
+}
+
+func (s *Server) fetchWatchArchiveOrManifest(ctx context.Context, target, secret, watchProxy, watchCACert string, dialBlockPrivate, blockPrivate bool, maxBytes int64) (raw []byte, etag string, isDir bool, localPath string, err error) {
+	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+		if vErr := sandbox.ValidateExternalURL(ctx, target, false, blockPrivate, s.activeControlPorts()...); vErr != nil {
+			return nil, "", false, "", vErr
+		}
+		client, cerr := s.newPatchWatchHTTPClient(target, watchProxy, watchCACert, dialBlockPrivate, blockPrivate)
+		if cerr != nil {
+			return nil, "", false, "", cerr
+		}
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if rerr != nil {
+			return nil, "", false, "", rerr
+		}
+		if secret != "" {
+			if strings.HasPrefix(strings.ToLower(secret), "bearer ") {
+				req.Header.Set("Authorization", secret)
+			} else {
+				req.Header.Set("Authorization", "Bearer "+secret)
+			}
+		}
+		req.Header.Set("User-Agent", opsec.DefaultUserAgent)
+		resp, derr := client.Do(req)
+		if derr != nil {
+			return nil, "", false, "", derr
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			return nil, "", false, "", rerr
+		}
+		if resp.StatusCode >= 400 {
+			return nil, "", false, "", fmt.Errorf("HTTP %d from watch target", resp.StatusCode)
+		}
+		if int64(len(body)) > maxBytes {
+			return nil, "", false, "", fmt.Errorf("watch artifact exceeds %d byte limit", maxBytes)
+		}
+		return body, strings.TrimSpace(resp.Header.Get("ETag")), false, "", nil
+	}
+
+	absPath, pErr := validateWatchLocalPath(ctx, target)
+	if pErr != nil {
+		return nil, "", false, "", fmt.Errorf("local watch path rejected: %w", pErr)
+	}
+	fi, serr := os.Stat(absPath)
+	if serr != nil {
+		return nil, "", false, "", serr
+	}
+	if fi.IsDir() {
+		return nil, "", true, absPath, nil
+	}
+	if fi.Size() > maxBytes {
+		return nil, "", false, "", fmt.Errorf("local watch artifact exceeds %d byte limit", maxBytes)
+	}
+	data, rerr := os.ReadFile(absPath)
+	if rerr != nil {
+		return nil, "", false, "", rerr
+	}
+	return data, "", false, absPath, nil
+}
+
+func isSafeWatchZipMember(name string) bool {
+	if strings.ContainsRune(name, 0) {
+		return false
+	}
+	slash := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
+	if slash == "" || strings.HasPrefix(slash, "/") {
+		return false
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(slash)))
+	return cleaned != "" && cleaned != "." && !strings.HasPrefix(cleaned, "..") && !strings.Contains(cleaned, "/../")
+}
+
+func (s *Server) pollAPKWatch(ctx context.Context, target, secret, watchProxy, watchCACert string, dialBlockPrivate, blockPrivate bool) (versionLabel, digest string, manifest map[string]any, err error) {
+	const maxAPKWatchBytes = 30 << 20
+	raw, etag, isDir, localPath, err := s.fetchWatchArchiveOrManifest(ctx, target, secret, watchProxy, watchCACert, dialBlockPrivate, blockPrivate, maxAPKWatchBytes)
+	if err != nil {
+		return "", "", nil, err
+	}
+
+	var manifestRaw []byte
+	var nativeLibs []string
+	if isDir {
+		cand := filepath.Join(localPath, "AndroidManifest.xml")
+		if b, rerr := os.ReadFile(cand); rerr == nil {
+			manifestRaw = b
+		} else {
+			return "", "", nil, fmt.Errorf("AndroidManifest.xml not found in %s", filepath.Base(localPath))
+		}
+		_ = filepath.WalkDir(localPath, func(p string, d os.DirEntry, wErr error) error {
+			if wErr != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if strings.HasSuffix(strings.ToLower(d.Name()), ".so") && len(nativeLibs) < 200 {
+				if rel, rErr := filepath.Rel(localPath, p); rErr == nil {
+					nativeLibs = append(nativeLibs, filepath.ToSlash(rel))
+				}
+			}
+			return nil
+		})
+	} else if bytes.HasPrefix(raw, []byte("PK\x03\x04")) {
+		zr, zerr := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+		if zerr != nil {
+			return "", "", nil, fmt.Errorf("open APK/AAB archive: %w", zerr)
+		}
+		for _, f := range zr.File {
+			if f.FileInfo().IsDir() || (f.Mode()&os.ModeSymlink != 0) || (f.FileInfo().Mode()&os.ModeSymlink != 0) {
+				continue
+			}
+			if !isSafeWatchZipMember(f.Name) {
+				continue
+			}
+			lowName := strings.ToLower(f.Name)
+			if strings.EqualFold(filepath.Base(f.Name), "AndroidManifest.xml") && manifestRaw == nil {
+				if f.UncompressedSize64 > 2<<20 {
+					continue
+				}
+				if rc, oerr := f.Open(); oerr == nil {
+					manifestRaw, _ = io.ReadAll(io.LimitReader(rc, 2<<20))
+					_ = rc.Close()
+				}
+			} else if strings.HasSuffix(lowName, ".so") && len(nativeLibs) < 200 {
+				nativeLibs = append(nativeLibs, filepath.ToSlash(f.Name))
+			}
+		}
+		if len(manifestRaw) == 0 {
+			return "", "", nil, fmt.Errorf("AndroidManifest.xml not found in APK/AAB archive")
+		}
+	} else {
+		manifestRaw = raw
+	}
+
+	preview := ""
+	if bytes.Contains(manifestRaw, []byte("<manifest")) {
+		preview = string(manifestRaw)
+	} else if decodedXML, derr := agent.DecodeBinaryAndroidAXML(manifestRaw); derr == nil && strings.Contains(decodedXML, "<manifest") {
+		preview = decodedXML
+	} else {
+		var sb strings.Builder
+		lastNL := true
+		for _, b := range manifestRaw {
+			if b >= 32 && b < 127 {
+				sb.WriteByte(b)
+				lastNL = false
+			} else if !lastNL {
+				sb.WriteByte('\n')
+				lastNL = true
+			}
+		}
+		preview = sb.String()
+	}
+	if len(nativeLibs) > 0 {
+		sort.Strings(nativeLibs)
+		preview += "\n<!-- native_libs: " + strings.Join(nativeLibs, ", ") + " -->\n"
+	}
+	preview = truncateUTF8BytesPW(preview, 262144)
+
+	sum := sha256.Sum256([]byte(preview))
+	digest = "sha256:" + hex.EncodeToString(sum[:])
+	versionLabel = etag
+	if versionLabel == "" {
+		if m := regexp.MustCompile(`versionName="([^"]+)"`).FindStringSubmatch(preview); len(m) == 2 {
+			versionLabel = strings.TrimSpace(m[1])
+		}
+	}
+	if versionLabel == "" {
+		versionLabel = digest[:16]
+	}
+	manifest = map[string]any{
+		"source":      "apk",
+		"native_libs": nativeLibs,
+		"preview":     preview,
+	}
+	return versionLabel, digest, manifest, nil
+}
+
+func (s *Server) pollBrowserExtensionWatch(ctx context.Context, target, secret, watchProxy, watchCACert string, dialBlockPrivate, blockPrivate bool) (versionLabel, digest string, manifest map[string]any, err error) {
+	const maxExtWatchBytes = 30 << 20
+	raw, etag, isDir, localPath, err := s.fetchWatchArchiveOrManifest(ctx, target, secret, watchProxy, watchCACert, dialBlockPrivate, blockPrivate, maxExtWatchBytes)
+	if err != nil {
+		return "", "", nil, err
+	}
+
+	var manifestJSON string
+	var scriptNames []string
+	if isDir {
+		cand := filepath.Join(localPath, "manifest.json")
+		b, rerr := os.ReadFile(cand)
+		if rerr != nil {
+			return "", "", nil, fmt.Errorf("manifest.json not found in %s", filepath.Base(localPath))
+		}
+		manifestJSON = string(b)
+		_ = filepath.WalkDir(localPath, func(p string, d os.DirEntry, wErr error) error {
+			if wErr != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			low := strings.ToLower(d.Name())
+			if (strings.HasSuffix(low, ".js") || strings.HasSuffix(low, ".mjs")) && len(scriptNames) < 500 {
+				if rel, rErr := filepath.Rel(localPath, p); rErr == nil {
+					scriptNames = append(scriptNames, filepath.ToSlash(rel))
+				}
+			}
+			return nil
+		})
+	} else if bytes.HasPrefix(raw, []byte("Cr24")) || bytes.HasPrefix(raw, []byte("PK\x03\x04")) {
+		zipBytes := raw
+		if bytes.HasPrefix(raw, []byte("Cr24")) {
+			idx := bytes.Index(raw, []byte("PK\x03\x04"))
+			if idx <= 0 {
+				return "", "", nil, fmt.Errorf("invalid CRX archive: ZIP payload signature missing")
+			}
+			zipBytes = raw[idx:]
+		}
+		zr, zerr := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+		if zerr != nil {
+			return "", "", nil, fmt.Errorf("open browser extension archive: %w", zerr)
+		}
+		var rootManifest, nestedManifest string
+		for _, f := range zr.File {
+			if f.FileInfo().IsDir() || (f.Mode()&os.ModeSymlink != 0) || (f.FileInfo().Mode()&os.ModeSymlink != 0) {
+				continue
+			}
+			if !isSafeWatchZipMember(f.Name) {
+				continue
+			}
+			low := strings.ToLower(f.Name)
+			if strings.EqualFold(f.Name, "manifest.json") || strings.EqualFold(filepath.Base(f.Name), "manifest.json") {
+				if f.UncompressedSize64 > 512<<10 {
+					continue
+				}
+				if rc, oerr := f.Open(); oerr == nil {
+					mb, _ := io.ReadAll(io.LimitReader(rc, 512<<10))
+					_ = rc.Close()
+					if strings.EqualFold(f.Name, "manifest.json") && rootManifest == "" {
+						rootManifest = string(mb)
+					} else if nestedManifest == "" {
+						nestedManifest = string(mb)
+					}
+				}
+			} else if (strings.HasSuffix(low, ".js") || strings.HasSuffix(low, ".mjs")) && len(scriptNames) < 500 {
+				scriptNames = append(scriptNames, filepath.ToSlash(f.Name))
+			}
+		}
+		manifestJSON = rootManifest
+		if manifestJSON == "" {
+			manifestJSON = nestedManifest
+		}
+		if manifestJSON == "" {
+			return "", "", nil, fmt.Errorf("manifest.json not found in extension archive")
+		}
+	} else {
+		manifestJSON = string(raw)
+	}
+
+	var parsedManifest map[string]any
+	_ = json.Unmarshal([]byte(manifestJSON), &parsedManifest)
+	if v, ok := parsedManifest["version"].(string); ok && strings.TrimSpace(v) != "" {
+		versionLabel = strings.TrimSpace(v)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(manifestJSON)
+	if len(scriptNames) > 0 {
+		sort.Strings(scriptNames)
+		sb.WriteString("\n// extension_scripts: " + strings.Join(scriptNames, ", ") + "\n")
+	}
+	preview := truncateUTF8BytesPW(sb.String(), 262144)
+	sum := sha256.Sum256([]byte(preview))
+	digest = "sha256:" + hex.EncodeToString(sum[:])
+	if versionLabel == "" {
+		versionLabel = etag
+	}
+	if versionLabel == "" {
+		versionLabel = digest[:16]
+	}
+	manifest = map[string]any{
+		"source":  "browser_extension",
+		"scripts": scriptNames,
+		"preview": preview,
 	}
 	return versionLabel, digest, manifest, nil
 }

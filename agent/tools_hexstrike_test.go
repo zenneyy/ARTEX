@@ -368,4 +368,23 @@ func TestSanitizeCLIExtraArgsForTool_PerToolSafeFlags(t *testing.T) {
 			t.Fatalf("expected sanitizeCLIExtraArgsForTool(%s, %v) to reject unsafe args", tc.tool, tc.args)
 		}
 	}
+
+	// hexstrike_subdomain_osint must forward toolName="subfinder" to per-tool flag rules.
+	ts := NewToolSet(nil, "subfinder-args-test")
+	ts.SetTaskID(9904)
+	ts.SetRunDir(runDir)
+	if _, err := SetTaskBountyPolicy(ts.taskID, guard.BountyScopePolicy{
+		ProgramName:    "subfinder-args-test",
+		InScopeDomains: []string{"scoped.invalid"},
+	}); err == nil {
+		t.Cleanup(func() { CleanupTaskBountyGovernor(ts.taskID) })
+	}
+	subTool := findNamedTool(t, ts, "hexstrike_subdomain_osint")
+	subOut, subErr := subTool(ctx, json.RawMessage(`{"tool":"subfinder","target":"https://example.com","extra_args":["-t","25"]}`))
+	if subErr != nil {
+		t.Fatalf("hexstrike_subdomain_osint unexpected err: %v", subErr)
+	}
+	if strings.Contains(subOut, "参数安全拦截") {
+		t.Fatalf("expected subfinder -t 25 in hexstrike_subdomain_osint to pass per-tool sanitization, got: %s", subOut)
+	}
 }

@@ -453,6 +453,11 @@ func (t *ToolSet) forgeSynthesizeExploitLayout() actool.CoreTool {
 				"offset":        map[string]any{"type": "integer"},
 				"bad_chars_hex": map[string]any{"type": "string", "description": "Hex string of bad chars (default 000a0d)."},
 				"out_dir":       map[string]any{"type": "string"},
+				"strategy": map[string]any{
+					"type":        "string",
+					"enum":        []any{"auto", "write_what_where_syscall", "ret2csu", "plt_got_call", "rop_syscall", "stack_pivot"},
+					"description": "Optional multi-gadget ROP chain strategy (default auto).",
+				},
 			},
 			"required": []any{"binary_path"},
 		},
@@ -463,6 +468,7 @@ func (t *ToolSet) forgeSynthesizeExploitLayout() actool.CoreTool {
 				Offset      *int   `json:"offset"`
 				BadCharsHex string `json:"bad_chars_hex"`
 				OutDir      string `json:"out_dir"`
+				Strategy    string `json:"strategy"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
@@ -496,6 +502,9 @@ func (t *ToolSet) forgeSynthesizeExploitLayout() actool.CoreTool {
 				if outDir != "" {
 					wslArgs = append(wslArgs, "--out-dir", toWSLPath(outDir))
 				}
+				if strings.TrimSpace(in.Strategy) != "" {
+					wslArgs = append(wslArgs, "--strategy", strings.TrimSpace(in.Strategy))
+				}
 				out, err = t.runWSLPythonTool(ctx, wslArgs, nil, 120*time.Second)
 			} else {
 				cmdArgs := []string{scriptPath, "--binary", binPath}
@@ -510,6 +519,9 @@ func (t *ToolSet) forgeSynthesizeExploitLayout() actool.CoreTool {
 				}
 				if outDir != "" {
 					cmdArgs = append(cmdArgs, "--out-dir", outDir)
+				}
+				if strings.TrimSpace(in.Strategy) != "" {
+					cmdArgs = append(cmdArgs, "--strategy", strings.TrimSpace(in.Strategy))
 				}
 				out, err = t.runTaskPythonTool(ctx, t.runDir, cmdArgs, nil)
 			}

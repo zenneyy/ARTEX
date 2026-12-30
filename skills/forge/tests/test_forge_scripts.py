@@ -37,26 +37,44 @@ class ForgeScriptsTests(unittest.TestCase):
             self.assertIn("_eval_check", txt)
 
             # 2) Local binary returning exit code 1 cleanly without signal/sanitizer must NOT pass
-            benign_script = os.path.join(td, "benign.sh")
-            with open(benign_script, "w", encoding="utf-8") as bf:
-                bf.write("#!/bin/sh\necho 'usage error'\nexit 1\n")
-            os.chmod(benign_script, 0o755)
-            pov_local = pov_builder.build_pov_script(
-                td, "MEMORY_CORRUPTION", benign_script,
-                payload="AAAA", success_check="returncode != 0",
-            )
+            if os.name == "nt":
+                benign_py = os.path.join(td, "benign.py")
+                with open(benign_py, "w", encoding="utf-8") as bf:
+                    bf.write("import sys\nprint('usage error')\nsys.exit(1)\n")
+                pov_local = pov_builder.build_pov_script(
+                    td, "MEMORY_CORRUPTION", sys.executable,
+                    payload="AAAA", success_check="returncode != 0", extra_args=benign_py,
+                )
+            else:
+                benign_script = os.path.join(td, "benign.sh")
+                with open(benign_script, "w", encoding="utf-8") as bf:
+                    bf.write("#!/bin/sh\necho 'usage error'\nexit 1\n")
+                os.chmod(benign_script, 0o755)
+                pov_local = pov_builder.build_pov_script(
+                    td, "MEMORY_CORRUPTION", benign_script,
+                    payload="AAAA", success_check="returncode != 0",
+                )
             res_benign = subprocess.run([sys.executable, pov_local], capture_output=True, text=True)
             self.assertEqual(res_benign.returncode, 1)
 
             # 3) Local binary crashing via SIGSEGV (exit 139) or ASan marker MUST pass
-            crash_script = os.path.join(td, "crash.sh")
-            with open(crash_script, "w", encoding="utf-8") as cf:
-                cf.write("#!/bin/sh\necho 'ERROR: AddressSanitizer: heap-buffer-overflow' >&2\nexit 1\n")
-            os.chmod(crash_script, 0o755)
-            pov_crash = pov_builder.build_pov_script(
-                td, "MEMORY_CORRUPTION", crash_script,
-                payload="AAAA", success_check="returncode != 0",
-            )
+            if os.name == "nt":
+                crash_py = os.path.join(td, "crash.py")
+                with open(crash_py, "w", encoding="utf-8") as cf:
+                    cf.write("import sys\nsys.stderr.write('ERROR: AddressSanitizer: heap-buffer-overflow\\n')\nsys.exit(1)\n")
+                pov_crash = pov_builder.build_pov_script(
+                    td, "MEMORY_CORRUPTION", sys.executable,
+                    payload="AAAA", success_check="returncode != 0", extra_args=crash_py,
+                )
+            else:
+                crash_script = os.path.join(td, "crash.sh")
+                with open(crash_script, "w", encoding="utf-8") as cf:
+                    cf.write("#!/bin/sh\necho 'ERROR: AddressSanitizer: heap-buffer-overflow' >&2\nexit 1\n")
+                os.chmod(crash_script, 0o755)
+                pov_crash = pov_builder.build_pov_script(
+                    td, "MEMORY_CORRUPTION", crash_script,
+                    payload="AAAA", success_check="returncode != 0",
+                )
             res_crash = subprocess.run([sys.executable, pov_crash], capture_output=True, text=True)
             self.assertEqual(res_crash.returncode, 0)
 

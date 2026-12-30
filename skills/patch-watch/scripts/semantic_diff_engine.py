@@ -166,12 +166,26 @@ def alpha_normalize_code(snippet: str, lang: str = "generic") -> str:
     return s
 
 
-def extract_guards_and_sinks(lines: List[str]) -> Tuple[List[str], List[Tuple[str, str]], List[str]]:
+def extract_guards_and_sinks(lines: List[str], lang: str = "generic") -> Tuple[List[str], List[Tuple[str, str]], List[str]]:
     guards: List[str] = []
     sinks: List[Tuple[str, str]] = []
     routes: List[str] = []
+    in_block_comment = False
     for ln in lines:
-        s = ln.strip()
+        raw_s = ln.strip()
+        if not raw_s:
+            continue
+        if in_block_comment:
+            if "*/" in raw_s:
+                in_block_comment = False
+            continue
+        if raw_s.startswith("/*"):
+            if "*/" not in raw_s[2:]:
+                in_block_comment = True
+            continue
+        if raw_s.startswith(("//", "#", "*")):
+            continue
+        s = _strip_config_comment(raw_s)
         if not s:
             continue
         for gp in _GUARD_PATTERNS:

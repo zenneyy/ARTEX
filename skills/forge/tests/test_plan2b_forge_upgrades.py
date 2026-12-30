@@ -378,14 +378,23 @@ class Plan2BForgeUpgradesTests(unittest.TestCase):
             self.assertEqual(subprocess.run([sys.executable, pov_env], capture_output=True).returncode, 0)
 
             # Custom oracle must NOT blindly pass on a crash without matching assertion
-            crash_no_marker = os.path.join(td, "crash_no_marker.sh")
-            with open(crash_no_marker, "w", encoding="utf-8") as cf:
-                cf.write("#!/bin/sh\necho 'ERROR: AddressSanitizer: heap-buffer-overflow' >&2\nexit 139\n")
-            os.chmod(crash_no_marker, 0o755)
-            pov_strict_custom = pov_builder.build_pov_script(
-                td, "MEMORY_CORRUPTION", crash_no_marker, payload="A",
-                success_check="'MAGIC_TOKEN' in response",
-            )
+            if os.name == "nt":
+                crash_no_marker_py = os.path.join(td, "crash_no_marker.py")
+                with open(crash_no_marker_py, "w", encoding="utf-8") as cf:
+                    cf.write("import sys\nsys.stderr.write('ERROR: AddressSanitizer: heap-buffer-overflow\\n')\nsys.exit(139)\n")
+                pov_strict_custom = pov_builder.build_pov_script(
+                    td, "MEMORY_CORRUPTION", py_bin, payload="A",
+                    success_check="'MAGIC_TOKEN' in response", extra_args=crash_no_marker_py,
+                )
+            else:
+                crash_no_marker = os.path.join(td, "crash_no_marker.sh")
+                with open(crash_no_marker, "w", encoding="utf-8") as cf:
+                    cf.write("#!/bin/sh\necho 'ERROR: AddressSanitizer: heap-buffer-overflow' >&2\nexit 139\n")
+                os.chmod(crash_no_marker, 0o755)
+                pov_strict_custom = pov_builder.build_pov_script(
+                    td, "MEMORY_CORRUPTION", crash_no_marker, payload="A",
+                    success_check="'MAGIC_TOKEN' in response",
+                )
             self.assertEqual(subprocess.run([sys.executable, pov_strict_custom], capture_output=True).returncode, 1)
 
             # JNI shared library channel

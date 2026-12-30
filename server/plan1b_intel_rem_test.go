@@ -1,6 +1,8 @@
 package server
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -167,5 +169,41 @@ func TestPlan1B_PatchWatchPollersLocalGitSourcemapContainerAndHelm(t *testing.T)
 		if gErr != nil || gVer == "" || gDig == "" || !strings.Contains(gDiff, "-def f(): return 1") || !strings.Contains(gDiff, "+def f(): return 2") {
 			t.Fatalf("pollLocalGitWatch failed: ver=%q dig=%q diff=%q err=%v", gVer, gDig, gDiff, gErr)
 		}
+	}
+
+	// 5. Local APK directory & HTTP extension archive pollers
+	apkDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(apkDir, "AndroidManifest.xml"), []byte(`<manifest package="com.demo.app" android:versionName="1.2.3"><application android:allowBackup="true"/></manifest>`), 0o644)
+	_ = os.MkdirAll(filepath.Join(apkDir, "lib", "arm64-v8a"), 0o755)
+	_ = os.WriteFile(filepath.Join(apkDir, "lib", "arm64-v8a", "libnative.so"), []byte("ELF"), 0o644)
+	apkPP := guard.DefaultTaskPathPolicy(apkDir, apkDir, "", "", "")
+	apkCtx := guard.WithPathPolicy(ctx, apkPP)
+	aVer, aDig, aMan, aErr := s.pollAPKWatch(apkCtx, apkDir, "", "", "", false, false)
+	if aErr != nil || aVer != "1.2.3" || aDig == "" {
+		t.Fatalf("pollAPKWatch failed: ver=%q dig=%q err=%v", aVer, aDig, aErr)
+	}
+	if prev, _ := aMan["preview"].(string); !strings.Contains(prev, "android:allowBackup=\"true\"") || !strings.Contains(prev, "libnative.so") {
+		t.Fatalf("expected AndroidManifest + native lib inventory in apk preview, got %+v", aMan)
+	}
+
+	var crxBuf bytes.Buffer
+	crxBuf.WriteString("Cr24\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+	zw := zip.NewWriter(&crxBuf)
+	mw, _ := zw.Create("manifest.json")
+	_, _ = mw.Write([]byte(`{"manifest_version":3,"name":"DemoExt","version":"2.5.0"}`))
+	sw, _ := zw.Create("background.js")
+	_, _ = sw.Write([]byte(`chrome.runtime.onMessage.addListener(() => {});`))
+	_ = zw.Close()
+
+	extSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(crxBuf.Bytes())
+	}))
+	defer extSrv.Close()
+	eVer, eDig, eMan, eErr := s.pollBrowserExtensionWatch(ctx, extSrv.URL+"/demo.crx", "", "", "", false, false)
+	if eErr != nil || eVer != "2.5.0" || eDig == "" {
+		t.Fatalf("pollBrowserExtensionWatch failed: ver=%q dig=%q err=%v", eVer, eDig, eErr)
+	}
+	if prev, _ := eMan["preview"].(string); !strings.Contains(prev, `"DemoExt"`) || !strings.Contains(prev, "background.js") {
+		t.Fatalf("expected manifest.json + script inventory in extension preview, got %+v", eMan)
 	}
 }

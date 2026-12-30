@@ -339,7 +339,7 @@ def run_fuzz_session(
                                         dfa.observe_response(auth_resp)
                                 except socket.timeout:
                                     pass
-                    except socket.timeout:
+                    except (socket.timeout, ConnectionError):
                         if st_idx >= 1:
                             break
 
@@ -359,7 +359,7 @@ def run_fuzz_session(
                     pass
                 s.close()
 
-        except (ConnectionResetError, ConnectionRefusedError, BrokenPipeError) as e:
+        except (ConnectionError, OSError) as e:
             # Possible crash! Check if daemon died
             time.sleep(0.2)
             if not is_service_alive(host, port, proto, timeout=1.0):

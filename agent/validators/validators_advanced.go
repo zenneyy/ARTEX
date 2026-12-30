@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -955,6 +956,21 @@ func probeHTTP2RequestSmuggling(ctx context.Context, client *http.Client, target
 	return false, ""
 }
 
+func isProbeTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "timeout") || strings.Contains(low, "deadline")
+}
+
 func sendRawHTTP11Probe(ctx context.Context, client *http.Client, u *url.URL, rawWire string, timeout time.Duration) (int, time.Duration, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -962,25 +978,30 @@ func sendRawHTTP11Probe(ctx context.Context, client *http.Client, u *url.URL, ra
 	if timeout <= 0 {
 		timeout = 3500 * time.Millisecond
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	dialCtx, cancelDial := context.WithTimeout(ctx, timeout)
 	conn, err := dialHTTP11DesyncConn(dialCtx, client, u)
+	cancelDial()
 	if err != nil {
 		return 0, 0, err
 	}
 	defer conn.Close()
-	stopWatch := context.AfterFunc(dialCtx, func() {
+	// Bind close watcher only to parent ctx so per-probe timeout fires cleanly via
+	// conn.SetDeadline (yielding a timeout error rather than net.ErrClosed race).
+	stopWatch := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
 	})
 	defer stopWatch()
 
 	deadline := time.Now().Add(timeout)
-	if d, ok := dialCtx.Deadline(); ok && d.Before(deadline) {
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	_ = conn.SetDeadline(deadline)
 	t0 := time.Now()
 	if _, err := io.WriteString(conn, rawWire); err != nil {
+		if ctx.Err() != nil {
+			return 0, time.Since(t0), ctx.Err()
+		}
 		return 0, time.Since(t0), err
 	}
 	reqMethod := http.MethodPost
@@ -994,6 +1015,9 @@ func sendRawHTTP11Probe(ctx context.Context, client *http.Client, u *url.URL, ra
 	resp, rerr := http.ReadResponse(br, &http.Request{Method: reqMethod})
 	el := time.Since(t0)
 	if rerr != nil {
+		if ctx.Err() != nil {
+			return 0, el, ctx.Err()
+		}
 		return 0, el, rerr
 	}
 	// Do not block inside resp.Body.Close() draining an unbounded chunked or keep-alive
@@ -1047,13 +1071,22 @@ func probeHTTP11RequestSmuggling(ctx context.Context, client *http.Client, targe
 		},
 	}
 	for _, sc := range smuggleCases {
+		if ctx.Err() != nil {
+			return false, ""
+		}
 		st, el, serr := sendRawHTTP11Probe(ctx, client, u, sc.wire, 3500*time.Millisecond)
-		timedOut := serr != nil && (strings.Contains(strings.ToLower(serr.Error()), "timeout") || strings.Contains(strings.ToLower(serr.Error()), "deadline"))
+		if ctx.Err() != nil {
+			return false, ""
+		}
+		timedOut := isProbeTimeoutErr(serr)
 		anomalyDelay := baseDur < 600*time.Millisecond && el >= 2500*time.Millisecond && (timedOut || st == http.StatusRequestTimeout || st == http.StatusGatewayTimeout)
 		if anomalyDelay && sc.ctrl != "" {
 			// Reject single-hop RFC TE servers where an identical TE-only control ALSO waits for chunk terminator.
 			cst, cel, cserr := sendRawHTTP11Probe(ctx, client, u, sc.ctrl, 3500*time.Millisecond)
-			ctimedOut := cserr != nil && (strings.Contains(strings.ToLower(cserr.Error()), "timeout") || strings.Contains(strings.ToLower(cserr.Error()), "deadline"))
+			if ctx.Err() != nil {
+				return false, ""
+			}
+			ctimedOut := isProbeTimeoutErr(cserr)
 			if cel >= 2500*time.Millisecond && (ctimedOut || cst == http.StatusRequestTimeout || cst == http.StatusGatewayTimeout) {
 				anomalyDelay = false
 			}
@@ -1061,7 +1094,10 @@ func probeHTTP11RequestSmuggling(ctx context.Context, client *http.Client, targe
 		if anomalyDelay {
 			// Verify repeatability once before marking positive
 			st2, el2, serr2 := sendRawHTTP11Probe(ctx, client, u, sc.wire, 3500*time.Millisecond)
-			t2 := serr2 != nil && (strings.Contains(strings.ToLower(serr2.Error()), "timeout") || strings.Contains(strings.ToLower(serr2.Error()), "deadline"))
+			if ctx.Err() != nil {
+				return false, ""
+			}
+			t2 := isProbeTimeoutErr(serr2)
 			hit := baseDur < 600*time.Millisecond && el2 >= 2500*time.Millisecond && (t2 || st2 == http.StatusRequestTimeout || st2 == http.StatusGatewayTimeout)
 			*probes = append(*probes, ProbeResult{
 				Name: sc.name, Injected: sc.name, Hit: hit,

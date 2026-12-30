@@ -14,9 +14,10 @@ import (
 )
 
 type debuggerTriageResult struct {
-	Status  string `json:"status"`
-	Message string `json:"message"`
-	Triage  struct {
+	Status    string `json:"status"`
+	InputMode string `json:"input_mode,omitempty"`
+	Message   string `json:"message"`
+	Triage    struct {
 		Crashed         bool              `json:"crashed"`
 		Signal          string            `json:"signal"`
 		FaultPC         string            `json:"fault_pc"`
@@ -29,8 +30,21 @@ type debuggerTriageResult struct {
 }
 
 func (t *ToolSet) runHeadlessDebuggerTriage(ctx context.Context, binary, payload, extraArgs, rawTrace string) (*debuggerTriageResult, []byte, error) {
+	return t.runHeadlessDebuggerTriageWithMode(ctx, binary, payload, extraArgs, rawTrace, "stdin")
+}
+
+func (t *ToolSet) runHeadlessDebuggerTriageWithMode(ctx context.Context, binary, payload, extraArgs, rawTrace, inputMode string) (*debuggerTriageResult, []byte, error) {
 	if strings.TrimSpace(binary) == "" {
 		return nil, nil, fmt.Errorf("binary is required")
+	}
+	mode := strings.ToLower(strings.TrimSpace(inputMode))
+	if mode == "" {
+		mode = "stdin"
+	}
+	switch mode {
+	case "stdin", "file", "argv":
+	default:
+		return nil, nil, fmt.Errorf("unsupported input_mode %q (expected stdin, file, or argv)", inputMode)
 	}
 	if _, hasPP := guard.PathPolicyFromContext(ctx); hasPP || strings.TrimSpace(rawTrace) == "" {
 		var pErr error
@@ -53,7 +67,7 @@ func (t *ToolSet) runHeadlessDebuggerTriage(ctx context.Context, binary, payload
 		}
 		return p
 	}
-	cmdArgs := []string{conv(scriptPath), "--binary", conv(binary)}
+	cmdArgs := []string{conv(scriptPath), "--binary", conv(binary), "--input-mode", mode}
 	if payload != "" {
 		cmdArgs = append(cmdArgs, "--payload", conv(payload))
 	}
@@ -124,6 +138,11 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 					"type":        "string",
 					"description": "Optional CLI arguments to pass to the binary.",
 				},
+				"input_mode": map[string]any{
+					"type":        "string",
+					"enum":        []any{"stdin", "file", "argv"},
+					"description": "Payload delivery mode to pass via --input-mode (stdin, file, or argv; default stdin).",
+				},
 				"raw_trace": map[string]any{
 					"type":        "string",
 					"description": "Optional raw GDB/LLDB terminal output to parse directly if already captured.",
@@ -137,16 +156,17 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
-				Binary   string `json:"binary"`
-				Payload  string `json:"payload"`
-				Args     string `json:"args"`
-				RawTrace string `json:"raw_trace"`
-				AssetID  int64  `json:"asset_id"`
+				Binary    string `json:"binary"`
+				Payload   string `json:"payload"`
+				Args      string `json:"args"`
+				InputMode string `json:"input_mode"`
+				RawTrace  string `json:"raw_trace"`
+				AssetID   int64  `json:"asset_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-			res, out, err := t.runHeadlessDebuggerTriage(ctx, in.Binary, in.Payload, in.Args, in.RawTrace)
+			res, out, err := t.runHeadlessDebuggerTriageWithMode(ctx, in.Binary, in.Payload, in.Args, in.RawTrace, in.InputMode)
 			if err != nil {
 				if out != nil {
 					return jsonResult(map[string]any{
@@ -199,6 +219,7 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 					Yields:     yields,
 					Context: map[string]any{
 						"source_tool":     "debugger_triage_binary",
+						"input_mode":      res.InputMode,
 						"signal":          res.Triage.Signal,
 						"fault_pc":        res.Triage.FaultPC,
 						"registers":       res.Triage.Registers,
@@ -208,11 +229,15 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 				}, true)
 			}
 
-			return jsonResult(map[string]any{
+			outMap := map[string]any{
 				"status":               res.Status,
 				"triage":               res.Triage,
 				"registered_primitive": registered,
-			})
+			}
+			if res.InputMode != "" {
+				outMap["input_mode"] = res.InputMode
+			}
+			return jsonResult(outMap)
 		},
 	)
 }

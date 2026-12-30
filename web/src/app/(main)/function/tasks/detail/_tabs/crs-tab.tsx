@@ -1183,9 +1183,7 @@ export function CRSTab({ taskId }: { taskId: string }) {
                   checked={disallowPrivateIPs}
                   onCheckedChange={(checked) => {
                     setDisallowPrivateIPs(checked);
-                    if (!checked) {
-                      setAllowPrivateLab(true);
-                    }
+                    setAllowPrivateLab(!checked);
                   }}
                 />
                 <Label htmlFor="crs-disallow-private" className="cursor-pointer font-normal text-xs">
@@ -1198,9 +1196,7 @@ export function CRSTab({ taskId }: { taskId: string }) {
                   checked={allowPrivateLab}
                   onCheckedChange={(checked) => {
                     setAllowPrivateLab(checked);
-                    if (checked) {
-                      setDisallowPrivateIPs(false);
-                    }
+                    setDisallowPrivateIPs(!checked);
                   }}
                 />
                 <Label htmlFor="crs-allow-private-lab" className="cursor-pointer font-normal text-xs">
