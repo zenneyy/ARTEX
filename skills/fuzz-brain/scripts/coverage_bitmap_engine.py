@@ -58,6 +58,17 @@ class CoverageBitmap:
             self.bitmap = bytearray(MAP_SIZE)
         self.synthetic = False
         self.observed_cov_count = 0
+        self.covered_pcs: set[int] = set()
+        self.frontier_blocks: set[int] = set()
+
+    def record_pc(self, pc: int):
+        if isinstance(pc, int) and pc > 0:
+            self.covered_pcs.add(pc)
+            self.frontier_blocks.discard(pc)
+
+    def record_frontier_block(self, pc: int):
+        if isinstance(pc, int) and pc > 0 and pc not in self.covered_pcs:
+            self.frontier_blocks.add(pc)
 
     def record_transition(self, prev_loc: int, cur_loc: int):
         edge_id = compute_edge_id(prev_loc, cur_loc)
@@ -93,6 +104,13 @@ class CoverageBitmap:
                 if self.bitmap[i] == 0:
                     new_edges += 1
                 self.bitmap[i] = min(255, self.bitmap[i] + other.bitmap[i])
+        if getattr(other, "covered_pcs", None):
+            self.covered_pcs.update(other.covered_pcs)
+            self.frontier_blocks.difference_update(self.covered_pcs)
+        if getattr(other, "frontier_blocks", None):
+            for fb in other.frontier_blocks:
+                if fb not in self.covered_pcs:
+                    self.frontier_blocks.add(fb)
         return new_edges
 
     def sha256(self) -> str:
@@ -100,11 +118,17 @@ class CoverageBitmap:
 
     def to_dict(self) -> dict:
         active = self.get_active_edges()
+        covered_sorted = sorted(self.covered_pcs)
+        frontier_sorted = sorted(self.frontier_blocks - self.covered_pcs)
         out = {
             "total_edges": len(active),
             "density_pct": round((len(active) / MAP_SIZE) * 100.0, 4),
             "bitmap_sha256": self.sha256(),
             "active_edges": active,
+            "covered_pcs": [hex(pc) for pc in covered_sorted],
+            "frontier_blocks": [hex(pc) for pc in frontier_sorted],
+            "covered_pcs_count": len(covered_sorted),
+            "frontier_blocks_count": len(frontier_sorted),
             "synthetic": bool(self.synthetic),
         }
         if self.observed_cov_count > 0:
@@ -129,6 +153,169 @@ class CoverageExtractor:
 
     def __init__(self, binary_path: str):
         self.binary_path = os.path.abspath(binary_path) if binary_path else ""
+        self._cfg_cache = None
+        self._sym_cache = None
+
+    def _load_binary_symbols(self) -> dict:
+        if self._sym_cache is not None:
+            return self._sym_cache
+        syms = {}
+        if not self.binary_path or not os.path.isfile(self.binary_path):
+            self._sym_cache = syms
+            return syms
+        nm = shutil.which("nm")
+        if nm:
+            try:
+                res = subprocess.run(
+                    [nm, "-n", "--defined-only", self.binary_path],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=_cov_timeout(5.0),
+                )
+                if res.returncode == 0:
+                    for line in res.stdout.splitlines():
+                        parts = line.split()
+                        if len(parts) >= 3 and parts[1] in ("T", "t", "W", "w"):
+                            try:
+                                syms[parts[2]] = int(parts[0], 16)
+                            except ValueError:
+                                pass
+            except Exception:
+                pass
+        self._sym_cache = syms
+        return syms
+
+    def _load_binary_cfg(self) -> dict:
+        """Parses conditional branch targets per function from objdump -d (cached)."""
+        if self._cfg_cache is not None:
+            return self._cfg_cache
+        cfg = {"functions": [], "min_addr": 0, "max_addr": 0}
+        if not self.binary_path or not os.path.isfile(self.binary_path):
+            self._cfg_cache = cfg
+            return cfg
+        objdump = shutil.which("objdump")
+        if not objdump:
+            self._cfg_cache = cfg
+            return cfg
+        try:
+            res = subprocess.run(
+                [objdump, "-d", self.binary_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_cov_timeout(8.0),
+            )
+            if res.returncode != 0 or not res.stdout:
+                self._cfg_cache = cfg
+                return cfg
+            fn_hdr_re = re.compile(r"^([0-9a-fA-F]+)\s+<([^>]+)>:")
+            insn_re = re.compile(r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2}\s+)+\s*([a-zA-Z0-9_.]+)\s*(.*)$")
+            x86_jcc = {
+                "je", "jne", "jz", "jnz", "jg", "jge", "jl", "jle",
+                "ja", "jae", "jb", "jbe", "js", "jns", "jo", "jno", "jp", "jnp",
+                "jcxz", "jecxz", "jrcxz",
+            }
+            arm_jcc_prefixes = ("b.", "cbz", "cbnz", "tbz", "tbnz")
+
+            cur_fn = None
+            insns = []
+            min_a, max_a = None, 0
+
+            def _flush_fn():
+                if not cur_fn or not insns:
+                    return
+                branches = []
+                for idx, (addr, mnem, ops) in enumerate(insns):
+                    mlow = mnem.lower()
+                    is_cond = (mlow in x86_jcc) or mlow.startswith(arm_jcc_prefixes)
+                    if is_cond:
+                        tm = re.search(r"\b([0-9a-fA-F]+)\s+<", ops)
+                        if not tm:
+                            tm = re.search(r"\b0x([0-9a-fA-F]+)\b", ops)
+                        if tm:
+                            tgt = int(tm.group(1), 16)
+                            fall = insns[idx + 1][0] if idx + 1 < len(insns) else 0
+                            branches.append((addr, tgt, fall))
+                cur_fn["end"] = insns[-1][0]
+                cur_fn["branches"] = branches
+                if branches or cur_fn["start"] > 0:
+                    cfg["functions"].append(cur_fn)
+
+            for line in res.stdout.splitlines():
+                fm = fn_hdr_re.match(line)
+                if fm:
+                    _flush_fn()
+                    s_addr = int(fm.group(1), 16)
+                    cur_fn = {"name": fm.group(2), "start": s_addr, "end": s_addr, "branches": []}
+                    insns = []
+                    continue
+                im = insn_re.match(line)
+                if im and cur_fn is not None:
+                    addr = int(im.group(1), 16)
+                    insns.append((addr, im.group(2), im.group(3)))
+                    if min_a is None or addr < min_a:
+                        min_a = addr
+                    if addr > max_a:
+                        max_a = addr
+            _flush_fn()
+            cfg["min_addr"] = min_a or 0
+            cfg["max_addr"] = max_a
+        except Exception:
+            pass
+        self._cfg_cache = cfg
+        return cfg
+
+    def _populate_frontier_blocks(self, bm: CoverageBitmap, covered_func_names: set = None):
+        """Identifies uncovered branch frontier blocks adjacent to covered PCs or covered functions."""
+        if not bm.covered_pcs and not covered_func_names:
+            return
+        cfg = self._load_binary_cfg()
+        funcs = cfg.get("functions") or []
+        if not funcs:
+            return
+
+        covered_set = set(bm.covered_pcs)
+        min_a = cfg.get("min_addr", 0)
+        max_a = cfg.get("max_addr", 0)
+
+        # Detect ASLR/PIE base shift if covered_pcs lie above static .text range
+        rebase_offset = 0
+        if covered_set and max_a > 0:
+            above = [pc for pc in covered_set if pc > max_a]
+            if len(above) == len(covered_set):
+                # Align smallest covered PC roughly onto [min_a, max_a] page
+                cand_base = (min(above) & ~0xFFF) - (min_a & ~0xFFF)
+                if cand_base > 0:
+                    rebase_offset = cand_base
+
+        norm_covered = {pc - rebase_offset for pc in covered_set if pc >= rebase_offset}
+        func_name_set = set(covered_func_names or ())
+
+        added = 0
+        for fn in funcs:
+            if added >= 512:
+                break
+            fn_start, fn_end = fn["start"], fn["end"]
+            is_cov_fn = fn["name"] in func_name_set or any(fn_start <= pc <= fn_end for pc in norm_covered)
+            if not is_cov_fn:
+                continue
+            for _bpc, tgt, fall in fn.get("branches", []):
+                for cand in (tgt, fall):
+                    if cand <= 0:
+                        continue
+                    real_cand = cand + rebase_offset
+                    if cand not in norm_covered and real_cand not in covered_set:
+                        bm.record_frontier_block(real_cand)
+                        added += 1
+                        if added >= 512:
+                            break
+                if added >= 512:
+                    break
 
     def _parse_sancov_files(self, cov_dir: str, bm: CoverageBitmap) -> int:
         """Read raw .sancov PC tables (little- or big-endian) produced by Sanitizer dump_coverage=1."""
@@ -155,12 +342,15 @@ class CoverageExtractor:
                     pc = struct.unpack(fmt, raw[off:off + width])[0]
                     if pc == 0:
                         continue
+                    bm.record_pc(pc)
                     cur_loc = ((pc ^ (pc >> 12)) & (MAP_SIZE - 1))
                     bm.record_transition(prev_loc, cur_loc)
                     prev_loc = cur_loc
                     pcs_recorded += 1
             except Exception:
                 continue
+        if pcs_recorded > 0:
+            self._populate_frontier_blocks(bm)
         return pcs_recorded
 
     def _run_afl_showmap(self, seed_path: str, bm: CoverageBitmap) -> bool:
@@ -240,9 +430,11 @@ class CoverageExtractor:
                     if new_pcs:
                         prev_loc = 0x1000
                         for pc in new_pcs:
+                            bm.record_pc(pc)
                             cur_loc = ((pc ^ (pc >> 12)) & (MAP_SIZE - 1))
                             bm.record_transition(prev_loc, cur_loc)
                             prev_loc = cur_loc
+                        self._populate_frontier_blocks(bm)
                         return bm
 
                     # 3. llvm-profdata + llvm-cov export JSON region/branch coverage if profraw generated
@@ -266,25 +458,37 @@ class CoverageExtractor:
                             )
                             if er.returncode == 0 and er.stdout:
                                 cov_doc = json.loads(er.stdout)
+                                syms = self._load_binary_symbols()
+                                cov_fn_names = set()
                                 prev_loc = 0x1000
                                 for d in cov_doc.get("data", []):
                                     for fn in d.get("functions", []):
+                                        fname = str(fn.get("name", ""))
                                         if fn.get("count", 0) > 0:
-                                            cur_loc = int(hashlib.sha256(str(fn.get("name", "")).encode()).hexdigest()[:4], 16) & (MAP_SIZE - 1)
+                                            cov_fn_names.add(fname)
+                                            if fname in syms:
+                                                bm.record_pc(syms[fname])
+                                            cur_loc = int(hashlib.sha256(fname.encode()).hexdigest()[:4], 16) & (MAP_SIZE - 1)
                                             bm.record_transition(prev_loc, cur_loc)
                                             prev_loc = cur_loc
                                 if bm.count_unique_edges() > 0:
+                                    self._populate_frontier_blocks(bm, cov_fn_names)
                                     return bm
 
                     # 4. libFuzzer COVERED_FUNC (-print_coverage=1) hashed on real function names (never seed bytes)
                     covered_funcs = re.findall(r"COVERED_FUNC:\s+hits:\s*\d+\s+edges:\s*\d+/\d+\s+(\S+)", output)
                     if covered_funcs:
+                        syms = self._load_binary_symbols()
+                        cov_fn_names = set(covered_funcs)
                         prev_loc = 0x1000
                         for fn_name in covered_funcs:
+                            if fn_name in syms:
+                                bm.record_pc(syms[fn_name])
                             cur_loc = int(hashlib.sha256(fn_name.encode()).hexdigest()[:4], 16) & (MAP_SIZE - 1)
                             bm.record_transition(prev_loc, cur_loc)
                             prev_loc = cur_loc
                         if bm.count_unique_edges() > 0:
+                            self._populate_frontier_blocks(bm, cov_fn_names)
                             return bm
 
                     # 5. Count-only fallback when cov: N is reported without PCs/functions; never fabricate per-seed edges

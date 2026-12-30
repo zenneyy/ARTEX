@@ -488,20 +488,76 @@ def _win_to_wsl_path(p: str) -> str:
     return ap.replace("\\", "/")
 
 
-def run_headless_gdb(binary, payload_file="", extra_args=""):
+def _read_payload_for_argv(payload_file: str) -> str:
+    """Read payload bytes for argv delivery, stripping NUL bytes that OS argv rejects."""
+    if not payload_file or not os.path.isfile(payload_file):
+        return ""
+    lim = _int_env("ARTEX_TRUNCATE_LIMIT", 65536)
+    with open(payload_file, "rb") as pf:
+        raw = pf.read() if lim <= 0 else pf.read(lim)
+    raw = raw.replace(b"\x00", b"")
+    return raw.decode("utf-8", errors="surrogateescape")
+
+
+def _build_debugger_target_args(extra_args: str, payload_file: str, input_mode: str, use_wsl: bool) -> tuple:
+    """Build (gdb_args_str, argv_tokens, stdin_payload_path) for stdin, file, or argv delivery."""
+    mode = (input_mode or "stdin").strip().lower()
+    if mode not in ("stdin", "file", "argv"):
+        raise ValueError(f"unsupported input_mode: {input_mode!r}")
+
+    base_args = (extra_args or "").strip()
+    base_tokens = _split_cli_args(base_args)
+    if not payload_file:
+        return base_args, base_tokens, ""
+
+    if mode == "stdin":
+        p_conv = _win_to_wsl_path(payload_file) if use_wsl else payload_file
+        gdb_args = f"{base_args} < {shlex.quote(p_conv)}".strip()
+        return gdb_args, base_tokens, payload_file
+
+    if mode == "file":
+        p_conv = _win_to_wsl_path(payload_file) if use_wsl else payload_file
+        quoted_p = shlex.quote(p_conv)
+        if "@@" in base_args:
+            gdb_args = base_args.replace("@@", quoted_p)
+            argv_tokens = [tok.replace("@@", p_conv) for tok in base_tokens]
+        else:
+            gdb_args = f"{base_args} {quoted_p}".strip()
+            argv_tokens = base_tokens + [p_conv]
+        return gdb_args, argv_tokens, ""
+
+    # mode == "argv"
+    arg_val = _read_payload_for_argv(payload_file)
+    quoted_arg = shlex.quote(arg_val)
+    if "@@" in base_args:
+        gdb_args = base_args.replace("@@", quoted_arg)
+        argv_tokens = [tok.replace("@@", arg_val) for tok in base_tokens]
+    else:
+        gdb_args = f"{base_args} {quoted_arg}".strip()
+        argv_tokens = base_tokens + [arg_val]
+    return gdb_args, argv_tokens, ""
+
+
+def _format_lldb_run_args(tokens: list) -> str:
+    escaped = []
+    for tok in tokens:
+        safe = tok.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+        escaped.append(f'"{safe}"')
+    return " ".join(escaped)
+
+
+def run_headless_gdb(binary, payload_file="", extra_args="", input_mode="stdin"):
     if any(c in (extra_args or "") for c in ("\r", "\n", "\x00")) or any(c in (payload_file or "") for c in ("\r", "\n", "\x00")):
         raise ValueError("invalid control characters in GDB arguments or payload path")
 
-    args_str = extra_args or ""
-    if payload_file:
-        args_str += f" < {shlex.quote(payload_file)}"
+    mode = (input_mode or "stdin").strip().lower()
+    if mode not in ("stdin", "file", "argv"):
+        raise ValueError(f"unsupported input_mode: {input_mode!r}")
 
     import shutil
     # On Windows hosts, dispatch Linux ELF targets to WSL2 GDB/LLDB before MinGW gdb.exe shadows them
     if os.name == "nt" and _is_elf_binary(binary) and shutil.which("wsl"):
-        wsl_args = extra_args or ""
-        if payload_file:
-            wsl_args += f" < {shlex.quote(_win_to_wsl_path(payload_file))}"
+        wsl_args, wsl_tokens, wsl_stdin_file = _build_debugger_target_args(extra_args, payload_file, mode, use_wsl=True)
         script = GDB_SCRIPT_CONTENT.replace("{args}", wsl_args)
         with tempfile.NamedTemporaryFile(mode="w", suffix=".gdb", encoding="utf-8", delete=False) as wf:
             wsl_script_path = wf.name
@@ -532,9 +588,9 @@ def run_headless_gdb(binary, payload_file="", extra_args=""):
                 os.remove(wsl_script_path)
 
         # WSL fallback to lldb when gdb is unavailable in WSL
-        wsl_payload = _win_to_wsl_path(payload_file) if payload_file and os.path.isfile(payload_file) else ""
+        wsl_payload = _win_to_wsl_path(wsl_stdin_file) if wsl_stdin_file and os.path.isfile(wsl_stdin_file) else ""
         launch_cmd = f'process launch -i "{wsl_payload.replace(chr(34), chr(92) + chr(34))}"' if wsl_payload else "run"
-        lscript = LLDB_SCRIPT_CONTENT.replace("{args}", extra_args or "").replace("{launch_cmd}", launch_cmd)
+        lscript = LLDB_SCRIPT_CONTENT.replace("{args}", _format_lldb_run_args(wsl_tokens)).replace("{launch_cmd}", launch_cmd)
         with tempfile.NamedTemporaryFile(mode="w", suffix=".lldb", encoding="utf-8", delete=False) as lwf:
             wsl_lldb_path = lwf.name
             lwf.write(lscript)
@@ -564,6 +620,8 @@ def run_headless_gdb(binary, payload_file="", extra_args=""):
             if os.path.exists(wsl_lldb_path):
                 os.remove(wsl_lldb_path)
 
+    args_str, argv_tokens, stdin_payload = _build_debugger_target_args(extra_args, payload_file, mode, use_wsl=False)
+
     gdb_bin = find_gdb_binary()
     if shutil.which(gdb_bin) or os.path.isfile(gdb_bin):
         script = GDB_SCRIPT_CONTENT.replace("{args}", args_str)
@@ -591,9 +649,9 @@ def run_headless_gdb(binary, payload_file="", extra_args=""):
 
     lldb_bin = find_lldb_binary()
     if lldb_bin:
-        escaped_payload = payload_file.replace("\\", "\\\\").replace('"', '\\"') if payload_file else ""
-        launch_cmd = f'process launch -i "{escaped_payload}"' if payload_file and os.path.isfile(payload_file) else "run"
-        lscript = LLDB_SCRIPT_CONTENT.replace("{args}", extra_args or "").replace("{launch_cmd}", launch_cmd)
+        escaped_payload = stdin_payload.replace("\\", "\\\\").replace('"', '\\"') if stdin_payload else ""
+        launch_cmd = f'process launch -i "{escaped_payload}"' if stdin_payload and os.path.isfile(stdin_payload) else "run"
+        lscript = LLDB_SCRIPT_CONTENT.replace("{args}", _format_lldb_run_args(argv_tokens)).replace("{launch_cmd}", launch_cmd)
         with tempfile.NamedTemporaryFile(mode="w", suffix=".lldb", encoding="utf-8", delete=False) as lf:
             lldb_script_path = lf.name
             lf.write(lscript)
@@ -619,12 +677,12 @@ def run_headless_gdb(binary, payload_file="", extra_args=""):
     if os.name == "nt" and (_is_pe_binary(binary) or binary.lower().endswith((".exe", ".dll"))):
         cdb_bin = find_cdb_binary()
         if cdb_bin:
-            stdin_f = open(payload_file, "rb") if payload_file and os.path.isfile(payload_file) else None
+            stdin_f = open(stdin_payload, "rb") if stdin_payload and os.path.isfile(stdin_payload) else None
             try:
                 pc_reg = "@eip" if _is_pe_32bit(binary) else "@rip"
                 cmd = [cdb_bin, "-g", "-c", f"r;u {pc_reg} L5;k;!analyze -v;q", binary]
-                if extra_args:
-                    cmd.extend(_split_cli_args(extra_args))
+                if argv_tokens:
+                    cmd.extend(argv_tokens)
                 res = subprocess.run(
                     cmd,
                     stdin=stdin_f,
@@ -650,6 +708,7 @@ def main():
     parser.add_argument("--binary", required=True, help="Target binary path")
     parser.add_argument("--payload", default="", help="Crashing payload input file")
     parser.add_argument("--args", default="", help="Additional command line arguments")
+    parser.add_argument("--input-mode", default="stdin", choices=["stdin", "file", "argv"], help="Payload delivery mode (stdin, file, argv)")
     parser.add_argument("--raw-trace", help="Optional raw GDB output file to parse directly")
 
     args = parser.parse_args()
@@ -658,11 +717,12 @@ def main():
         with open(args.raw_trace, "r", encoding="utf-8", errors="replace") as f:
             raw_output = f.read()
     else:
-        raw_output = run_headless_gdb(args.binary, payload_file=args.payload, extra_args=args.args)
+        raw_output = run_headless_gdb(args.binary, payload_file=args.payload, extra_args=args.args, input_mode=args.input_mode)
 
     if raw_output == "GDB_NOT_FOUND":
         result = {
             "status": "warning",
+            "input_mode": args.input_mode,
             "message": "gdb binary not present on host PATH; structured parser initialized and ready for GDB trace dumps.",
             "triage": {
                 "crashed": False,
@@ -677,6 +737,7 @@ def main():
             triage = parse_gdb_output(raw_output)
         result = {
             "status": "success",
+            "input_mode": args.input_mode,
             "triage": triage
         }
 

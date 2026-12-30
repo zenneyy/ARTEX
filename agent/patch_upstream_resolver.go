@@ -7,8 +7,10 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,8 +19,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/opsec"
@@ -137,8 +141,13 @@ func isAllowedPatchDiffFile(relPath string) bool {
 		strings.HasSuffix(low, ".min.js") || strings.HasSuffix(low, ".min.css") {
 		return false
 	}
+	base := filepath.Base(low)
+	if base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") || base == "cmakelists.txt" {
+		return true
+	}
 	switch strings.ToLower(filepath.Ext(low)) {
-	case ".php", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".java", ".kt", ".rb", ".rs", ".c", ".cpp", ".h", ".tf", ".hcl", ".smali", ".yaml", ".yml", ".json", ".xml", ".sql":
+	case ".php", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".java", ".kt", ".rb", ".rs", ".c", ".cpp", ".h", ".tf", ".hcl", ".smali", ".yaml", ".yml", ".json", ".xml", ".sql",
+		".cs", ".swift", ".sh", ".dockerfile", ".ejs", ".jsp", ".aspx", ".cmake":
 		return true
 	default:
 		return false
@@ -421,6 +430,11 @@ func buildCompactUnifiedDiff(relPath, oldText, newText string) string {
 }
 
 func diffSourceTrees(oldDir, newDir string, maxBytes int) string {
+	diff, _, _ := diffSourceTreesWithMeta(oldDir, newDir, maxBytes)
+	return diff
+}
+
+func diffSourceTreesWithMeta(oldDir, newDir string, maxBytes int) (diff string, truncated bool, totalBytes int) {
 	if maxBytes <= 0 {
 		maxBytes = maxUpstreamPatchBytes
 	}
@@ -441,9 +455,6 @@ func diffSourceTrees(oldDir, newDir string, maxBytes int) string {
 
 	var out strings.Builder
 	for _, rel := range keys {
-		if out.Len() >= maxBytes {
-			break
-		}
 		var oldText, newText string
 		if p, ok := oldMap[rel]; ok {
 			if raw, err := os.ReadFile(p); err == nil {
@@ -462,16 +473,21 @@ func diffSourceTrees(oldDir, newDir string, maxBytes int) string {
 		if hunk == "" {
 			continue
 		}
+		totalBytes += len(hunk)
+		if truncated {
+			continue
+		}
 		if out.Len()+len(hunk) > maxBytes {
 			remain := maxBytes - out.Len()
-			if remain > 64 {
+			if remain > 64 || out.Len() == 0 {
 				out.WriteString(truncateUTF8Bytes(hunk, remain))
 			}
-			break
+			truncated = true
+			continue
 		}
 		out.WriteString(hunk)
 	}
-	return out.String()
+	return out.String(), truncated, totalBytes
 }
 
 func upstreamSafeHTTPClient(proxyURL ...string) *http.Client {
@@ -522,9 +538,14 @@ func upstreamSafeHTTPClient(proxyURL ...string) *http.Client {
 }
 
 func fetchAllowlistedBytes(ctx context.Context, cli *http.Client, rawURL string, maxBytes int64, allowHosts ...string) ([]byte, error) {
+	data, _, _, err := fetchAllowlistedBytesWithMeta(ctx, cli, rawURL, maxBytes, allowHosts...)
+	return data, err
+}
+
+func fetchAllowlistedBytesWithMeta(ctx context.Context, cli *http.Client, rawURL string, maxBytes int64, allowHosts ...string) ([]byte, bool, int64, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || !strings.EqualFold(u.Scheme, "https") {
-		return nil, fmt.Errorf("invalid https url")
+		return nil, false, 0, fmt.Errorf("invalid https url")
 	}
 	host := strings.ToLower(u.Hostname())
 	hostOK := false
@@ -535,14 +556,14 @@ func fetchAllowlistedBytes(ctx context.Context, cli *http.Client, rawURL string,
 		}
 	}
 	if !hostOK {
-		return nil, fmt.Errorf("host %q not in allowlist", host)
+		return nil, false, 0, fmt.Errorf("host %q not in allowlist", host)
 	}
 	if verr := sandbox.ValidateExternalURL(ctx, u.String(), false, true); verr != nil {
-		return nil, verr
+		return nil, false, 0, verr
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, err
+		return nil, false, 0, err
 	}
 	req.Header.Set("User-Agent", opsec.DefaultUserAgent)
 	req.Header.Set("Accept", "application/json, text/plain, application/octet-stream, */*")
@@ -553,20 +574,25 @@ func fetchAllowlistedBytes(ctx context.Context, cli *http.Client, rawURL string,
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, false, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("upstream status %d for %s", resp.StatusCode, u.Host)
+		return nil, false, 0, fmt.Errorf("upstream status %d for %s", resp.StatusCode, u.Host)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, false, 0, err
 	}
-	if int64(len(data)) > maxBytes {
+	totalBytes := int64(len(data))
+	truncated := false
+	if totalBytes > maxBytes {
+		truncated = true
 		data = data[:maxBytes]
+		extra, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<20))
+		totalBytes += extra
 	}
-	return data, nil
+	return data, truncated, totalBytes, nil
 }
 
 func resolveTier2RegistryArchives(ctx context.Context, cli *http.Client, ecosystem, pkgName, oldVer, newVer string) (oldArchive, newArchive []byte, isTarGz bool, resolvedOld, resolvedNew string, err error) {
@@ -1041,6 +1067,8 @@ func FetchRegistryWatchSnapshot(ctx context.Context, cli *http.Client, ecosystem
 	dSum := sha256.Sum256([]byte(eco + "|" + pkg + "|" + latestVer + "|" + distMeta))
 	digest = "sha256:" + hex.EncodeToString(dSum[:])
 
+	var diffTruncated bool
+	var totalDiffBytes int
 	if prevVer != "" && !strings.EqualFold(prevVer, latestVer) {
 		ob, nb, isTgz, _, _, rerr := resolveTier2RegistryArchives(ctx, cli, eco, pkg, prevVer, latestVer)
 		if rerr == nil && len(ob) > 0 && len(nb) > 0 {
@@ -1058,17 +1086,23 @@ func FetchRegistryWatchSnapshot(ctx context.Context, cli *http.Client, ecosystem
 					_, _ = safeExtractZipBytes(ob, oldDir)
 					_, _ = safeExtractZipBytes(nb, newDir)
 				}
-				diffText = diffSourceTrees(oldDir, newDir, maxUpstreamPatchBytes)
+				diffText, diffTruncated, totalDiffBytes = diffSourceTreesWithMeta(oldDir, newDir, maxUpstreamPatchBytes)
 			}
 		}
 	}
+	if totalDiffBytes == 0 && len(diffText) > 0 {
+		totalDiffBytes = len(diffText)
+	}
 	manifest = map[string]any{
-		"ecosystem":  eco,
-		"package":    pkg,
-		"version":    versionLabel,
-		"dist_meta":  distMeta,
-		"diff_bytes": len(diffText),
-		"preview":    diffText,
+		"ecosystem":   eco,
+		"package":     pkg,
+		"version":     versionLabel,
+		"dist_meta":   distMeta,
+		"diff_bytes":  len(diffText),
+		"bytes_shown": len(diffText),
+		"total_bytes": totalDiffBytes,
+		"truncated":   diffTruncated,
+		"preview":     diffText,
 	}
 	return versionLabel, digest, diffText, manifest, nil
 }
@@ -1175,7 +1209,10 @@ func readTier3ArtifactFile(t *ToolSet, rawPath string) (content string, isAPK bo
 				if bytes.Contains(raw, []byte("<manifest")) {
 					return string(raw), true, nil
 				}
-				// Binary AXML fallback: extract readable ASCII/UTF-16 component & permission tokens cleanly.
+				if decodedXML, aerr := decodeBinaryAndroidAXML(raw); aerr == nil && strings.Contains(decodedXML, "<manifest") {
+					return decodedXML, true, nil
+				}
+				// Fallback if AXML chunk header is absent or severely corrupted: extract readable ASCII tokens.
 				var sb strings.Builder
 				lastNewline := true
 				for i := 0; i < len(raw); i++ {
@@ -1277,6 +1314,8 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 			}
 
 			var diffText, oldManifest, newManifest, oldSchema, newSchema, oldIaC, newIaC string
+			var diffTruncated bool
+			var totalDiffBytes int
 			tierUsed := ""
 			var patchSources []string
 
@@ -1311,7 +1350,14 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 					if label == "" {
 						label = domain
 					}
-					diffText = buildCompactUnifiedDiff(label, in.OldText, in.NewText)
+					fullDiff := buildCompactUnifiedDiff(label, in.OldText, in.NewText)
+					totalDiffBytes = len(fullDiff)
+					if totalDiffBytes > maxUpstreamPatchBytes {
+						diffText = truncateUTF8Bytes(fullDiff, maxUpstreamPatchBytes)
+						diffTruncated = true
+					} else {
+						diffText = fullDiff
+					}
 				}
 			}
 
@@ -1353,14 +1399,23 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 				}
 				candidates := ExtractPatchRefCandidates(rawRefs)
 				var combinedPatch strings.Builder
-				for _, pURL := range candidates {
+				for i, pURL := range candidates {
 					if combinedPatch.Len() >= maxUpstreamPatchBytes {
+						diffTruncated = true
 						break
 					}
-					if b, ferr := fetchAllowlistedBytes(ctx, cli, pURL, int64(maxUpstreamPatchBytes-combinedPatch.Len()), "github.com", "gitlab.com", "bitbucket.org", "plugins.trac.wordpress.org"); ferr == nil && len(bytes.TrimSpace(b)) > 0 {
+					remain := int64(maxUpstreamPatchBytes - combinedPatch.Len())
+					if b, trunc, fullLen, ferr := fetchAllowlistedBytesWithMeta(ctx, cli, pURL, remain, "github.com", "gitlab.com", "bitbucket.org", "plugins.trac.wordpress.org"); ferr == nil && len(bytes.TrimSpace(b)) > 0 {
 						combinedPatch.Write(b)
 						combinedPatch.WriteByte('\n')
+						totalDiffBytes += int(fullLen) + 1
+						if trunc {
+							diffTruncated = true
+						}
 						patchSources = append(patchSources, pURL)
+						if combinedPatch.Len() >= maxUpstreamPatchBytes && i+1 < len(candidates) {
+							diffTruncated = true
+						}
 					}
 				}
 				// GitHub owner/repo compare fallback when version pair is provided without commit URLs
@@ -1370,15 +1425,24 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 					compURL := fmt.Sprintf("https://github.com/%s/compare/%s...%s.diff",
 						strings.TrimSpace(in.Product), url.PathEscape(strings.TrimSpace(in.ObservedVersion)), url.PathEscape(strings.TrimSpace(in.FixedVersion)))
 					if normComp, _, okComp := normalizeUpstreamPatchURL(compURL); okComp {
-						if b, ferr := fetchAllowlistedBytes(ctx, cli, normComp, maxUpstreamPatchBytes, "github.com"); ferr == nil && len(bytes.TrimSpace(b)) > 0 {
+						if b, trunc, fullLen, ferr := fetchAllowlistedBytesWithMeta(ctx, cli, normComp, maxUpstreamPatchBytes, "github.com"); ferr == nil && len(bytes.TrimSpace(b)) > 0 {
 							combinedPatch.Write(b)
 							combinedPatch.WriteByte('\n')
+							totalDiffBytes += int(fullLen) + 1
+							diffTruncated = trunc
 							patchSources = append(patchSources, normComp)
 						}
 					}
 				}
 				if combinedPatch.Len() > 0 {
 					diffText = combinedPatch.String()
+					if len(diffText) > maxUpstreamPatchBytes {
+						diffText = truncateUTF8Bytes(diffText, maxUpstreamPatchBytes)
+						diffTruncated = true
+					}
+					if totalDiffBytes < len(diffText) {
+						totalDiffBytes = len(diffText)
+					}
 					tierUsed = "tier1_vulnintel_patch"
 				}
 			}
@@ -1415,7 +1479,7 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 								_, _ = safeExtractZipBytes(ob, oldDir)
 								_, _ = safeExtractZipBytes(nb, newDir)
 							}
-							diffText = diffSourceTrees(oldDir, newDir, maxUpstreamPatchBytes)
+							diffText, diffTruncated, totalDiffBytes = diffSourceTreesWithMeta(oldDir, newDir, maxUpstreamPatchBytes)
 							if strings.TrimSpace(diffText) != "" {
 								tierUsed = "tier2_registry_diff"
 								patchSources = append(patchSources, fmt.Sprintf("%s:%s@%s->%s", eco, in.Product, rOld, rNew))
@@ -1531,6 +1595,9 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 				{"tool": "patch_draft_exploits", "diff_event_id": persistedEventID, "target_base_url": in.TargetBaseURL, "reason": "Synthesize Draft A (unpatched/incomplete fix) and Draft B (regression) verification plans."},
 				{"tool": "patch_execute_loop", "diff_event_id": persistedEventID, "target_url": in.TargetBaseURL, "reason": "Run tri-state routed verification with Stage 4 adaptive retry loop."},
 			}
+			if totalDiffBytes == 0 && len(diffText) > 0 {
+				totalDiffBytes = len(diffText)
+			}
 			return jsonResult(map[string]any{
 				"status":            "resolved",
 				"resolution_tier":   tierUsed,
@@ -1540,6 +1607,9 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 				"resolved_versions": map[string]string{"old": resolvedOld, "new": resolvedNew},
 				"patch_sources":     patchSources,
 				"diff_bytes":        len(diffText),
+				"bytes_shown":       len(diffText),
+				"total_bytes":       totalDiffBytes,
+				"truncated":         diffTruncated,
 				"diff_event_id":     persistedEventID,
 				"persist_warning":   persistWarning,
 				"semantic_analysis": semRes,
@@ -1648,4 +1718,306 @@ func normalizePatchWatchSourceType(eco, domain string) string {
 	default:
 		return "git"
 	}
+}
+
+// decodeBinaryAndroidAXML decodes Android Binary XML (AXML / ResXMLTree) into readable XML.
+func decodeBinaryAndroidAXML(raw []byte) (string, error) {
+	if len(raw) < 8 {
+		return "", fmt.Errorf("axml too short")
+	}
+	rootType := binary.LittleEndian.Uint16(raw[0:2])
+	rootHdrSize := binary.LittleEndian.Uint16(raw[2:4])
+	rootSize := binary.LittleEndian.Uint32(raw[4:8])
+	if rootType != 0x0003 || rootHdrSize < 8 || int(rootHdrSize) > len(raw) {
+		return "", fmt.Errorf("not binary AXML (type=0x%04x)", rootType)
+	}
+	limit := len(raw)
+	if int(rootSize) > 0 && int(rootSize) < limit {
+		limit = int(rootSize)
+	}
+
+	var stringsPool []string
+	nsURIByPrefix := map[string]string{}
+	nsPrefixByURI := map[string]string{}
+	pendingNSDecl := map[string]string{}
+	var elemStack []string
+
+	strAt := func(idx int32) string {
+		if idx < 0 || int(idx) >= len(stringsPool) {
+			return ""
+		}
+		return stringsPool[idx]
+	}
+
+	var out strings.Builder
+	off := int(rootHdrSize)
+	for off+8 <= limit {
+		cType := binary.LittleEndian.Uint16(raw[off : off+2])
+		cHdrSize := int(binary.LittleEndian.Uint16(raw[off+2 : off+4]))
+		cSize := int(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
+		if cHdrSize < 8 || cSize < cHdrSize || off+cSize > limit {
+			break
+		}
+
+		switch cType {
+		case 0x0001: // RES_STRING_POOL_TYPE
+			if cSize >= 28 {
+				parsed, perr := parseAXMLStringPool(raw[off : off+cSize])
+				if perr == nil {
+					stringsPool = parsed
+				}
+			}
+		case 0x0100: // RES_XML_START_NAMESPACE_TYPE
+			if off+cHdrSize+8 <= off+cSize {
+				body := off + cHdrSize
+				pfxIdx := int32(binary.LittleEndian.Uint32(raw[body : body+4]))
+				uriIdx := int32(binary.LittleEndian.Uint32(raw[body+4 : body+8]))
+				pfx := strAt(pfxIdx)
+				uri := strAt(uriIdx)
+				if uri != "" {
+					if pfx == "" && strings.Contains(uri, "schemas.android.com/apk/res/android") {
+						pfx = "android"
+					}
+					if pfx != "" {
+						nsPrefixByURI[uri] = pfx
+						nsURIByPrefix[pfx] = uri
+						pendingNSDecl[pfx] = uri
+					}
+				}
+			}
+		case 0x0101: // RES_XML_END_NAMESPACE_TYPE
+			if off+cHdrSize+8 <= off+cSize {
+				body := off + cHdrSize
+				pfx := strAt(int32(binary.LittleEndian.Uint32(raw[body : body+4])))
+				uri := strAt(int32(binary.LittleEndian.Uint32(raw[body+4 : body+8])))
+				delete(nsURIByPrefix, pfx)
+				delete(nsPrefixByURI, uri)
+			}
+		case 0x0102: // RES_XML_START_ELEMENT_TYPE
+			attrExt := off + cHdrSize
+			if attrExt+20 <= off+cSize {
+				nsIdx := int32(binary.LittleEndian.Uint32(raw[attrExt : attrExt+4]))
+				nameIdx := int32(binary.LittleEndian.Uint32(raw[attrExt+4 : attrExt+8]))
+				attrStart := int(binary.LittleEndian.Uint16(raw[attrExt+8 : attrExt+10]))
+				attrSize := int(binary.LittleEndian.Uint16(raw[attrExt+10 : attrExt+12]))
+				attrCount := int(binary.LittleEndian.Uint16(raw[attrExt+12 : attrExt+14]))
+				tagName := strAt(nameIdx)
+				if tagName == "" {
+					break
+				}
+				tagNS := strAt(nsIdx)
+				fullTag := tagName
+				if tagNS != "" {
+					if pfx := nsPrefixByURI[tagNS]; pfx != "" {
+						fullTag = pfx + ":" + tagName
+					}
+				}
+				out.WriteByte('<')
+				out.WriteString(fullTag)
+				if len(pendingNSDecl) > 0 {
+					pfxs := make([]string, 0, len(pendingNSDecl))
+					for p := range pendingNSDecl {
+						pfxs = append(pfxs, p)
+					}
+					sort.Strings(pfxs)
+					for _, p := range pfxs {
+						out.WriteString(" xmlns:")
+						out.WriteString(p)
+						out.WriteString(`="`)
+						_ = xml.EscapeText(&out, []byte(pendingNSDecl[p]))
+						out.WriteByte('"')
+					}
+					pendingNSDecl = map[string]string{}
+				}
+
+				attrBase := attrExt + attrStart
+				if attrSize >= 20 && attrCount > 0 && attrCount <= 1024 {
+					for i := 0; i < attrCount; i++ {
+						aOff := attrBase + i*attrSize
+						if aOff+20 > off+cSize {
+							break
+						}
+						aNSIdx := int32(binary.LittleEndian.Uint32(raw[aOff : aOff+4]))
+						aNameIdx := int32(binary.LittleEndian.Uint32(raw[aOff+4 : aOff+8]))
+						aRawIdx := int32(binary.LittleEndian.Uint32(raw[aOff+8 : aOff+12]))
+						dataType := raw[aOff+15]
+						dataVal := binary.LittleEndian.Uint32(raw[aOff+16 : aOff+20])
+
+						aName := strAt(aNameIdx)
+						if aName == "" {
+							continue
+						}
+						aNS := strAt(aNSIdx)
+						attrQName := aName
+						if aNS != "" {
+							if pfx := nsPrefixByURI[aNS]; pfx != "" {
+								attrQName = pfx + ":" + aName
+							} else if strings.Contains(aNS, "schemas.android.com/apk/res/android") {
+								attrQName = "android:" + aName
+							}
+						}
+
+						var valStr string
+						switch dataType {
+						case 0x03: // TYPE_STRING
+							valStr = strAt(int32(dataVal))
+							if valStr == "" && aRawIdx >= 0 {
+								valStr = strAt(aRawIdx)
+							}
+						case 0x12: // TYPE_INT_BOOLEAN
+							if dataVal != 0 {
+								valStr = "true"
+							} else {
+								valStr = "false"
+							}
+						case 0x10: // TYPE_INT_DEC
+							valStr = strconv.FormatInt(int64(int32(dataVal)), 10)
+						case 0x11: // TYPE_INT_HEX
+							valStr = fmt.Sprintf("0x%x", dataVal)
+						case 0x01: // TYPE_REFERENCE
+							if aRawIdx >= 0 {
+								valStr = strAt(aRawIdx)
+							}
+							if valStr == "" {
+								valStr = fmt.Sprintf("@0x%08x", dataVal)
+							}
+						default:
+							if aRawIdx >= 0 {
+								valStr = strAt(aRawIdx)
+							} else {
+								valStr = strconv.FormatUint(uint64(dataVal), 10)
+							}
+						}
+						out.WriteByte(' ')
+						out.WriteString(attrQName)
+						out.WriteString(`="`)
+						_ = xml.EscapeText(&out, []byte(valStr))
+						out.WriteByte('"')
+					}
+				}
+				out.WriteString(">\n")
+				elemStack = append(elemStack, fullTag)
+			}
+		case 0x0103: // RES_XML_END_ELEMENT_TYPE
+			attrExt := off + cHdrSize
+			if attrExt+8 <= off+cSize {
+				nsIdx := int32(binary.LittleEndian.Uint32(raw[attrExt : attrExt+4]))
+				nameIdx := int32(binary.LittleEndian.Uint32(raw[attrExt+4 : attrExt+8]))
+				tagName := strAt(nameIdx)
+				if tagName != "" {
+					fullTag := tagName
+					if tagNS := strAt(nsIdx); tagNS != "" {
+						if pfx := nsPrefixByURI[tagNS]; pfx != "" {
+							fullTag = pfx + ":" + tagName
+						}
+					}
+					if len(elemStack) > 0 && elemStack[len(elemStack)-1] == fullTag {
+						elemStack = elemStack[:len(elemStack)-1]
+					}
+					out.WriteString("</")
+					out.WriteString(fullTag)
+					out.WriteString(">\n")
+				}
+			}
+		case 0x0104: // RES_XML_CDATA_TYPE
+			body := off + cHdrSize
+			if body+4 <= off+cSize {
+				txt := strAt(int32(binary.LittleEndian.Uint32(raw[body : body+4])))
+				if txt != "" {
+					_ = xml.EscapeText(&out, []byte(txt))
+				}
+			}
+		}
+		off += cSize
+	}
+
+	for i := len(elemStack) - 1; i >= 0; i-- {
+		out.WriteString("</")
+		out.WriteString(elemStack[i])
+		out.WriteString(">\n")
+	}
+
+	xmlStr := out.String()
+	if !strings.Contains(xmlStr, "<manifest") {
+		return "", fmt.Errorf("decoded AXML missing <manifest> root")
+	}
+	return xmlStr, nil
+}
+
+func parseAXMLStringPool(chunk []byte) ([]string, error) {
+	if len(chunk) < 28 {
+		return nil, fmt.Errorf("string pool too short")
+	}
+	hdrSize := int(binary.LittleEndian.Uint16(chunk[2:4]))
+	strCount := int(binary.LittleEndian.Uint32(chunk[8:12]))
+	flags := binary.LittleEndian.Uint32(chunk[16:20])
+	stringsStart := int(binary.LittleEndian.Uint32(chunk[20:24]))
+	if strCount < 0 || strCount > 200000 || hdrSize < 28 || stringsStart < hdrSize || stringsStart > len(chunk) {
+		return nil, fmt.Errorf("invalid string pool header")
+	}
+	if hdrSize+strCount*4 > stringsStart {
+		return nil, fmt.Errorf("string offset table exceeds stringsStart")
+	}
+	isUTF8 := (flags & 0x100) != 0
+	out := make([]string, strCount)
+	for i := 0; i < strCount; i++ {
+		relOff := int(binary.LittleEndian.Uint32(chunk[hdrSize+i*4 : hdrSize+(i+1)*4]))
+		pos := stringsStart + relOff
+		if pos < stringsStart || pos >= len(chunk) {
+			continue
+		}
+		if isUTF8 {
+			// First varint: UTF-16 length (skip 1 or 2 bytes)
+			if pos >= len(chunk) {
+				continue
+			}
+			if (chunk[pos] & 0x80) != 0 {
+				pos += 2
+			} else {
+				pos++
+			}
+			if pos >= len(chunk) {
+				continue
+			}
+			var byteLen int
+			if (chunk[pos] & 0x80) != 0 {
+				if pos+1 >= len(chunk) {
+					continue
+				}
+				byteLen = (int(chunk[pos]&0x7f) << 8) | int(chunk[pos+1])
+				pos += 2
+			} else {
+				byteLen = int(chunk[pos])
+				pos++
+			}
+			if byteLen < 0 || pos+byteLen > len(chunk) {
+				continue
+			}
+			out[i] = string(chunk[pos : pos+byteLen])
+		} else {
+			if pos+2 > len(chunk) {
+				continue
+			}
+			u0 := uint32(binary.LittleEndian.Uint16(chunk[pos : pos+2]))
+			pos += 2
+			charLen := int(u0)
+			if (u0 & 0x8000) != 0 {
+				if pos+2 > len(chunk) {
+					continue
+				}
+				u1 := uint32(binary.LittleEndian.Uint16(chunk[pos : pos+2]))
+				pos += 2
+				charLen = int(((u0 & 0x7fff) << 16) | u1)
+			}
+			if charLen < 0 || pos+charLen*2 > len(chunk) {
+				continue
+			}
+			u16 := make([]uint16, charLen)
+			for j := 0; j < charLen; j++ {
+				u16[j] = binary.LittleEndian.Uint16(chunk[pos+j*2 : pos+j*2+2])
+			}
+			out[i] = string(utf16.Decode(u16))
+		}
+	}
+	return out, nil
 }

@@ -203,6 +203,155 @@ const handler = (req) => {
             self.assertIn("handler", names)
             self.assertIn("inner", names)
 
+    def test_compile_commands_flags_and_polyglot_params(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inc_dir = os.path.join(tmp, "include")
+            os.makedirs(inc_dir, exist_ok=True)
+            hdr_p = os.path.join(inc_dir, "helpers.h")
+            with open(hdr_p, "w", encoding="utf-8") as f:
+                f.write("static inline void hdr_sink(char *d, const char *s) { strcpy(d, s); }\n")
+            src_p = os.path.join(tmp, "app.c")
+            with open(src_p, "w", encoding="utf-8") as f:
+                f.write(
+                    '#include "helpers.h"\n'
+                    "int main(int argc, char **argv) {\n"
+                    "    char buf[16];\n"
+                    "#ifdef ENABLE_VULN\n"
+                    "    DANGEROUS_ALIAS(buf, argv[1]);\n"
+                    "#else\n"
+                    "    return 0;\n"
+                    "#endif\n"
+                    "    return 0;\n"
+                    "}\n"
+                )
+            go_p = os.path.join(tmp, "svc.go")
+            with open(go_p, "w", encoding="utf-8") as f:
+                f.write("package main\nfunc handleReq(host, path string, port int) {\n    http.Get(host)\n}\n")
+
+            cc_path = os.path.join(tmp, "compile_commands.json")
+            with open(cc_path, "w", encoding="utf-8") as f:
+                json.dump([
+                    {
+                        "directory": tmp,
+                        "file": "app.c",
+                        "arguments": [
+                            "clang", "-I", "include", "-DENABLE_VULN=1", "-DDANGEROUS_ALIAS=hdr_sink",
+                            "-Xclang", "-load", "-Xclang", "/tmp/evil.so", ";rm -rf /", "-c", "app.c"
+                        ],
+                    }
+                ], f)
+
+            cc = cpg_graph_builder.parse_compile_commands(cc_path, tmp)
+            self.assertIn(os.path.abspath(inc_dir), cc["include_dirs"])
+            self.assertIn("ENABLE_VULN=1", cc["definitions"])
+            self.assertIn("DANGEROUS_ALIAS=hdr_sink", cc["definitions"])
+            self.assertFalse(any("evil.so" in d or ";" in d for d in cc["definitions"] + cc["include_dirs"]))
+
+            G, _ = cpg_graph_builder.build_call_graph(
+                tmp, cc["sources"], include_dirs=cc["include_dirs"], definitions=cc["definitions"], per_file_flags=cc["per_file"]
+            )
+            self.assertTrue(G.has_node("hdr_sink"))
+            self.assertTrue(G.has_edge("main", "hdr_sink"))
+
+            poly = cpg_graph_builder._extract_polyglot_functions(go_p)
+            self.assertEqual(len(poly), 1)
+            self.assertEqual([p["name"] for p in poly[0]["parameters"]], ["host", "path", "port"])
+            self.assertEqual(poly[0]["parameters"][0]["type"], "string")
+
+    def test_variable_and_dominator_aware_sanitizer_validation(self):
+        c_src = """
+#include <stdlib.h>
+void sink_pair(char *x, char *y) {
+    system(y);
+}
+void sink_first(char *x, char *y) {
+    system(x);
+}
+int handler_unrelated_san(int mode) {
+    char *a = getenv("A");
+    char *b = getenv("B");
+    a = sanitize(a);
+    sink_pair(a, b);
+    return 0;
+}
+int handler_non_dom_branch(int mode) {
+    char *cmd = getenv("CMD");
+    if (mode == 1) {
+        cmd = sanitize(cmd);
+    }
+    sink_first(cmd, "ok");
+    return 0;
+}
+int handler_dom_san(void) {
+    char *cmd = getenv("CMD");
+    cmd = sanitize(cmd);
+    sink_first(cmd, "ok");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "dom_san.c")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(c_src)
+            G, _ = cpg_graph_builder.build_call_graph(tmp, [p])
+            paths = interprocedural_taint.trace_interprocedural_paths(G)
+
+            unrel = [c for c in paths if c["source_function"] == "handler_unrelated_san" and c["sink_function"] == "system"]
+            self.assertTrue(unrel, f"expected path for handler_unrelated_san, got {paths}")
+            self.assertFalse(unrel[0]["is_sanitized"], "sanitizing unrelated 'a' must NOT suppress tainted 'b'")
+
+            nondom = [c for c in paths if c["source_function"] == "handler_non_dom_branch" and c["sink_function"] == "system"]
+            self.assertTrue(nondom, f"expected path for handler_non_dom_branch, got {paths}")
+            self.assertFalse(nondom[0]["is_sanitized"], "non-dominating if-branch sanitizer must NOT suppress sink")
+
+            dom = [c for c in paths if c["source_function"] == "handler_dom_san" and c["sink_function"] == "system"]
+            self.assertTrue(dom, f"expected path for handler_dom_san, got {paths}")
+            self.assertTrue(dom[0]["is_sanitized"], "dominating sanitizer on flowing variable must mark path sanitized")
+
+    def test_multifile_backward_slicing_root_cause(self):
+        entry_c = """
+#include <stdlib.h>
+void mid_forward(char *dst, const char *src, int len);
+int main(int argc, char **argv) {
+    char out[16];
+    int n = atoi(argv[1]);
+    mid_forward(out, argv[2], n);
+    return 0;
+}
+"""
+        mid_c = """
+void sink_copy(char *dst, const char *src, int count);
+void mid_forward(char *dst, const char *src, int len) {
+    sink_copy(dst, src, len);
+}
+"""
+        sink_c = """
+#include <string.h>
+void sink_copy(char *dst, const char *src, int count) {
+    memcpy(dst, src, count);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            ep = os.path.join(tmp, "entry.c")
+            mp = os.path.join(tmp, "mid.c")
+            sp = os.path.join(tmp, "sink.c")
+            for path, content in ((ep, entry_c), (mp, mid_c), (sp, sink_c)):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(content)
+            G, _ = cpg_graph_builder.build_call_graph(tmp, [ep, mp, sp])
+            cg_json = os.path.join(tmp, "cpg_graph.json")
+            with open(cg_json, "w", encoding="utf-8") as f:
+                json.dump({"graph_data": cpg_graph_builder.nx.node_link_data(G, edges="links")}, f)
+
+            rc = root_cause_analyzer.RootCauseAnalyzer(sp, cpg_graph_path=cg_json).analyze(4, "heap-buffer-overflow", "count")
+            self.assertEqual(rc["status"], "success")
+            self.assertTrue(rc["is_interprocedural"])
+            self.assertIn("mid_forward", rc["callers"])
+            self.assertIn("main", rc["callers"])
+            self.assertEqual(os.path.abspath(rc["root_cause_location"]["file"]), os.path.abspath(ep), f"rc={rc}")
+            self.assertIn("atoi", rc["root_cause_location"]["statement"])
+            self.assertGreaterEqual(len(rc["dataflow"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

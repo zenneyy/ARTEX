@@ -7,10 +7,12 @@ Generates clean, production-grade standalone exploit verification scripts (Pytho
 import argparse
 import ast
 import base64
+import hashlib
 import json
 import os
 import socket
 import sys
+import urllib.parse
 
 _ALLOWED_AST_NODES = (
     ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.UnaryOp, ast.Not,
@@ -59,10 +61,12 @@ import base64
 import ipaddress
 import json
 import os
+import shlex
 import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -77,6 +81,11 @@ HTTP_METHOD = _CFG.get("method", "GET") or "GET"
 HTTP_HEADERS = _CFG.get("headers") or {{}}
 USE_TLS = bool(_CFG.get("use_tls", False))
 ALLOW_INSECURE_TLS = bool(_CFG.get("insecure_tls", False))
+PROTOCOL = (_CFG.get("protocol") or ("tls" if (USE_TLS or PORT == 443) else "tcp")).lower()
+CHANNEL = (_CFG.get("channel") or "stdin").lower()
+EXTRA_ARGS = _CFG.get("extra_args") or ""
+ENV_VAR = _CFG.get("env_var") or "FUZZ_INPUT"
+FUNC_NAME = _CFG.get("func_name") or ""
 PREFER_BYTES_RESPONSE = bool(_CFG.get("prefer_bytes_response", False))
 STRICT_CRASH_ONLY = bool(_CFG.get("strict_crash_only", False))
 COMMON_HINT_DIR = _CFG.get("common_dir", "")
@@ -292,62 +301,178 @@ def test_http_target():
     sys.exit(1)
 
 
+def _parse_network_endpoint():
+    raw_target = TARGET
+    proto = PROTOCOL
+    port = PORT
+    host = raw_target
+    if "://" in raw_target:
+        parsed = urllib.parse.urlparse(raw_target)
+        if parsed.scheme:
+            scheme = parsed.scheme.lower()
+            if scheme in ("udp", "tcp", "tls"):
+                proto = scheme
+        host = parsed.hostname or raw_target
+        if port <= 0 and parsed.port:
+            port = int(parsed.port)
+    if USE_TLS and proto == "tcp":
+        proto = "tls"
+    return proto, host, port
+
+
 def test_network_target():
-    scheme = "tls" if (USE_TLS or PORT == 443) else "tcp"
+    scheme, host, port = _parse_network_endpoint()
     try:
-        _enforce_target_policy(f"{{scheme}}://{{TARGET}}:{{PORT}}", method="POST", allowed_schemes={{"tcp", "tls", "udp"}})
+        _enforce_target_policy(f"{{scheme}}://{{host}}:{{port}}", method="POST", allowed_schemes={{"tcp", "tls", "udp"}})
         timeout_s = _scale_timeout(5.0)
         limit = _read_limit(65536)
-        raw_sock = socket.create_connection((TARGET, PORT), timeout=timeout_s)
-        if USE_TLS or PORT == 443:
-            insecure = ALLOW_INSECURE_TLS or (_GUARD is not None and _GUARD.insecure_tls_enabled()) or (
-                (os.environ.get("ARTEX_INSECURE_TLS") or "").strip().lower() in _TRUE_ENV
-            )
-            ctx = ssl._create_unverified_context() if insecure else ssl.create_default_context()
-            raw_sock = ctx.wrap_socket(raw_sock, server_hostname=TARGET)
-        with raw_sock as s:
-            s.sendall(PAYLOAD_BYTES)
-            response = s.recv(limit if limit > 0 else 65536)
+        if scheme == "udp":
+            infos = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)
+            if not infos:
+                raise OSError(f"No UDP address info resolved for {{host}}:{{port}}")
+            af, socktype, proto_num, _, sockaddr = infos[0]
+            with socket.socket(af, socktype, proto_num) as s:
+                s.settimeout(timeout_s)
+                s.sendto(PAYLOAD_BYTES, sockaddr)
+                try:
+                    response, _ = s.recvfrom(limit if limit > 0 else 65536)
+                except socket.timeout:
+                    response = b""
+        else:
+            raw_sock = socket.create_connection((host, port), timeout=timeout_s)
+            if scheme == "tls" or USE_TLS or port == 443:
+                insecure = ALLOW_INSECURE_TLS or (_GUARD is not None and _GUARD.insecure_tls_enabled()) or (
+                    (os.environ.get("ARTEX_INSECURE_TLS") or "").strip().lower() in _TRUE_ENV
+                )
+                ctx = ssl._create_unverified_context() if insecure else ssl.create_default_context()
+                raw_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+            with raw_sock as s:
+                s.sendall(PAYLOAD_BYTES)
+                response = s.recv(limit if limit > 0 else 65536)
         response_text = response.decode("utf-8", errors="replace")
         if _eval_check(response_text, response, 0):
-            print("[+] POV SUCCESS: Target triggered expected verification state!")
+            print(f"[+] POV SUCCESS: {{scheme.upper()}} target triggered expected verification state!")
             sys.exit(0)
-        print("[-] POV UNVERIFIED: Response did not meet success assertion")
+        print(f"[-] POV UNVERIFIED: {{scheme.upper()}} response did not meet success assertion")
         sys.exit(1)
     except Exception as e:
         print(f"[-] POV FAILED: Connection error: {{e}}")
         sys.exit(1)
 
 
+_JNI_RUNNER_CODE = (
+    "import ctypes, sys\\n"
+    "lib_path, fn_name = sys.argv[1], sys.argv[2]\\n"
+    "data = sys.stdin.buffer.read()\\n"
+    "lib = ctypes.CDLL(lib_path)\\n"
+    "fn = getattr(lib, fn_name)\\n"
+    "buf = ctypes.create_string_buffer(data, max(1, len(data) + 1))\\n"
+    "if fn_name.startswith('Java_'):\\n"
+    "    fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]\\n"
+    "    rc = fn(None, None, buf.raw, len(data))\\n"
+    "else:\\n"
+    "    fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]\\n"
+    "    rc = fn(buf.raw, len(data))\\n"
+    "sys.exit(int(rc) & 0xff if isinstance(rc, int) else 0)\\n"
+)
+
+
+def _substitute_placeholder(args_list, replacement):
+    replaced = False
+    out = []
+    for item in args_list:
+        if "@@" in item:
+            out.append(item.replace("@@", replacement))
+            replaced = True
+        else:
+            out.append(item)
+    if not replaced:
+        out.append(replacement)
+    return out
+
+
 def test_local_binary():
+    tmp_payload_file = None
     try:
         target_bin = os.environ.get("ARTEX_VERIFY_TARGET") or TARGET
-        proc = subprocess.run([target_bin], input=PAYLOAD_BYTES, capture_output=True, timeout=_scale_timeout(5.0))
+        base_args = shlex.split(EXTRA_ARGS) if EXTRA_ARGS else []
+        timeout_s = _scale_timeout(5.0)
+        ch = CHANNEL or "stdin"
+
+        if ch == "stdin":
+            proc = subprocess.run([target_bin] + base_args, input=PAYLOAD_BYTES, capture_output=True, timeout=timeout_s)
+        elif ch == "argv":
+            arg_str = PAYLOAD_BYTES.replace(b"\\x00", b"").decode("utf-8", errors="surrogateescape")
+            cmd = [target_bin] + _substitute_placeholder(base_args, arg_str)
+            proc = subprocess.run(cmd, capture_output=True, timeout=timeout_s)
+        elif ch == "file":
+            with tempfile.NamedTemporaryFile(prefix="artex_pov_", suffix=".bin", delete=False) as tf:
+                tmp_payload_file = tf.name
+                tf.write(PAYLOAD_BYTES)
+            cmd = [target_bin] + _substitute_placeholder(base_args, tmp_payload_file)
+            proc = subprocess.run(cmd, capture_output=True, timeout=timeout_s)
+        elif ch == "env":
+            env = dict(os.environ)
+            env_val = PAYLOAD_BYTES.replace(b"\\x00", b"").decode("utf-8", errors="surrogateescape")
+            env[ENV_VAR] = env_val
+            if ENV_VAR != "ARTEX_INPUT":
+                env.setdefault("ARTEX_INPUT", env_val)
+            proc = subprocess.run([target_bin] + base_args, env=env, capture_output=True, timeout=timeout_s)
+        elif ch == "jni":
+            if not FUNC_NAME:
+                raise ValueError("jni channel requires func_name")
+            cmd = [sys.executable, "-c", _JNI_RUNNER_CODE, target_bin, FUNC_NAME]
+            proc = subprocess.run(cmd, input=PAYLOAD_BYTES, capture_output=True, timeout=timeout_s)
+        else:
+            raise ValueError(f"unsupported local delivery channel: {{ch}}")
+
         response_bytes = (proc.stdout or b"") + (proc.stderr or b"")
         response = response_bytes.decode("utf-8", errors="replace")
         crashed = _is_fatal_crash(proc.returncode, response)
-        if STRICT_CRASH_ONLY or "MEMORY_CORRUPTION" in VULN_CLASS.upper() or "CRASH" in VULN_CLASS.upper():
-            matched = crashed
+        if STRICT_CRASH_ONLY:
+            if "MEMORY_CORRUPTION" in VULN_CLASS.upper() or "CRASH" in VULN_CLASS.upper():
+                matched = crashed
+            else:
+                matched = crashed or _eval_check(response, response_bytes, proc.returncode)
         else:
-            matched = crashed or _eval_check(response, response_bytes, proc.returncode)
+            matched = _eval_check(response, response_bytes, proc.returncode)
         if matched:
-            print(f"[+] POV SUCCESS: Target triggered verified condition (rc={{proc.returncode}})!")
+            print(f"[+] POV SUCCESS: Target triggered verified condition (channel={{ch}}, rc={{proc.returncode}})!")
             sys.exit(0)
-        print(f"[-] POV UNVERIFIED: Local execution exited without fatal signal or sanitizer match (rc={{proc.returncode}})")
+        print(f"[-] POV UNVERIFIED: Local execution did not satisfy oracle (channel={{ch}}, rc={{proc.returncode}})")
         sys.exit(1)
     except Exception as e:
         print(f"[-] POV FAILED: Execution error: {{e}}")
         sys.exit(1)
+    finally:
+        if tmp_payload_file and os.path.exists(tmp_payload_file):
+            try:
+                os.remove(tmp_payload_file)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
     if TARGET.startswith("http://") or TARGET.startswith("https://") or os.environ.get("ARTEX_VERIFY_URL"):
         test_http_target()
-    elif PORT > 0:
+    elif PORT > 0 or TARGET.startswith(("udp://", "tcp://", "tls://")):
         test_network_target()
     else:
         test_local_binary()
 """
+
+
+def _resolve_network_protocol(target, port, use_tls, protocol=""):
+    proto = (protocol or "").strip().lower()
+    if not proto and "://" in str(target or ""):
+        scheme = urllib.parse.urlparse(str(target)).scheme.lower()
+        if scheme in ("udp", "tcp", "tls"):
+            proto = scheme
+    if not proto:
+        proto = "tls" if (use_tls or int(port or 0) == 443) else "tcp"
+    if proto not in ("tcp", "udp", "tls"):
+        raise ValueError(f"unsupported protocol: {protocol!r}")
+    return proto
 
 
 def build_pov_script(
@@ -362,13 +487,20 @@ def build_pov_script(
     use_tls=False,
     insecure_tls=False,
     payload_bytes=None,
+    protocol="",
+    channel="stdin",
+    extra_args="",
+    env_var="FUZZ_INPUT",
+    func_name="",
 ):
     safe_dir = os.path.abspath(out_dir or "./fuzz_workspace")
     os.makedirs(safe_dir, exist_ok=True)
     safe_slug = "".join(c for c in str(vuln_class).lower() if c.isalnum() or c in ("_", "-")) or "vuln"
-    pov_file = os.path.realpath(os.path.join(safe_dir, f"exploit_pov_{safe_slug}.py"))
-    if os.path.commonpath([os.path.realpath(safe_dir), pov_file]) != os.path.realpath(safe_dir):
-        raise ValueError("invalid pov output path")
+
+    ch = (channel or "stdin").strip().lower()
+    if ch not in ("stdin", "argv", "file", "env", "jni"):
+        raise ValueError(f"unsupported channel: {channel!r}")
+    resolved_protocol = _resolve_network_protocol(target, port, use_tls, protocol=protocol)
 
     safe_check, prefer_bytes_response, strict_crash_only = _analyze_check_expr(success_check)
     if payload_bytes is not None:
@@ -390,12 +522,23 @@ def build_pov_script(
         "payload_b64": base64.b64encode(payload_raw).decode("ascii"),
         "method": str(method or "GET").upper(),
         "headers": dict(headers or {}),
-        "use_tls": bool(use_tls),
+        "use_tls": bool(use_tls or resolved_protocol == "tls"),
         "insecure_tls": bool(insecure_tls),
+        "protocol": resolved_protocol,
+        "channel": ch,
+        "extra_args": str(extra_args or ""),
+        "env_var": str(env_var or "FUZZ_INPUT"),
+        "func_name": str(func_name or ""),
         "prefer_bytes_response": bool(prefer_bytes_response),
         "strict_crash_only": bool(strict_crash_only),
         "common_dir": common_dir,
-    }).encode("utf-8")
+    }, sort_keys=True).encode("utf-8")
+
+    short_hash = hashlib.sha256(cfg_bytes + b"|" + safe_check.encode("utf-8")).hexdigest()[:12]
+    pov_file = os.path.realpath(os.path.join(safe_dir, f"exploit_pov_{safe_slug}_{short_hash}.py"))
+    if os.path.commonpath([os.path.realpath(safe_dir), pov_file]) != os.path.realpath(safe_dir):
+        raise ValueError("invalid pov output path")
+
     target_comment = str(target).replace("\r", "").replace("\n", "")
 
     content = POV_TEMPLATE.format(
@@ -421,6 +564,11 @@ def main():
     parser.add_argument("--headers-json", default="", help="Optional JSON dict of HTTP headers / Cookie")
     parser.add_argument("--tls", action="store_true", help="Wrap raw socket connection in TLS")
     parser.add_argument("--insecure-tls", action="store_true", help="Skip TLS certificate verification for lab targets")
+    parser.add_argument("--protocol", default="", choices=["", "tcp", "udp", "tls"], help="Transport protocol for network targets")
+    parser.add_argument("--channel", default="stdin", choices=["stdin", "argv", "file", "env", "jni"], help="Delivery channel for local binary/library targets")
+    parser.add_argument("--args", default="", help="Additional CLI arguments for local binary execution (supports @@ placeholder)")
+    parser.add_argument("--env-var", default="FUZZ_INPUT", help="Environment variable name for --channel env")
+    parser.add_argument("--func-name", default="", help="Exported C/JNI symbol name for --channel jni")
 
     args = parser.parse_args()
     headers = {}
@@ -446,6 +594,7 @@ def main():
         headers = parsed_headers
 
     try:
+        resolved_proto = _resolve_network_protocol(args.target, args.port, args.tls, protocol=args.protocol)
         pov_path = build_pov_script(
             out_dir=args.out_dir,
             vuln_class=args.vuln_class,
@@ -457,6 +606,11 @@ def main():
             headers=headers,
             use_tls=args.tls,
             insecure_tls=args.insecure_tls,
+            protocol=resolved_proto,
+            channel=args.channel,
+            extra_args=args.args,
+            env_var=args.env_var,
+            func_name=args.func_name,
         )
     except Exception as exc:
         print(json.dumps({
@@ -471,6 +625,8 @@ def main():
         "pov_file": pov_path,
         "target": args.target,
         "vuln_class": args.vuln_class,
+        "protocol": resolved_proto,
+        "channel": args.channel,
     }, indent=2))
 
 

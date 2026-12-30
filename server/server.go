@@ -1215,24 +1215,51 @@ func (s *Server) buildLLMRepairHook() remediation.LLMRepairFunc {
 		if !ok || prov == nil {
 			return "", fmt.Errorf("llm provider not configured")
 		}
-		orig := req.OriginalCode
-		if len(orig) > 12000 {
-			orig = orig[:12000]
+		orig := truncateUTF8Bytes(req.OriginalCode, 12000)
+		diag := truncateUTF8Bytes(req.Diagnostics, 3000)
+		lang := inferRepairLangForPrompt(req)
+		var promptBuf strings.Builder
+		fmt.Fprintf(&promptBuf, "Target File: %s\nLanguage: %s\nVulnerability Class: %s\nFault Line: %d\nAttempt: %d\n",
+			req.SourceFile, lang, req.VulnClass, req.FaultLine, req.Attempt)
+		if strings.TrimSpace(req.ProjectDir) != "" {
+			fmt.Fprintf(&promptBuf, "Project Root: %s\n", req.ProjectDir)
 		}
-		diag := req.Diagnostics
-		if len(diag) > 3000 {
-			diag = diag[:3000]
+		if strings.TrimSpace(diag) != "" {
+			fmt.Fprintf(&promptBuf, "\nPrevious Diagnostics:\n%s\n", diag)
 		}
-		prompt := fmt.Sprintf(
-			"Target File: %s\nVulnerability Class: %s\nFault Line: %d\nAttempt: %d\n\nPrevious Diagnostics:\n%s\n\nOriginal Source:\n```c\n%s\n```\n\nOutput ONLY a valid unified diff patch (`--- a/...` / `+++ b/...`) fixing the vulnerability without breaking benign functionality.",
-			req.SourceFile, req.VulnClass, req.FaultLine, req.Attempt, diag, orig,
-		)
+		if cpg := truncateUTF8Bytes(strings.TrimSpace(req.CPGContext), 4000); cpg != "" {
+			fmt.Fprintf(&promptBuf, "\nCPG / Root-Cause Context:\n%s\n", cpg)
+		}
+		fmt.Fprintf(&promptBuf, "\nOriginal Source (%s):\n```%s\n%s\n```\n", req.SourceFile, lang, orig)
+		if len(req.RelatedFiles) > 0 {
+			relKeys := make([]string, 0, len(req.RelatedFiles))
+			for k := range req.RelatedFiles {
+				relKeys = append(relKeys, k)
+			}
+			sort.Strings(relKeys)
+			promptBuf.WriteString("\nRelated Project Files:\n")
+			totalRel := 0
+			for _, rk := range relKeys {
+				if totalRel >= 12000 {
+					break
+				}
+				snippet := truncateUTF8Bytes(req.RelatedFiles[rk], 4000)
+				totalRel += len(snippet)
+				rLang := inferLangFromFilename(rk)
+				fmt.Fprintf(&promptBuf, "File: %s\n```%s\n%s\n```\n", rk, rLang, snippet)
+			}
+		}
+		if strings.TrimSpace(req.ProjectDir) != "" || len(req.RelatedFiles) > 0 || strings.TrimSpace(req.CPGContext) != "" {
+			promptBuf.WriteString("\nOutput ONLY a valid unified diff patch (`--- a/<path>` / `+++ b/<path>`; multi-file unified diffs are supported when fixing callers/callees/headers across files) fixing the vulnerability without breaking benign functionality.")
+		} else {
+			promptBuf.WriteString("\nOutput ONLY a valid unified diff patch (`--- a/...` / `+++ b/...`) fixing the vulnerability without breaking benign functionality.")
+		}
 		callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
 		msg, _, _, err := prov.Complete(callCtx, llm.CompletionRequest{
-			System:    []string{"You are an automated program repair engine generating minimal, surgical unified diffs verified by compile/test + PoV neutralization."},
-			Messages:  []llm.Message{llm.UserText(prompt)},
-			MaxTokens: 2000,
+			System:    []string{"You are a multi-language automated program repair engine generating minimal, surgical single-file or multi-file unified diffs verified by compile/test + PoV neutralization."},
+			Messages:  []llm.Message{llm.UserText(promptBuf.String())},
+			MaxTokens: 3000,
 			Thinking:  "disabled",
 		})
 		if err != nil {
@@ -1249,8 +1276,54 @@ func (s *Server) buildLLMRepairHook() remediation.LLMRepairFunc {
 				}
 				raw = strings.Join(lines, "\n")
 			}
+		} else if idx := strings.Index(raw, "\ndiff --git "); idx >= 0 && !strings.HasPrefix(raw, "--- ") && !strings.HasPrefix(raw, "diff --git ") {
+			raw = raw[idx+1:]
+		} else if idx := strings.Index(raw, "\n--- "); idx >= 0 && !strings.HasPrefix(raw, "--- ") && !strings.HasPrefix(raw, "diff --git ") {
+			raw = raw[idx+1:]
 		}
 		return strings.TrimSpace(raw), nil
+	}
+}
+
+func inferRepairLangForPrompt(req remediation.LLMRepairRequest) string {
+	if l := strings.TrimSpace(req.Language); l != "" {
+		return l
+	}
+	return inferLangFromFilename(req.SourceFile)
+}
+
+func inferLangFromFilename(path string) string {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(path))) {
+	case ".c", ".h":
+		return "c"
+	case ".cpp", ".cc", ".cxx", ".hpp":
+		return "cpp"
+	case ".go":
+		return "go"
+	case ".py":
+		return "python"
+	case ".js", ".mjs", ".cjs", ".jsx":
+		return "javascript"
+	case ".ts", ".tsx":
+		return "typescript"
+	case ".java":
+		return "java"
+	case ".kt":
+		return "kotlin"
+	case ".rs":
+		return "rust"
+	case ".php":
+		return "php"
+	case ".rb":
+		return "ruby"
+	case ".cs":
+		return "csharp"
+	case ".swift":
+		return "swift"
+	case ".sh":
+		return "bash"
+	default:
+		return "text"
 	}
 }
 

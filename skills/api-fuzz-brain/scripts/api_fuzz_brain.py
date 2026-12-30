@@ -265,6 +265,8 @@ class APIFuzzBrainEngine:
         self.last_new_cov_ts = time.monotonic()
         self.stagnated = False
         self.started_ts = time.monotonic()
+        self.graphql_operations: list[dict] = []
+        self.escape_dispatched: set[tuple] = set()
 
         self._seed_initial_queue()
 
@@ -319,6 +321,7 @@ class APIFuzzBrainEngine:
         raw_body_template: str = "",
         proto_fields: list | None = None,
         expected_response_keys: list[str] | None = None,
+        priority: int = 1,
     ) -> dict:
         pid = self._next_probe_id()
         m = (method or target.get("method") or "GET").upper()
@@ -346,6 +349,7 @@ class APIFuzzBrainEngine:
             "body": b,
             "session_role": role or self.primary_role,
             "oracle_hint": oracle_hint,
+            "priority": int(priority),
             "mutated_param": mutated_param,
             "mutated_token": mutated_token,
             "is_bola_replay": is_bola_replay,
@@ -709,6 +713,10 @@ class APIFuzzBrainEngine:
         if st_cfg.get("max_concurrent", 0) > 0:
             eff_batch = min(eff_batch, max(1, int(st_cfg["max_concurrent"])))
         suppress_brute = os.environ.get("ARTEX_STEALTH_SUPPRESS_BRUTE") == "1"
+        # Sort stable FIFO per priority tier descending so priority>=2 probes dispatch ahead of baseline noise
+        if any(int(p.get("priority", 1)) >= 2 for p in self.queue):
+            ordered = sorted(self.queue, key=lambda pr: -int(pr.get("priority", 1)))
+            self.queue = deque(ordered)
         out: list[dict] = []
         while self.queue and len(out) < eff_batch and (self.max_requests <= 0 or self.total_emitted < self.max_requests):
             probe = self.queue.popleft()
@@ -765,7 +773,7 @@ class APIFuzzBrainEngine:
             target["parameters"] = [
                 {"name": k, "in": "query", "risks": []} for k in (seed.get("query") or {}).keys()
             ]
-        self.queue.appendleft(self._make_probe(target, role=self.primary_role, oracle_hint="injected_seed"))
+        self.queue.appendleft(self._make_probe(target, role=self.primary_role, oracle_hint="injected_seed", priority=3))
         if not any(x.get("endpoint_id") == target["endpoint_id"] for x in self.targets):
             self.targets.append(target)
         self.stagnated = False
@@ -792,6 +800,10 @@ class APIFuzzBrainEngine:
             new_cov = True
         if eid and status > 0:
             self.endpoints_covered.add(eid)
+
+        # 0. Capture GraphQL introspection schema fields/mutations when returned
+        if 200 <= status < 300 and "__schema" in body_excerpt:
+            self._ingest_graphql_introspection(body_excerpt)
 
         # 1. Consolidated closed-loop 400/415/422 validation & Content-Type schema repair
         if status in (400, 415, 422) and eid:
@@ -999,6 +1011,86 @@ class APIFuzzBrainEngine:
         if queued_here > 0:
             self.schema_retry_counts[eid] = used_schema_retries + queued_here
 
+    def _ingest_graphql_introspection(self, body_excerpt: str) -> None:
+        try:
+            doc = json.loads(body_excerpt)
+        except Exception:
+            return
+        if not isinstance(doc, dict):
+            return
+        schema = (doc.get("data") or {}).get("__schema") if isinstance(doc.get("data"), dict) else doc.get("__schema")
+        if not isinstance(schema, dict):
+            return
+        q_name = str((schema.get("queryType") or {}).get("name") or "Query")
+        m_name = str((schema.get("mutationType") or {}).get("name") or "Mutation")
+        seen_ops = {(op.get("op_type"), op.get("field")) for op in self.graphql_operations}
+        for t_def in (schema.get("types") or []):
+            if not isinstance(t_def, dict):
+                continue
+            tname = str(t_def.get("name") or "")
+            if tname == q_name:
+                op_type = "query"
+            elif tname == m_name:
+                op_type = "mutation"
+            else:
+                continue
+            for fld in (t_def.get("fields") or []):
+                if not isinstance(fld, dict) or not fld.get("name"):
+                    continue
+                fname = str(fld["name"])
+                if fname.startswith("__") or (op_type, fname) in seen_ops:
+                    continue
+                seen_ops.add((op_type, fname))
+                args_list = []
+                for a in (fld.get("args") or []):
+                    if isinstance(a, dict) and a.get("name"):
+                        t_info = a.get("type") or {}
+                        args_list.append({
+                            "name": str(a["name"]),
+                            "type": str(t_info.get("name") or t_info.get("kind") or "String"),
+                        })
+                self.graphql_operations.append({
+                    "op_type": op_type,
+                    "field": fname,
+                    "args": args_list,
+                })
+
+    @staticmethod
+    def _path_normalization_variants(path: str) -> list[tuple[str, str]]:
+        """Generates structural path-normalization bypass/parser-differential variants."""
+        base = path if path.startswith("/") else "/" + path
+        q_part = ""
+        if "?" in base:
+            base, q_part = base.split("?", 1)
+        segs = [s for s in base.split("/") if s]
+        variants: list[tuple[str, str]] = []
+        if segs:
+            last = segs[-1]
+            prefix = "/" + "/".join(segs[:-1]) if len(segs) > 1 else ""
+            variants.append(("dot_segment", f"{prefix}/./{last}"))
+            variants.append(("double_slash", f"{prefix}//{last}"))
+            variants.append(("semicolon_param", f"{base};artex=1"))
+            variants.append(("trailing_slash", f"{base}/" if not base.endswith("/") else base.rstrip("/") or "/"))
+            if last and last[0].isalpha():
+                enc = f"%{ord(last[0]):02x}{last[1:]}"
+                variants.append(("pct_encoded_seg", f"{prefix}/{enc}"))
+        else:
+            variants.append(("dot_segment", "/./"))
+            variants.append(("semicolon_param", "/;artex=1"))
+        if q_part:
+            return [(tag, f"{vp}?{q_part}") for tag, vp in variants]
+        return variants
+
+    def _enqueue_escape_probe(self, target: dict, dedup_tag: str, **kwargs) -> bool:
+        eid = str(target.get("endpoint_id") or f"{str(target.get('method') or 'GET').upper()}:{target.get('path') or '/'}")
+        key = (eid, dedup_tag)
+        if key in self.escape_dispatched:
+            return False
+        self.escape_dispatched.add(key)
+        kwargs.setdefault("priority", 2)
+        self.queue.appendleft(self._make_probe(target, **kwargs))
+        return True
+
     def check_stagnation(self) -> dict | None:
         if self.plateau_sec <= 0:
             return None
@@ -1014,19 +1106,207 @@ class APIFuzzBrainEngine:
                 key=lambda tgt: (ep_shapes.get(tgt.get("endpoint_id") or f"{str(tgt.get('method') or 'GET').upper()}:{tgt.get('path') or '/'}", 0), str(tgt.get("path") or "")),
             )
             injected_escape = 0
+            categories_queued: dict[str, int] = {
+                "path_normalization": 0,
+                "http_method_override": 0,
+                "hpp": 0,
+                "graphql_introspection_mutation": 0,
+                "nested_schema_stress": 0,
+                "content_type_diff": 0,
+            }
             for target in ordered_targets:
-                if self.max_requests > 0 and len(self.queue) >= self.max_requests:
+                if self.max_requests > 0 and injected_escape >= self.max_requests:
                     break
+                rendered_path = self._render_path(target)
+                method = str(target.get("method") or "GET").upper()
                 base_hdrs = dict(target.get("headers") or {})
-                for alt_ct in ("application/xml", "application/x-www-form-urlencoded", "multipart/form-data", "application/merge-patch+json", "application/graphql+json"):
-                    hdrs = dict(base_hdrs)
-                    hdrs["Content-Type"] = alt_ct
-                    self.queue.append(self._make_probe(target, headers=hdrs, role=self.primary_role, oracle_hint="stagnation_escape_ct_diff"))
+
+                # 1. Path normalization structural probes (priority >= 2)
+                for norm_tag, norm_path in self._path_normalization_variants(rendered_path):
+                    if self._enqueue_escape_probe(
+                        target,
+                        f"path_norm:{norm_tag}",
+                        path=norm_path,
+                        role=self.primary_role,
+                        oracle_hint="waf_bypass_path_norm",
+                        mutated_param="path",
+                        mutated_token=norm_path,
+                        priority=2,
+                    ):
+                        injected_escape += 1
+                        categories_queued["path_normalization"] += 1
+
+                # 2. HTTP method override probes (headers + _method query override)
+                for ov_hdr, ov_val in (
+                    ("X-HTTP-Method-Override", "PUT"),
+                    ("X-Method-Override", "PATCH"),
+                    ("X-HTTP-Method", "DELETE"),
+                ):
+                    if self._enqueue_escape_probe(
+                        target,
+                        f"method_override:{ov_hdr}:{ov_val}",
+                        method="POST" if method == "GET" else method,
+                        path=rendered_path,
+                        headers={ov_hdr: ov_val},
+                        role=self.primary_role,
+                        oracle_hint="waf_bypass_method_override",
+                        mutated_param=ov_hdr,
+                        mutated_token=ov_val,
+                        priority=2,
+                    ):
+                        injected_escape += 1
+                        categories_queued["http_method_override"] += 1
+                if self._enqueue_escape_probe(
+                    target,
+                    "method_override:_method",
+                    path=rendered_path,
+                    query={"_method": "PUT"},
+                    role=self.primary_role,
+                    oracle_hint="waf_bypass_method_override",
+                    mutated_param="_method",
+                    mutated_token="PUT",
+                    priority=2,
+                ):
                     injected_escape += 1
+                    categories_queued["http_method_override"] += 1
+
+                # 3. HTTP Parameter Pollution (HPP) across query & JSON/body parameters
+                q_params = [
+                    str(p.get("name")) for p in (target.get("parameters") or [])
+                    if p.get("name") and str(p.get("in") or "query").lower() == "query"
+                ]
+                for qk in list((target.get("query") or {}).keys()):
+                    if str(qk) not in q_params:
+                        q_params.append(str(qk))
+                if not q_params and method == "GET":
+                    q_params = ["id"]
+                for qp in q_params[:3]:
+                    sep = "&" if "?" in rendered_path else "?"
+                    hpp_path = f"{rendered_path}{sep}{urllib.parse.quote(qp)}=1&{urllib.parse.quote(qp)}=' OR '1'='1"
+                    if self._enqueue_escape_probe(
+                        target,
+                        f"hpp_dup:{qp}",
+                        path=hpp_path,
+                        role=self.primary_role,
+                        oracle_hint="waf_bypass_hpp",
+                        mutated_param=qp,
+                        mutated_token="' OR '1'='1",
+                        priority=2,
+                    ):
+                        injected_escape += 1
+                        categories_queued["hpp"] += 1
+                    if self._enqueue_escape_probe(
+                        target,
+                        f"hpp_bracket:{qp}",
+                        path=rendered_path,
+                        query={f"{qp}[]": "admin"},
+                        role=self.primary_role,
+                        oracle_hint="waf_bypass_hpp",
+                        mutated_param=f"{qp}[]",
+                        mutated_token="admin",
+                        priority=2,
+                    ):
+                        injected_escape += 1
+                        categories_queued["hpp"] += 1
+
+                # 4. GraphQL introspection-derived mutations
+                is_gql = (
+                    "graphql" in rendered_path.lower()
+                    or "graphql" in str(base_hdrs.get("Content-Type", "")).lower()
+                    or str(target.get("protocol", "")).lower() == "graphql"
+                )
+                if is_gql:
+                    for op in self.graphql_operations[:6]:
+                        op_type = op["op_type"]
+                        fld = op["field"]
+                        op_args = op.get("args") or []
+                        arg_pairs = []
+                        for a in op_args[:4]:
+                            at = str(a.get("type") or "").lower()
+                            val_lit = "999999" if ("int" in at or "float" in at) else ('"true"' if "bool" in at else "\"' OR '1'='1\"")
+                            arg_pairs.append(f"{a['name']}:{val_lit}")
+                        arg_str = f"({','.join(arg_pairs)})" if arg_pairs else ""
+                        gql_q = f"{op_type}{{{fld}{arg_str}{{__typename}}}}"
+                        if self._enqueue_escape_probe(
+                            target,
+                            f"gql_intro_mut:{op_type}:{fld}",
+                            method="POST",
+                            path=rendered_path,
+                            body={"query": gql_q},
+                            role=self.primary_role,
+                            oracle_hint="dag_escape_graphql_mutation",
+                            mutated_param=fld,
+                            mutated_token=gql_q[:64],
+                            priority=3,
+                        ):
+                            injected_escape += 1
+                            categories_queued["graphql_introspection_mutation"] += 1
+                    # Fragment-spread & nested query depth escape if no introspection ops captured yet
+                    if not self.graphql_operations:
+                        frag_q = "query ArtexEscape{...F} fragment F on Query{__schema{types{name fields{name}}}}"
+                        if self._enqueue_escape_probe(
+                            target,
+                            "gql_frag_escape",
+                            method="POST",
+                            path=rendered_path,
+                            body={"query": frag_q},
+                            role=self.primary_role,
+                            oracle_hint="dag_escape_graphql_mutation",
+                            mutated_param="query",
+                            mutated_token="fragment F",
+                            priority=2,
+                        ):
+                            injected_escape += 1
+                            categories_queued["graphql_introspection_mutation"] += 1
+
+                # 5. Nested schema stress probes (deep nesting, array-wrapped object, prototype-pollution + operator nesting)
+                base_body = target.get("body") if isinstance(target.get("body"), dict) else {"id": 1}
+                deep_obj = copy.deepcopy(base_body)
+                for _ in range(12):
+                    deep_obj = {"nested": deep_obj}
+                nested_variants = [
+                    ("deep_nest", deep_obj),
+                    ("array_wrap", [copy.deepcopy(base_body), {"role": "admin", "is_admin": True}]),
+                    ("proto_nested", {**copy.deepcopy(base_body), "__proto__": {"is_admin": True}, "filter": {"$ne": None}}),
+                ]
+                if method in ("POST", "PUT", "PATCH") or isinstance(target.get("body"), dict):
+                    for ntag, nbody in nested_variants:
+                        if self._enqueue_escape_probe(
+                            target,
+                            f"nested_schema:{ntag}",
+                            method=method if method in ("POST", "PUT", "PATCH") else "POST",
+                            path=rendered_path,
+                            body=nbody,
+                            role=self.primary_role,
+                            oracle_hint="waf_bypass_nested_schema",
+                            mutated_param=ntag,
+                            mutated_token=ntag,
+                            priority=2,
+                        ):
+                            injected_escape += 1
+                            categories_queued["nested_schema_stress"] += 1
+
+                # 6. Content-Type parser differential at priority >= 2
+                for alt_ct in ("application/xml", "application/x-www-form-urlencoded", "multipart/form-data", "application/merge-patch+json", "application/graphql+json"):
+                    if self._enqueue_escape_probe(
+                        target,
+                        f"ct_diff:{alt_ct}",
+                        path=rendered_path,
+                        headers={"Content-Type": alt_ct},
+                        role=self.primary_role,
+                        oracle_hint="waf_bypass_ct_diff",
+                        mutated_param="Content-Type",
+                        mutated_token=alt_ct,
+                        priority=2,
+                    ):
+                        injected_escape += 1
+                        categories_queued["content_type_diff"] += 1
+
             return {
                 "event": "STAGNATION_EVENT",
                 "stagnation_seconds": round(elapsed_no_cov, 2),
                 "autonomous_escape_probes_queued": injected_escape,
+                "escape_categories": categories_queued,
                 "last_coverage": {
                     "unique_shapes": len(self.seen_shapes),
                     "endpoints_tested": len(self.endpoints_covered),

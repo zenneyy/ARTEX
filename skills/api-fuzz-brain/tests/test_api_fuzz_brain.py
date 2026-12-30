@@ -295,6 +295,73 @@ class APIFuzzBrainPythonTests(unittest.TestCase):
         ])
         self.assertTrue(any(e["producer_id"] == "GET:/users" for e in tsurf["dependency_edges"]))
 
+    def test_stagnation_escape_structural_probes_and_priority(self):
+        harness = {
+            "base_url": "https://api.example.com",
+            "targets": [
+                {
+                    "endpoint_id": "POST:/v1/orders",
+                    "method": "POST",
+                    "path": "/v1/orders",
+                    "body": {"item": "book", "qty": 1},
+                    "parameters": [
+                        {"name": "dry", "in": "query", "risks": []},
+                        {"name": "item", "in": "json", "risks": []},
+                    ],
+                },
+                {
+                    "endpoint_id": "POST:/graphql",
+                    "method": "POST",
+                    "path": "/graphql",
+                    "protocol": "graphql",
+                    "body": {"query": "{__typename}"},
+                },
+            ],
+            "sessions": {"primary": "user_a", "roles": ["user_a", "anon"]},
+        }
+        eng = APIFuzzBrainEngine(harness, max_requests=200, plateau_sec=1)
+        batch = eng.next_batch(2)
+        self.assertEqual(len(batch), 2)
+        # Feed GraphQL introspection response so check_stagnation builds introspection-derived mutations
+        eng.handle_result({
+            "probe_id": batch[1]["probe_id"],
+            "endpoint_id": "POST:/graphql",
+            "status": 200,
+            "body_excerpt": json.dumps({
+                "data": {
+                    "__schema": {
+                        "queryType": {"name": "Query"},
+                        "mutationType": {"name": "Mutation"},
+                        "types": [
+                            {
+                                "name": "Mutation",
+                                "fields": [
+                                    {"name": "promoteUser", "args": [{"name": "role", "type": {"name": "String"}}]}
+                                ],
+                            }
+                        ],
+                    }
+                }
+            }),
+        })
+        eng.last_new_cov_ts -= 5.0
+        stag = eng.check_stagnation()
+        self.assertIsNotNone(stag)
+        self.assertEqual(stag["event"], "STAGNATION_EVENT")
+        self.assertGreater(stag["autonomous_escape_probes_queued"], 0)
+        cats = stag["escape_categories"]
+        self.assertGreater(cats["path_normalization"], 0)
+        self.assertGreater(cats["http_method_override"], 0)
+        self.assertGreater(cats["hpp"], 0)
+        self.assertGreater(cats["graphql_introspection_mutation"], 0)
+        self.assertGreater(cats["nested_schema_stress"], 0)
+
+        escape_batch = eng.next_batch(40)
+        escape_probes = [p for p in escape_batch if "waf_bypass" in p.get("oracle_hint", "") or "dag_escape" in p.get("oracle_hint", "")]
+        self.assertGreater(len(escape_probes), 0)
+        self.assertTrue(all(int(p.get("priority", 0)) >= 2 for p in escape_probes))
+        self.assertTrue(any("promoteUser" in json.dumps(p.get("body", "")) for p in escape_probes))
+
 
 if __name__ == "__main__":
     unittest.main()

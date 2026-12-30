@@ -12,6 +12,7 @@ import hashlib
 import tempfile
 import argparse
 import time
+from collections import deque
 
 # Process-local SHA256-keyed CFGFast summary cache
 _CFG_MEM_CACHE = {}
@@ -57,37 +58,160 @@ def _cfg_cache_path(binary_sha256: str) -> str:
     return os.path.join(cache_dir, f"{binary_sha256}.cfg.json")
 
 
-def _load_or_build_cfg_summary(proj, binary_path: str, binary_sha256: str) -> tuple:
-    """Return (branch_siblings, conditional_targets, cache_hit) using SHA256-keyed mem+disk cache."""
+def _resolve_containing_block(addr: int, block_ranges: list | None) -> int:
+    """Map an instruction address to its containing CFG basic block start address."""
+    if not block_ranges:
+        return addr
+    for start_a, size_a in block_ranges:
+        if start_a <= addr < start_a + max(1, size_a):
+            return start_a
+    return addr
+
+
+def compute_cfg_distance_map(cfg_edges: dict, target_addrs: list, block_ranges: list | None = None) -> dict:
+    """Compute shortest CFG hop distances from reachable blocks to any target address via reverse BFS."""
+    if not cfg_edges or not target_addrs:
+        return {}
+    rev_adj = {}
+    for src, succs in cfg_edges.items():
+        src_i = int(src)
+        for dst in succs or ():
+            dst_i = int(dst)
+            rev_adj.setdefault(dst_i, []).append(src_i)
+
+    distances = {}
+    queue = deque()
+    for t in target_addrs:
+        if t is None:
+            continue
+        t_i = int(t)
+        for seed in {t_i, _resolve_containing_block(t_i, block_ranges)}:
+            if seed not in distances:
+                distances[seed] = 0
+                queue.append(seed)
+
+    while queue:
+        cur = queue.popleft()
+        cur_d = distances[cur]
+        for pred in rev_adj.get(cur, ()):
+            if pred not in distances:
+                distances[pred] = cur_d + 1
+                queue.append(pred)
+    return distances
+
+
+def score_state_priority(
+    state_addr: int,
+    cfg_distances: dict,
+    target_addrs: set,
+    observed_blocks: set,
+    history_len: int = 0,
+    loop_hits: int = 0,
+    block_start: int | None = None,
+) -> tuple:
+    """Lower tuple score = higher exploration priority toward target sinks and uncovered frontier blocks."""
+    addr_i = int(state_addr)
+    blk_i = int(block_start) if block_start is not None else addr_i
+    if addr_i in target_addrs or blk_i in target_addrs:
+        tier = 0
+        dist = 0
+    elif addr_i in cfg_distances:
+        tier = 1
+        dist = int(cfg_distances[addr_i])
+    elif blk_i in cfg_distances:
+        tier = 1
+        dist = int(cfg_distances[blk_i])
+    elif addr_i not in observed_blocks:
+        tier = 2
+        dist = 100000
+    else:
+        tier = 3
+        dist = 200000
+
+    novelty = 0 if addr_i not in observed_blocks else 1
+    depth_penalty = min(max(0, int(loop_hits)) * 50 + max(0, int(history_len)), 100000)
+    return (tier, dist, novelty, depth_penalty, addr_i)
+
+
+def prioritize_states(
+    states: list,
+    cfg_distances: dict,
+    target_addrs: set,
+    observed_blocks: set,
+    max_active: int = 16,
+    block_ranges: list | None = None,
+) -> tuple:
+    """Sort states by CFG distance + frontier novelty, returning (active, deferred)."""
+    if not states:
+        return [], []
+    scored = []
+    for st in states:
+        addr = int(getattr(st, "addr", 0))
+        hist_addrs = ()
+        hist = getattr(st, "history", None)
+        if hist is not None:
+            try:
+                hist_addrs = tuple(hist.bbl_addrs)
+            except Exception:
+                hist_addrs = ()
+        loop_hits = hist_addrs.count(addr) if hist_addrs else 0
+        blk_start = _resolve_containing_block(addr, block_ranges) if block_ranges else addr
+        prio = score_state_priority(
+            addr,
+            cfg_distances=cfg_distances,
+            target_addrs=target_addrs,
+            observed_blocks=observed_blocks,
+            history_len=len(hist_addrs),
+            loop_hits=loop_hits,
+            block_start=blk_start,
+        )
+        scored.append((prio, st))
+    scored.sort(key=lambda item: item[0])
+    ordered = [item[1] for item in scored]
+    if max_active > 0 and len(ordered) > max_active:
+        return ordered[:max_active], ordered[max_active:]
+    return ordered, []
+
+
+def _load_or_build_cfg_data(proj, binary_path: str, binary_sha256: str) -> tuple:
+    """Return (branch_siblings, conditional_targets, cfg_edges, block_ranges, cache_hit) using SHA256-keyed cache."""
     main_bin = proj.loader.main_object
     cur_base = int(getattr(main_bin, "mapped_base", 0) or 0)
 
     def _materialize(summary: dict) -> tuple:
         branch_siblings = {}
         conditional_targets = set()
+        cfg_edges = {}
+        block_ranges = []
         for src_rva_s, succ_rvas in (summary.get("branch_siblings_rva") or {}).items():
             src_addr = cur_base + int(src_rva_s)
             succ_addrs = [cur_base + int(r) for r in succ_rvas]
             branch_siblings[src_addr] = succ_addrs
             conditional_targets.update(succ_addrs)
+        for src_rva_s, succ_rvas in (summary.get("cfg_edges_rva") or {}).items():
+            src_addr = cur_base + int(src_rva_s)
+            cfg_edges[src_addr] = [cur_base + int(r) for r in succ_rvas]
         for r in summary.get("conditional_targets_rva") or []:
             conditional_targets.add(cur_base + int(r))
-        return branch_siblings, conditional_targets
+        for item in summary.get("block_ranges_rva") or []:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                block_ranges.append((cur_base + int(item[0]), int(item[1])))
+        return branch_siblings, conditional_targets, cfg_edges, block_ranges
 
     cached = _CFG_MEM_CACHE.get(binary_sha256)
-    if isinstance(cached, dict):
-        bs, ct = _materialize(cached)
-        return bs, ct, True
+    if isinstance(cached, dict) and "cfg_edges_rva" in cached:
+        bs, ct, ce, br = _materialize(cached)
+        return bs, ct, ce, br, True
 
     cache_file = _cfg_cache_path(binary_sha256)
     if os.path.isfile(cache_file):
         try:
             with open(cache_file, "r", encoding="utf-8") as cf:
                 disk_doc = json.load(cf)
-            if isinstance(disk_doc, dict) and disk_doc.get("sha256") == binary_sha256:
+            if isinstance(disk_doc, dict) and disk_doc.get("sha256") == binary_sha256 and "cfg_edges_rva" in disk_doc:
                 _CFG_MEM_CACHE[binary_sha256] = disk_doc
-                bs, ct = _materialize(disk_doc)
-                return bs, ct, True
+                bs, ct, ce, br = _materialize(disk_doc)
+                return bs, ct, ce, br, True
         except Exception:
             pass
 
@@ -106,18 +230,28 @@ def _load_or_build_cfg_summary(proj, binary_path: str, binary_sha256: str) -> tu
 
     branch_siblings_rva = {}
     conditional_targets_rva = set()
+    cfg_edges_rva = {}
+    block_ranges_rva = []
     for node in cfg.graph.nodes():
+        src_rva = int(node.addr) - cur_base
+        node_size = int(getattr(node, "size", 0) or 0)
+        if node_size > 0:
+            block_ranges_rva.append([src_rva, node_size])
         succs = [s.addr for s in cfg.graph.successors(node)]
+        succ_rvas = [int(sa) - cur_base for sa in succs]
+        if succ_rvas:
+            cfg_edges_rva[str(src_rva)] = succ_rvas
         if len(succs) >= 2:
-            src_rva = int(node.addr) - cur_base
-            succ_rvas = [int(sa) - cur_base for sa in succs]
             branch_siblings_rva[str(src_rva)] = succ_rvas
             conditional_targets_rva.update(succ_rvas)
 
     summary = {
+        "cfg_version": 2,
         "sha256": binary_sha256,
         "binary": os.path.basename(binary_path),
         "branch_siblings_rva": branch_siblings_rva,
+        "cfg_edges_rva": cfg_edges_rva,
+        "block_ranges_rva": block_ranges_rva,
         "conditional_targets_rva": sorted(conditional_targets_rva),
     }
     _CFG_MEM_CACHE[binary_sha256] = summary
@@ -129,8 +263,14 @@ def _load_or_build_cfg_summary(proj, binary_path: str, binary_sha256: str) -> tu
     except Exception:
         pass
 
-    bs, ct = _materialize(summary)
-    return bs, ct, False
+    bs, ct, ce, br = _materialize(summary)
+    return bs, ct, ce, br, False
+
+
+def _load_or_build_cfg_summary(proj, binary_path: str, binary_sha256: str) -> tuple:
+    """Backward-compatible wrapper returning (branch_siblings, conditional_targets, cache_hit)."""
+    bs, ct, _, _, hit = _load_or_build_cfg_data(proj, binary_path, binary_sha256)
+    return bs, ct, hit
 
 
 def _parse_addr_value(raw_val):
@@ -287,12 +427,22 @@ def _install_jni_env_stubs(proj, angr, buf_addr: int, buf_len: int) -> tuple:
     return (jni_env_ptr, jni_vtable_ptr, jobject_ptr, jbytearray_ptr, bytes(slot_blobs), ptr_bytes, endness)
 
 
+def _configure_libc_limits(st, input_bytes: int):
+    try:
+        st.libc.max_symbolic_strstr = max(32, int(input_bytes or 0))
+        st.libc.buf_symbolic_bytes = max(64, int(input_bytes or 0))
+    except Exception:
+        pass
+    return st
+
+
 def _make_channel_state(proj, angr, sym_input, channel: str, func_name: str = ""):
     """Create an angr entry_state (or call_state for ET_DYN shared libraries / JNI exports)."""
     opts = {
         angr.options.ZERO_FILL_UNCONSTRAINED_MEMORY,
         angr.options.SIMPLIFY_EXPRS,
     }
+    buf_len = len(sym_input) // 8
     ch = (channel or "stdin").strip().lower()
     if ch == "jni" or func_name:
         target_addr = None
@@ -311,48 +461,554 @@ def _make_channel_state(proj, angr, sym_input, channel: str, func_name: str = ""
             target_addr = proj.loader.main_object.entry
         if target_addr is not None:
             buf_addr = 0x500000
-            buf_len = len(sym_input) // 8
             if ch == "jni":
                 env_p, vt_p, obj_p, arr_p, vt_blob, ptr_b, endn = _install_jni_env_stubs(proj, angr, buf_addr, buf_len)
                 st = proj.factory.call_state(target_addr, env_p, obj_p, arr_p, buf_len, add_options=opts)
                 st.memory.store(env_p, vt_p.to_bytes(ptr_b, endn))
                 st.memory.store(vt_p, vt_blob)
                 st.memory.store(buf_addr, sym_input)
-                return st
+                return _configure_libc_limits(st, buf_len)
             st = proj.factory.call_state(target_addr, buf_addr, buf_len, add_options=opts)
             st.memory.store(buf_addr, sym_input)
-            return st
+            return _configure_libc_limits(st, buf_len)
     if ch == "argv":
-        return proj.factory.entry_state(args=[proj.filename, sym_input], add_options=opts)
+        return _configure_libc_limits(proj.factory.entry_state(args=[proj.filename, sym_input], add_options=opts), buf_len)
     if ch == "file":
         sym_path = "/tmp/artex_sym_input"
         simfile = angr.SimFile(sym_path, content=sym_input)
-        return proj.factory.entry_state(
+        return _configure_libc_limits(proj.factory.entry_state(
             args=[proj.filename, sym_path],
             fs={sym_path: simfile},
             add_options=opts,
-        )
+        ), buf_len)
     if ch == "env":
-        return proj.factory.entry_state(
+        return _configure_libc_limits(proj.factory.entry_state(
             args=[proj.filename],
             env={"FUZZ_INPUT": sym_input, "ARTEX_INPUT": sym_input, "QUERY_STRING": sym_input},
             add_options=opts,
-        )
-    return proj.factory.entry_state(stdin=sym_input, add_options=opts)
+        ), buf_len)
+    return _configure_libc_limits(proj.factory.entry_state(stdin=sym_input, add_options=opts), buf_len)
 
 
-def _install_driller_simprocs(proj, angr):
-    """Install lightweight symbolic SimProcedures on common I/O/comparison library routines."""
-    try:
-        libc_procs = getattr(angr, "SIM_PROCEDURES", {}).get("libc", {})
-        for sym_name in ("strcmp", "strncmp", "memcmp", "strlen", "strtol", "atoi", "getenv", "fread", "recv"):
-            if sym_name in libc_procs:
+def _build_custom_libc_simprocs(angr, libc_procs: dict) -> dict:
+    """Build custom SimProcedures for sscanf (preserving literal prefixes) and strtoul."""
+    claripy = getattr(angr, "claripy", None)
+    if claripy is None:
+        import claripy
+    scanf_parser = libc_procs.get("ScanfFormatParser") or angr.SimProcedure
+    strtol_cls = libc_procs.get("strtol")
+
+    class _StrtoulSimProc(angr.SimProcedure):
+        def run(self, nptr, endptr, base):
+            if strtol_cls is None:
+                return 0
+            if self.state.solver.symbolic(base):
+                base_val = self.state.solver.eval(base)
+                self.state.add_constraints(base == base_val)
+            else:
+                base_val = self.state.solver.eval(base)
+            if base_val == 0:
+                expr, value, num_bytes = strtol_cls.strtol_inner_auto(nptr, self.state, self.state.memory, False)
+            else:
+                expr, value, num_bytes = strtol_cls.strtol_inner(nptr, self.state, self.state.memory, base_val, False)
+            self.state.memory.store(
+                endptr, nptr + num_bytes, condition=(endptr != 0), endness=self.state.arch.memory_endness
+            )
+            return claripy.If(expr, value, 0)
+
+    class _SscanfSimProc(scanf_parser):
+        def run(self, data, fmt):
+            if strtol_cls is None or not hasattr(self, "_parse"):
+                orig = libc_procs.get("sscanf")
+                return self.inline_call(orig, data, fmt).ret_expr if orig is not None else 0
+
+            fmt_str = self._parse(fmt)
+            region = self.state.memory
+            position = data
+            bits = self.state.arch.bits
+            matched = claripy.BVV(0, 32)
+            active_ok = claripy.true()
+
+            for component in fmt_str.components:
+                if isinstance(component, bytes):
+                    lit = component
+                    if not lit:
+                        continue
+                    if lit.isspace():
+                        # Advance past a concrete whitespace byte if present
+                        ch0 = region.load(position, 1)
+                        is_ws = claripy.Or(ch0 == ord(" "), ch0 == ord("\t"), ch0 == ord("\n"), ch0 == ord("\r"))
+                        position = claripy.If(is_ws, position + 1, position)
+                        continue
+                    lit_bytes = region.load(position, len(lit))
+                    active_ok = claripy.And(active_ok, lit_bytes == claripy.BVV(lit))
+                    position = position + len(lit)
+                    continue
+
+                fmt_spec = component
                 try:
-                    proj.hook_symbol(sym_name, libc_procs[sym_name]())
+                    dest = self.va_arg("void*")
                 except Exception:
-                    pass
+                    dest = None
+
+                if fmt_spec.spec_type == b"s":
+                    max_str_len = getattr(self.state.libc, "max_str_len", 128)
+                    max_sym_bytes = getattr(self.state.libc, "buf_symbolic_bytes", 64)
+                    if fmt_spec.length_spec is not None:
+                        max_str_len = fmt_spec.length_spec
+                        max_sym_bytes = fmt_spec.length_spec
+                    result, _, _ = region.find(
+                        position,
+                        claripy.BVV(b"\x00"),
+                        max_str_len,
+                        max_symbolic_bytes=max_sym_bytes,
+                        default=claripy.BVV(position + max_str_len, bits),
+                    )
+                    length = self.state.solver.max_int(result - position)
+                    src_str = region.load(position, length)
+                    if dest is not None:
+                        region.store(dest, src_str)
+                        region.store(dest + length, claripy.BVV(0, 8))
+                    position = position + length
+                    matched = claripy.If(active_ok, matched + 1, matched)
+                elif fmt_spec.spec_type in (b"d", b"i", b"u", b"o", b"x", b"X", b"p"):
+                    if fmt_spec.spec_type in (b"x", b"X", b"p"):
+                        base = 16
+                    elif fmt_spec.spec_type == b"o":
+                        base = 8
+                    else:
+                        base = 10
+                    signed = fmt_spec.spec_type in (b"d", b"i")
+                    if fmt_spec.spec_type == b"i":
+                        status, val, num_bytes = strtol_cls.strtol_inner_auto(
+                            position, self.state, region, signed, read_length=fmt_spec.length_spec
+                        )
+                    else:
+                        status, val, num_bytes = strtol_cls.strtol_inner(
+                            position, self.state, region, base, signed, read_length=fmt_spec.length_spec
+                        )
+                    active_ok = claripy.And(active_ok, status)
+                    if dest is not None:
+                        extracted = claripy.Extract(fmt_spec.size * 8 - 1, 0, val)
+                        old_val = region.load(dest, fmt_spec.size, endness=self.state.arch.memory_endness)
+                        region.store(
+                            dest,
+                            claripy.If(active_ok, extracted, old_val),
+                            size=fmt_spec.size,
+                            endness=self.state.arch.memory_endness,
+                        )
+                    position = position + num_bytes
+                    matched = claripy.If(active_ok, matched + 1, matched)
+                elif fmt_spec.spec_type == b"c":
+                    ch = region.load(position, 1)
+                    if dest is not None:
+                        old_c = region.load(dest, 1)
+                        region.store(dest, claripy.If(active_ok, ch, old_c))
+                    position = position + 1
+                    matched = claripy.If(active_ok, matched + 1, matched)
+
+            return matched
+
+    return {"sscanf": _SscanfSimProc, "strtoul": _StrtoulSimProc}
+
+
+def _build_std_string_simprocs(angr, libc_procs: dict) -> dict:
+    """Build symbolic angr.SimProcedure handlers for common C++ std::string methods."""
+    claripy = getattr(angr, "claripy", None)
+    if claripy is None:
+        import claripy
+    strlen_proc = libc_procs.get("strlen")
+    strcmp_proc = libc_procs.get("strcmp")
+    strstr_proc = libc_procs.get("strstr")
+    memcpy_proc = libc_procs.get("memcpy")
+
+    class _FgetsChk(angr.SimProcedure):
+        def run(self, s, size, buflen, stream):
+            fgets_proc = libc_procs.get("fgets")
+            if fgets_proc is None:
+                return 0
+            return self.inline_call(fgets_proc, s, size, stream).ret_expr
+
+    class _StdStringCtorCStr(angr.SimProcedure):
+        def run(self, this_ptr, cstr_ptr, _alloc=None):
+            ptr_bytes = self.state.arch.bytes
+            if strlen_proc is not None:
+                slen = self.inline_call(strlen_proc, cstr_ptr).ret_expr
+            else:
+                slen = claripy.BVV(0, self.state.arch.bits)
+            try:
+                max_len = min(int(self.state.solver.max_int(slen)), 255)
+            except Exception:
+                max_len = 64
+            copy_len = max(1, max_len + 1)
+            if copy_len <= 16:
+                buf_ptr = this_ptr + 2 * ptr_bytes
+            else:
+                buf_ptr = self.state.heap._malloc(copy_len)
+            if memcpy_proc is not None:
+                self.inline_call(memcpy_proc, buf_ptr, cstr_ptr, copy_len)
+            self.state.memory.store(this_ptr, buf_ptr, endness=self.state.arch.memory_endness)
+            self.state.memory.store(this_ptr + ptr_bytes, slen, endness=self.state.arch.memory_endness)
+            return this_ptr
+
+    class _StdStringAssignCStr(angr.SimProcedure):
+        def run(self, this_ptr, cstr_ptr):
+            return self.inline_call(_StdStringCtorCStr, this_ptr, cstr_ptr).ret_expr
+
+    class _StdStringCStr(angr.SimProcedure):
+        def run(self, this_ptr):
+            return self.state.mem[this_ptr].uintptr_t.resolved
+
+    class _StdStringSize(angr.SimProcedure):
+        def run(self, this_ptr):
+            ptr_bytes = self.state.arch.bytes
+            return self.state.mem[this_ptr + ptr_bytes].size_t.resolved
+
+    class _StdStringEmpty(angr.SimProcedure):
+        def run(self, this_ptr):
+            ptr_bytes = self.state.arch.bytes
+            slen = self.state.mem[this_ptr + ptr_bytes].size_t.resolved
+            return claripy.If(slen == 0, claripy.BVV(1, self.state.arch.bits), claripy.BVV(0, self.state.arch.bits))
+
+    class _StdStringCompareCStr(angr.SimProcedure):
+        def run(self, this_ptr, rhs_ptr):
+            m_p = self.state.mem[this_ptr].uintptr_t.resolved
+            if strcmp_proc is None:
+                return 0
+            return self.inline_call(strcmp_proc, m_p, rhs_ptr).ret_expr
+
+    class _StdStringCompareObj(angr.SimProcedure):
+        def run(self, this_ptr, other_ptr):
+            lhs_p = self.state.mem[this_ptr].uintptr_t.resolved
+            rhs_p = self.state.mem[other_ptr].uintptr_t.resolved
+            if strcmp_proc is None:
+                return 0
+            return self.inline_call(strcmp_proc, lhs_p, rhs_p).ret_expr
+
+    class _StdStringEqCStr(angr.SimProcedure):
+        def run(self, lhs_ptr, rhs_ptr):
+            m_p = self.state.mem[lhs_ptr].uintptr_t.resolved
+            if strcmp_proc is None:
+                return 0
+            cmp_res = self.inline_call(strcmp_proc, m_p, rhs_ptr).ret_expr
+            return claripy.If(cmp_res == 0, claripy.BVV(1, self.state.arch.bits), claripy.BVV(0, self.state.arch.bits))
+
+    class _StdStringNeCStr(angr.SimProcedure):
+        def run(self, lhs_ptr, rhs_ptr):
+            m_p = self.state.mem[lhs_ptr].uintptr_t.resolved
+            if strcmp_proc is None:
+                return 1
+            cmp_res = self.inline_call(strcmp_proc, m_p, rhs_ptr).ret_expr
+            return claripy.If(cmp_res != 0, claripy.BVV(1, self.state.arch.bits), claripy.BVV(0, self.state.arch.bits))
+
+    class _StdStringFindCStr(angr.SimProcedure):
+        def run(self, this_ptr, needle_ptr, pos=0):
+            m_p = self.state.mem[this_ptr].uintptr_t.resolved
+            if strstr_proc is None:
+                return (1 << self.state.arch.bits) - 1
+            pos_bv = pos if hasattr(pos, "size") else claripy.BVV(int(pos or 0), self.state.arch.bits)
+            found_ptr = self.inline_call(strstr_proc, m_p + pos_bv, needle_ptr).ret_expr
+            npos = claripy.BVV((1 << self.state.arch.bits) - 1, self.state.arch.bits)
+            return claripy.If(found_ptr == 0, npos, found_ptr - m_p)
+
+    class _StdStringFindCStrN(angr.SimProcedure):
+        def run(self, this_ptr, needle_ptr, pos, count):
+            m_p = self.state.mem[this_ptr].uintptr_t.resolved
+            npos = claripy.BVV((1 << self.state.arch.bits) - 1, self.state.arch.bits)
+            if strstr_proc is None:
+                return npos
+            pos_bv = pos if hasattr(pos, "size") else claripy.BVV(int(pos or 0), self.state.arch.bits)
+            try:
+                cnt = int(self.state.solver.eval(count))
+            except Exception:
+                cnt = 0
+            if cnt > 0 and cnt <= 64 and not self.state.solver.symbolic(count):
+                needle_bytes = self.state.memory.load(needle_ptr, cnt)
+                slen = self.state.mem[this_ptr + self.state.arch.bytes].size_t.resolved
+                try:
+                    max_hay = min(max(1, int(self.state.solver.max_int(slen))), 128)
+                except Exception:
+                    max_hay = 64
+                r, c, _ = self.state.memory.find(
+                    m_p + pos_bv,
+                    needle_bytes,
+                    max_hay,
+                    max_symbolic_bytes=max(32, max_hay),
+                    default=0,
+                )
+                self.state.add_constraints(*c)
+                return claripy.If(r == 0, npos, r - m_p)
+            found_ptr = self.inline_call(strstr_proc, m_p + pos_bv, needle_ptr).ret_expr
+            return claripy.If(found_ptr == 0, npos, found_ptr - m_p)
+
+    class _StdStringDtor(angr.SimProcedure):
+        def run(self, this_ptr):
+            return 0
+
+    return {
+        "__fgets_chk": _FgetsChk,
+        "ctor_cstr": _StdStringCtorCStr,
+        "assign_cstr": _StdStringAssignCStr,
+        "c_str": _StdStringCStr,
+        "size": _StdStringSize,
+        "empty": _StdStringEmpty,
+        "compare_cstr": _StdStringCompareCStr,
+        "compare_obj": _StdStringCompareObj,
+        "eq_cstr": _StdStringEqCStr,
+        "ne_cstr": _StdStringNeCStr,
+        "find_cstr": _StdStringFindCStr,
+        "find_cstr_n": _StdStringFindCStrN,
+        "dtor": _StdStringDtor,
+    }
+
+
+def _hook_symbol_if_present(proj, sym_name: str, proc_obj, installed: list) -> bool:
+    try:
+        if proj.loader.find_symbol(sym_name) is not None:
+            proj.hook_symbol(sym_name, proc_obj)
+            installed.append(sym_name)
+            return True
     except Exception:
         pass
+    return False
+
+
+def _install_driller_simprocs(proj, angr) -> list:
+    """Install symbolic SimProcedures on libc, POSIX I/O, and C++ std::string routines."""
+    installed = []
+    try:
+        all_procs = getattr(angr, "SIM_PROCEDURES", {}) or {}
+        libc_procs = all_procs.get("libc", {}) or {}
+        posix_procs = all_procs.get("posix", {}) or {}
+
+        custom_libc = _build_custom_libc_simprocs(angr, libc_procs)
+
+        libc_syms = (
+            "strcmp", "strncmp", "memcmp", "strlen", "strnlen", "strchr", "strchrnul",
+            "strtol", "atoi", "atol", "strstr", "memchr", "memrchr",
+            "fgets", "fread", "strcpy", "strncpy", "memcpy", "memmove", "memset",
+            "malloc", "calloc", "realloc", "free",
+        )
+        for sym_name in libc_syms:
+            if sym_name in libc_procs:
+                _hook_symbol_if_present(proj, sym_name, libc_procs[sym_name](), installed)
+
+        _hook_symbol_if_present(proj, "sscanf", custom_libc["sscanf"](), installed)
+        _hook_symbol_if_present(proj, "strtoul", custom_libc["strtoul"](), installed)
+
+        posix_syms = ("read", "getenv", "recv", "recvfrom", "strcasecmp", "strncasecmp", "strdup", "strndup")
+        for sym_name in posix_syms:
+            if sym_name in posix_procs:
+                _hook_symbol_if_present(proj, sym_name, posix_procs[sym_name](), installed)
+
+        aliases = {
+            "__isoc99_sscanf": custom_libc["sscanf"],
+            "__isoc23_sscanf": custom_libc["sscanf"],
+            "__isoc23_strtoul": custom_libc["strtoul"],
+            "__isoc99_strtoul": custom_libc["strtoul"],
+            "__isoc23_strtol": libc_procs.get("strtol"),
+            "__memcpy_chk": libc_procs.get("__memcpy_chk") or libc_procs.get("memcpy"),
+            "__strcpy_chk": libc_procs.get("__strcpy_chk") or libc_procs.get("strcpy"),
+            "__strncpy_chk": libc_procs.get("__strncpy_chk") or libc_procs.get("strncpy"),
+            "_Znwm": libc_procs.get("malloc"),
+            "_Znwj": libc_procs.get("malloc"),
+            "_Znam": libc_procs.get("malloc"),
+            "_Znaj": libc_procs.get("malloc"),
+            "_ZdlPv": libc_procs.get("free"),
+            "_ZdlPvm": libc_procs.get("free"),
+            "_ZdlPvj": libc_procs.get("free"),
+            "_ZdaPv": libc_procs.get("free"),
+            "_ZdaPvm": libc_procs.get("free"),
+        }
+        for sym_name, proc_cls in aliases.items():
+            if proc_cls is not None:
+                _hook_symbol_if_present(proj, sym_name, proc_cls(), installed)
+
+        std_procs = _build_std_string_simprocs(angr, libc_procs)
+        _hook_symbol_if_present(proj, "__fgets_chk", std_procs["__fgets_chk"](), installed)
+
+        std_exact = {
+            "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1EPKcRKS3_": "ctor_cstr",
+            "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC2EPKcRKS3_": "ctor_cstr",
+            "_ZNSsC1EPKcRKSaIcE": "ctor_cstr",
+            "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEaSEPKc": "assign_cstr",
+            "_ZNSsaSEPKc": "assign_cstr",
+            "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE5c_strEv": "c_str",
+            "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4dataEv": "c_str",
+            "_ZNKSs5c_strEv": "c_str",
+            "_ZNKSs4dataEv": "c_str",
+            "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4sizeEv": "size",
+            "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE6lengthEv": "size",
+            "_ZNKSs4sizeEv": "size",
+            "_ZNKSs6lengthEv": "size",
+            "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE5emptyEv": "empty",
+            "_ZNKSs5emptyEv": "empty",
+            "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7compareEPKc": "compare_cstr",
+            "_ZNKSs7compareEPKc": "compare_cstr",
+            "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7compareERKS4_": "compare_obj",
+            "_ZSteqIcSt11char_traitsIcESaIcEEbRKNSt7__cxx1112basic_stringIT_T0_T1_EEPKS5_": "eq_cstr",
+            "_ZStneIcSt11char_traitsIcESaIcEEbRKNSt7__cxx1112basic_stringIT_T0_T1_EEPKS5_": "ne_cstr",
+            "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEPKcm": "find_cstr",
+            "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEPKcj": "find_cstr",
+            "_ZNKSs4findEPKcm": "find_cstr",
+            "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEED1Ev": "dtor",
+            "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEED2Ev": "dtor",
+            "_ZNSsD1Ev": "dtor",
+        }
+        for sym_name, proc_key in std_exact.items():
+            _hook_symbol_if_present(proj, sym_name, std_procs[proc_key](), installed)
+
+        # Match any additional mangled std::string / basic_string symbols in loaded objects
+        hooked_set = set(installed)
+        for sym in getattr(proj.loader.main_object, "symbols", ()) or ():
+            sname = getattr(sym, "name", "") or ""
+            if not sname or sname in hooked_set or "basic_string" not in sname:
+                continue
+            proc_key = None
+            if "7compareEPKc" in sname:
+                proc_key = "compare_cstr"
+            elif "4findEPKcmm" in sname or "4findEPKcmj" in sname or "4findEPKcjj" in sname:
+                proc_key = "find_cstr_n"
+            elif "4findEPKc" in sname:
+                proc_key = "find_cstr"
+            elif "5c_strEv" in sname or "4dataEv" in sname:
+                proc_key = "c_str"
+            elif "4sizeEv" in sname or "6lengthEv" in sname:
+                proc_key = "size"
+            elif "5emptyEv" in sname:
+                proc_key = "empty"
+            elif sname.startswith("_ZSteq") and "PKc" in sname:
+                proc_key = "eq_cstr"
+            elif sname.startswith("_ZStne") and "PKc" in sname:
+                proc_key = "ne_cstr"
+            if proc_key and _hook_symbol_if_present(proj, sname, std_procs[proc_key](), installed):
+                hooked_set.add(sname)
+    except Exception:
+        pass
+    return installed
+
+
+def _load_coverage_bitmap(proj, coverage_bitmap_path: str) -> tuple:
+    """Parse coverage_bitmap_engine JSON into (covered_addrs_set, frontier_addrs_list)."""
+    covered = set()
+    frontier = []
+    if not coverage_bitmap_path or not os.path.isfile(coverage_bitmap_path):
+        return covered, frontier
+    try:
+        with open(coverage_bitmap_path, "r", encoding="utf-8") as bf:
+            bm_doc = json.load(bf)
+        if not isinstance(bm_doc, dict):
+            return covered, frontier
+        for pc_s in bm_doc.get("covered_pcs", []) or []:
+            addr_i = _rebase_target_addr(proj, pc_s)
+            if addr_i is not None:
+                covered.add(addr_i)
+        for fb_s in bm_doc.get("frontier_blocks", []) or bm_doc.get("uncovered_frontier_blocks", []) or []:
+            addr_i = _rebase_target_addr(proj, fb_s)
+            if addr_i is not None and addr_i not in covered and addr_i not in frontier:
+                frontier.append(addr_i)
+    except Exception:
+        pass
+    return covered, frontier
+
+
+def _block_contains_target(st, target_set: set) -> int | None:
+    try:
+        insn_addrs = st.block().instruction_addrs
+        for a in insn_addrs:
+            if int(a) in target_set:
+                return int(a)
+    except Exception:
+        pass
+    return None
+
+
+def _explore_cfg_guided(
+    proj,
+    initial_state,
+    target_addrs: list,
+    avoid_addrs: list,
+    cfg_distances: dict,
+    block_ranges: list,
+    observed_blocks: set,
+    deadline: float | None,
+    max_active: int = 16,
+    max_found: int = 1,
+) -> tuple:
+    """CFG-distance-guided symbolic exploration avoiding blind DFS state explosion."""
+    simgr = proj.factory.simulation_manager(initial_state)
+    target_set = {int(a) for a in (target_addrs or ()) if a is not None}
+    avoid_set = {int(a) for a in (avoid_addrs or ()) if a is not None}
+    target_blocks = {_resolve_containing_block(a, block_ranges) for a in target_set}
+    found = []
+    deferred = []
+    timed_out = False
+
+    while len(found) < max_found:
+        if deadline is not None and time.time() >= deadline:
+            timed_out = True
+            break
+
+        if not simgr.active and deferred:
+            refill_n = max(1, (max_active // 2) if max_active > 0 else len(deferred))
+            simgr.stashes["active"] = deferred[:refill_n]
+            deferred = deferred[refill_n:]
+
+        if not simgr.active:
+            break
+
+        candidates = []
+        for st in simgr.active:
+            addr_i = int(st.addr)
+            if addr_i in avoid_set:
+                continue
+            observed_blocks.add(addr_i)
+            hit_addr = addr_i if addr_i in target_set else (
+                _block_contains_target(st, target_set) if addr_i in target_blocks else None
+            )
+            if hit_addr is not None:
+                try:
+                    if st.solver.satisfiable():
+                        found.append((st, hit_addr))
+                        if len(found) >= max_found:
+                            break
+                        continue
+                except Exception:
+                    continue
+            candidates.append(st)
+
+        if len(found) >= max_found:
+            break
+
+        if not candidates:
+            simgr.stashes["active"] = []
+            continue
+
+        active, extra = prioritize_states(
+            candidates,
+            cfg_distances=cfg_distances,
+            target_addrs=target_set,
+            observed_blocks=observed_blocks,
+            max_active=max_active,
+            block_ranges=block_ranges,
+        )
+        if extra:
+            deferred.extend(extra)
+            if len(deferred) > 256:
+                deferred, _ = prioritize_states(
+                    deferred,
+                    cfg_distances=cfg_distances,
+                    target_addrs=target_set,
+                    observed_blocks=observed_blocks,
+                    max_active=256,
+                    block_ranges=block_ranges,
+                )
+
+        simgr.stashes["active"] = active
+        simgr.step()
+        simgr.stashes["unsat"] = []
+
+    return found, timed_out, simgr
 
 
 def _emit_corpus_candidate(concrete_bytes: bytes, out_dir: str, reached_addr: int, vuln_class: str = "") -> dict:
@@ -385,8 +1041,9 @@ def solve_concolic_path(
     func_name: str = "",
     out_dir: str = "",
     vuln_class: str = "",
+    coverage_bitmap_path: str = "",
 ) -> dict:
-    """Uses angr to find concrete input bytes reaching find_addr."""
+    """Uses angr with CFG-distance-guided prioritization to reach find_addr."""
     try:
         import angr
         claripy = getattr(angr, "claripy", None)
@@ -408,28 +1065,36 @@ def solve_concolic_path(
 
     start_time = time.time()
     eff_timeout = _scale_timeout(timeout)
+    max_active_states = _resolve_int_env("ARTEX_CONCOLIC_MAX_ACTIVE", 16)
     try:
+        binary_sha256 = _compute_file_sha256(binary_path)
         proj = angr.Project(binary_path, auto_load_libs=False)
-        _install_driller_simprocs(proj, angr)
+        simprocs_installed = _install_driller_simprocs(proj, angr)
+        _, _, cfg_edges, block_ranges, cfg_cache_hit = _load_or_build_cfg_data(proj, binary_path, binary_sha256)
+        observed_blocks, frontier_blocks = _load_coverage_bitmap(proj, coverage_bitmap_path)
+        cfg_targets = [find_addr] + [fb for fb in frontier_blocks if fb != find_addr]
+        cfg_distances = compute_cfg_distance_map(cfg_edges, cfg_targets, block_ranges=block_ranges)
 
         sym_input = claripy.BVS("sym_input", input_size * 8)
         state = _make_channel_state(proj, angr, sym_input, channel, func_name=func_name)
-        simgr = proj.factory.simulation_manager(state)
+        deadline = (start_time + eff_timeout) if eff_timeout > 0 else None
 
-        timed_out = False
-
-        def _stop_on_timeout(sm):
-            nonlocal timed_out
-            if eff_timeout > 0 and (time.time() - start_time) >= eff_timeout:
-                timed_out = True
-                return True
-            return bool(sm.found)
-
-        simgr.explore(find=find_addr, avoid=avoid_addrs, until=_stop_on_timeout)
+        found_pairs, timed_out, simgr = _explore_cfg_guided(
+            proj,
+            state,
+            target_addrs=[find_addr],
+            avoid_addrs=avoid_addrs,
+            cfg_distances=cfg_distances,
+            block_ranges=block_ranges,
+            observed_blocks=observed_blocks,
+            deadline=deadline,
+            max_active=max_active_states,
+            max_found=1,
+        )
         duration = round(time.time() - start_time, 2)
 
-        if simgr.found:
-            found_state = simgr.found[0]
+        if found_pairs:
+            found_state, reached_addr = found_pairs[0]
             concrete_bytes = found_state.solver.eval(sym_input, cast_to=bytes)
             payload_hex = concrete_bytes.hex()
             payload_repr = repr(concrete_bytes)
@@ -440,7 +1105,7 @@ def solve_concolic_path(
                 with open(out_p, "wb") as f:
                     f.write(concrete_bytes)
 
-            cand = _emit_corpus_candidate(concrete_bytes, out_dir, found_state.addr, vuln_class=vuln_class)
+            cand = _emit_corpus_candidate(concrete_bytes, out_dir, reached_addr, vuln_class=vuln_class)
             return {
                 "status": "success",
                 "binary": os.path.abspath(binary_path),
@@ -448,6 +1113,9 @@ def solve_concolic_path(
                 "avoid_addresses": [hex(a) for a in avoid_addrs],
                 "duration_seconds": duration,
                 "timed_out": False,
+                "cfg_guided": True,
+                "cfg_cache_hit": cfg_cache_hit,
+                "simprocs_installed": simprocs_installed,
                 "payload_length": len(concrete_bytes),
                 "payload_hex": payload_hex,
                 "payload_repr": payload_repr,
@@ -461,6 +1129,9 @@ def solve_concolic_path(
             "binary": os.path.abspath(binary_path),
             "find_address": hex(find_addr),
             "duration_seconds": duration,
+            "cfg_guided": True,
+            "cfg_cache_hit": cfg_cache_hit,
+            "simprocs_installed": simprocs_installed,
             "errored_states": len(simgr.errored),
             "message": (
                 "Concolic exploration timed out before reaching target address."
@@ -486,8 +1157,9 @@ def solve_target_sinks(
     out_dir: str = "",
     channel: str = "stdin",
     func_name: str = "",
+    coverage_bitmap_path: str = "",
 ) -> dict:
-    """Solve concrete inputs reaching taint-identified target sinks (with PIE rebasing)."""
+    """Solve concrete inputs reaching taint-identified target sinks using CFG-distance prioritization."""
     try:
         import angr
         claripy = getattr(angr, "claripy", None)
@@ -506,14 +1178,23 @@ def solve_target_sinks(
 
     start_time = time.time()
     eff_timeout = _scale_timeout(timeout)
+    max_active_states = _resolve_int_env("ARTEX_CONCOLIC_MAX_ACTIVE", 16)
     try:
+        binary_sha256 = _compute_file_sha256(binary_path)
         proj = angr.Project(binary_path, auto_load_libs=False)
-        _install_driller_simprocs(proj, angr)
+        simprocs_installed = _install_driller_simprocs(proj, angr)
         resolved_sinks, sink_addrs = _load_target_sinks(proj, target_sinks_arg=target_sinks_path)
+        _, _, cfg_edges, block_ranges, cfg_cache_hit = _load_or_build_cfg_data(proj, binary_path, binary_sha256)
+        observed_blocks, frontier_blocks = _load_coverage_bitmap(proj, coverage_bitmap_path)
     except Exception as exc:
         return {"status": "error", "message": f"Failed loading target sinks: {exc}"}
 
-    if not sink_addrs:
+    all_targets = list(sink_addrs)
+    for fb in frontier_blocks:
+        if fb not in all_targets:
+            all_targets.append(fb)
+
+    if not all_targets:
         return {
             "status": "unreachable",
             "binary": os.path.abspath(binary_path),
@@ -528,29 +1209,34 @@ def solve_target_sinks(
     first_payload_repr = ""
     any_timed_out = False
 
-    per_sink_budget = max(3.0, (eff_timeout if eff_timeout > 0 else 60.0) / max(1, min(len(sink_addrs), 6)))
-    for addr in sink_addrs:
+    per_sink_budget = max(3.0, (eff_timeout if eff_timeout > 0 else 60.0) / max(1, min(len(all_targets), 6)))
+    for addr in all_targets:
         if eff_timeout > 0 and (time.time() - start_time) >= eff_timeout:
             any_timed_out = True
             break
+        cfg_distances = compute_cfg_distance_map(cfg_edges, [addr], block_ranges=block_ranges)
         sym_input = claripy.BVS("sym_input", input_size * 8)
         state = _make_channel_state(proj, angr, sym_input, channel, func_name=func_name)
-        simgr = proj.factory.simulation_manager(state)
-        sink_start = time.time()
-        timed_out_here = False
+        sink_deadline = time.time() + per_sink_budget
+        if eff_timeout > 0:
+            sink_deadline = min(sink_deadline, start_time + eff_timeout)
 
-        def _stop(sm, ss=sink_start):
-            nonlocal timed_out_here
-            if (time.time() - ss) >= per_sink_budget or (eff_timeout > 0 and (time.time() - start_time) >= eff_timeout):
-                timed_out_here = True
-                return True
-            return bool(sm.found)
-
-        simgr.explore(find=addr, avoid=avoid_addrs, until=_stop)
-        if timed_out_here and not simgr.found:
+        found_pairs, timed_out_here, _ = _explore_cfg_guided(
+            proj,
+            state,
+            target_addrs=[addr],
+            avoid_addrs=avoid_addrs,
+            cfg_distances=cfg_distances,
+            block_ranges=block_ranges,
+            observed_blocks=observed_blocks,
+            deadline=sink_deadline,
+            max_active=max_active_states,
+            max_found=1,
+        )
+        if timed_out_here and not found_pairs:
             any_timed_out = True
-        if simgr.found:
-            found_state = simgr.found[0]
+        if found_pairs:
+            found_state, reached_addr = found_pairs[0]
             concrete_bytes = found_state.solver.eval(sym_input, cast_to=bytes)
             digest = hashlib.sha256(concrete_bytes).hexdigest()
             if digest not in seen_hashes:
@@ -564,14 +1250,18 @@ def solve_target_sinks(
                         with open(out_p, "wb") as f:
                             f.write(concrete_bytes)
                 vclass = (sink_meta_by_addr.get(addr) or {}).get("vuln_class", "")
-                corpus_candidates.append(_emit_corpus_candidate(concrete_bytes, out_dir, addr, vuln_class=vclass))
+                corpus_candidates.append(_emit_corpus_candidate(concrete_bytes, out_dir, reached_addr, vuln_class=vclass))
 
     return {
         "status": "success" if corpus_candidates else ("timeout" if any_timed_out else "unreachable"),
         "mode": "target_sinks",
         "timed_out": any_timed_out and not corpus_candidates,
         "binary": os.path.abspath(binary_path),
+        "cfg_guided": True,
+        "cfg_cache_hit": cfg_cache_hit,
+        "simprocs_installed": simprocs_installed,
         "target_sinks_resolved": resolved_sinks,
+        "frontier_blocks_count": len(frontier_blocks),
         "payload_hex": first_payload_hex,
         "payload_repr": first_payload_repr,
         "out_file": os.path.abspath(out_file) if (out_file and first_payload_hex) else None,
@@ -592,7 +1282,7 @@ def solve_driller_frontier(
     coverage_bitmap_path: str = "",
     target_sinks_path: str = "",
 ) -> dict:
-    """Driller-style concolic frontier exploration with SHA256 CFG caching and taint-sink prioritization."""
+    """Driller-style concolic frontier exploration with SHA256 CFG caching and CFG-distance prioritization."""
     try:
         import angr
         claripy = getattr(angr, "claripy", None)
@@ -625,8 +1315,10 @@ def solve_driller_frontier(
     try:
         binary_sha256 = _compute_file_sha256(binary_path)
         proj = angr.Project(binary_path, auto_load_libs=False)
-        _install_driller_simprocs(proj, angr)
-        branch_siblings, conditional_targets, cfg_cache_hit = _load_or_build_cfg_summary(proj, binary_path, binary_sha256)
+        simprocs_installed = _install_driller_simprocs(proj, angr)
+        branch_siblings, conditional_targets, cfg_edges, block_ranges, cfg_cache_hit = _load_or_build_cfg_data(
+            proj, binary_path, binary_sha256
+        )
 
         seed_files = sorted(
             f for f in os.listdir(abs_corpus)
@@ -635,7 +1327,7 @@ def solve_driller_frontier(
         if max_seeds > 0:
             seed_files = seed_files[:max_seeds]
 
-        observed_blocks = set()
+        observed_blocks, bitmap_frontier = _load_coverage_bitmap(proj, coverage_bitmap_path)
         external_frontier_blocks = []
         resolved_sinks = []
         if target_sinks_path:
@@ -643,27 +1335,9 @@ def solve_driller_frontier(
             for sa in sink_addrs:
                 if sa not in external_frontier_blocks:
                     external_frontier_blocks.append(sa)
-
-        if coverage_bitmap_path and os.path.isfile(coverage_bitmap_path):
-            try:
-                with open(coverage_bitmap_path, "r", encoding="utf-8") as bf:
-                    bm_doc = json.load(bf)
-                for pc_s in bm_doc.get("covered_pcs", []) or []:
-                    try:
-                        addr_i = _rebase_target_addr(proj, pc_s)
-                        if addr_i is not None:
-                            observed_blocks.add(addr_i)
-                    except Exception:
-                        pass
-                for fb_s in bm_doc.get("frontier_blocks", []) or bm_doc.get("uncovered_frontier_blocks", []) or []:
-                    try:
-                        addr_i = _rebase_target_addr(proj, fb_s)
-                        if addr_i is not None and addr_i not in observed_blocks and addr_i not in external_frontier_blocks:
-                            external_frontier_blocks.append(addr_i)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+        for fb_addr in bitmap_frontier:
+            if fb_addr not in observed_blocks and fb_addr not in external_frontier_blocks:
+                external_frontier_blocks.append(fb_addr)
 
         generated = []
         seen_hashes = set()
@@ -707,7 +1381,7 @@ def solve_driller_frontier(
             if not frontier_siblings:
                 continue
 
-            # 2) Preconstrained symbolic execution anchored to the concrete seed bytes.
+            # 2) Preconstrained symbolic execution anchored to the concrete seed bytes + CFG distance guidance.
             sym_len = max(len(raw), max(input_size, 64))
             padded_raw = raw.ljust(sym_len, b"\x00")[:sym_len]
             sym_input = claripy.BVS(f"driller_{idx}", sym_len * 8)
@@ -721,7 +1395,9 @@ def solve_driller_frontier(
                 used_preconstrain = False
 
             simgr = proj.factory.simulation_manager(state)
-            target_batch = set(frontier_siblings) if max_active_states == 0 else set(frontier_siblings[:max(24, max_active_states * 2)])
+            target_list = frontier_siblings if max_active_states == 0 else frontier_siblings[:max(24, max_active_states * 2)]
+            target_batch = set(target_list)
+            cfg_distances = compute_cfg_distance_map(cfg_edges, target_list, block_ranges=block_ranges)
             found_states = []
             saved_unsat = []
             seed_start = time.time()
@@ -753,16 +1429,31 @@ def solve_driller_frontier(
                         elif len(saved_unsat) < 32:
                             saved_unsat.append(ust)
                     simgr.stashes["unsat"] = []
-                    simgr.active = remaining_active if max_active_states == 0 else remaining_active[:max_active_states]
+                    ordered_active, _ = prioritize_states(
+                        remaining_active,
+                        cfg_distances=cfg_distances,
+                        target_addrs=target_batch,
+                        observed_blocks=observed_blocks,
+                        max_active=max_active_states,
+                        block_ranges=block_ranges,
+                    )
+                    simgr.active = ordered_active
 
             if not found_states:
                 sym_only = _make_channel_state(proj, angr, sym_input, channel, func_name=func_name)
-                simgr = proj.factory.simulation_manager(sym_only)
-                simgr.explore(
-                    find=list(target_batch),
-                    until=lambda sm, ss=seed_start: bool(sm.stashes.get("found")) or (time.time() - ss >= per_seed_timeout),
+                found_pairs, _, _ = _explore_cfg_guided(
+                    proj,
+                    sym_only,
+                    target_addrs=target_list,
+                    avoid_addrs=[],
+                    cfg_distances=cfg_distances,
+                    block_ranges=block_ranges,
+                    observed_blocks=observed_blocks,
+                    deadline=seed_start + per_seed_timeout,
+                    max_active=max_active_states,
+                    max_found=4,
                 )
-                found_states = list(simgr.stashes.get("found", []))
+                found_states = [st for st, _ in found_pairs]
 
             for st in found_states:
                 try:
@@ -795,7 +1486,9 @@ def solve_driller_frontier(
             "channel": channel,
             "binary": os.path.abspath(binary_path),
             "binary_sha256": binary_sha256,
+            "cfg_guided": True,
             "cfg_cache_hit": cfg_cache_hit,
+            "simprocs_installed": simprocs_installed,
             "corpus_dir": abs_corpus,
             "out_dir": abs_out,
             "seeds_scanned": len(seed_files),
@@ -864,6 +1557,7 @@ def main():
             out_dir=args.out_dir,
             channel=args.channel,
             func_name=args.func_name,
+            coverage_bitmap_path=args.coverage_bitmap,
         )
         print(json.dumps(res, indent=2))
         if res.get("error_class") == "sandbox_missing_dep":
@@ -890,6 +1584,7 @@ def main():
         channel=args.channel,
         func_name=args.func_name,
         out_dir=args.out_dir,
+        coverage_bitmap_path=args.coverage_bitmap,
     )
     print(json.dumps(res, indent=2))
     if res.get("error_class") == "sandbox_missing_dep":

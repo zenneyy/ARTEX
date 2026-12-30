@@ -96,7 +96,292 @@ def _extract_source_origin_vars(G: nx.DiGraph, src: str, source_set: set) -> set
         cex = str(assign.get("expr", ""))
         if any(src_api in cex for src_api in source_set) and assign.get("target"):
             origin_vars.add(assign["target"])
+    src_file = G.nodes[src].get("file", "")
+    s_line = int(G.nodes[src].get("start_line") or 0)
+    e_line = int(G.nodes[src].get("end_line") or 0)
+    if src_file and os.path.isfile(src_file) and s_line > 0 and e_line >= s_line:
+        try:
+            with open(src_file, "r", encoding="utf-8", errors="replace") as sf:
+                lines = sf.readlines()
+            assign_re = re.compile(
+                r"^\s*(?:(?:const|let|var|auto|static|unsigned|signed|struct)\s+)*"
+                r"(?:[A-Za-z_][A-Za-z0-9_<>\[\]]*(?:\s*\*+\s*|\s+))?"
+                r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)(?!=)\s*(.+)"
+            )
+            for ln in lines[s_line - 1:e_line]:
+                am = assign_re.match(ln)
+                if am and any(src_api in am.group(2) for src_api in source_set):
+                    origin_vars.add(am.group(1))
+        except Exception:
+            pass
     return origin_vars or {"*"}
+
+
+_IDENT_IGNORE = {
+    "if", "else", "while", "for", "switch", "return", "sizeof", "typeof",
+    "NULL", "nullptr", "true", "false", "True", "False", "None", "const",
+    "int", "char", "void", "size_t", "uint8_t", "uint32_t", "uint64_t",
+}
+
+
+def _extract_idents(expr: str) -> set[str]:
+    return {
+        tok for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr or "")
+        if tok not in _IDENT_IGNORE and not tok.isdigit()
+    }
+
+
+def _extract_sanitizer_arg_idents(stmt: str) -> set[str]:
+    """Extracts variable identifiers passed directly into sanitizer calls inside stmt."""
+    vars_found: set[str] = set()
+    for m in SANITIZERS_REGEX.finditer(stmt or ""):
+        rest = stmt[m.end():]
+        paren_pos = rest.find("(")
+        if paren_pos < 0 or paren_pos > 16:
+            continue
+        idx = m.end() + paren_pos + 1
+        depth = 1
+        buf = []
+        while idx < len(stmt) and depth > 0:
+            ch = stmt[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            buf.append(ch)
+            idx += 1
+        vars_found.update(_extract_idents("".join(buf)))
+    return vars_found
+
+
+def _is_expr_wrapped_by_sanitizer(expr: str, unsanitized_vars: set[str]) -> bool:
+    """Returns True only if expr sanitizes its arguments and leaks no unsanitized tainted vars outside."""
+    s = (expr or "").strip()
+    if not s or not SANITIZERS_REGEX.search(s):
+        return False
+    # Strip sanitizer call invocations `san_fn(...)` and verify no unsanitized vars remain exposed
+    out = []
+    i = 0
+    while i < len(s):
+        m = SANITIZERS_REGEX.search(s, i)
+        if not m:
+            out.append(s[i:])
+            break
+        out.append(s[i:m.start()])
+        j = m.end()
+        while j < len(s) and s[j].isspace():
+            j += 1
+        if j < len(s) and s[j] == "(":
+            depth = 1
+            j += 1
+            while j < len(s) and depth > 0:
+                if s[j] == "(":
+                    depth += 1
+                elif s[j] == ")":
+                    depth -= 1
+                j += 1
+            i = j
+        else:
+            out.append(m.group(0))
+            i = m.end()
+    outside = "".join(out)
+    outside_ids = _extract_idents(outside)
+    if "*" in unsanitized_vars:
+        # If there are extra exposed variables outside the sanitizer call, taint may still leak
+        return len(outside_ids) == 0
+    return not bool(outside_ids.intersection(unsanitized_vars))
+
+
+def _is_early_exit_body(lines_slice: list[str]) -> bool:
+    joined = " ".join(ln.strip() for ln in lines_slice)
+    return bool(re.search(r"\b(return|exit|_exit|abort|throw|goto)\b", joined))
+
+
+def _analyze_caller_dominating_sanitizers(
+    caller_node: dict,
+    hop_line: int,
+    initial_tainted: set[str],
+    initial_sanitized: set[str],
+    source_set: set[str],
+) -> tuple[set[str], set[str]]:
+    """
+    Performs variable- and dominator-aware def-use & sanitizer analysis inside caller up to hop_line.
+    Sanitizing an unrelated variable or sanitizing inside a non-dominating branch does NOT
+    suppress real tainted flows on another variable.
+    """
+    tainted = set(initial_tainted)
+    sanitized = set(initial_sanitized)
+
+    caller_file = caller_node.get("file", "")
+    start_line = int(caller_node.get("start_line") or 0)
+    end_line = int(caller_node.get("end_line") or 0)
+
+    assign_re = re.compile(
+        r"^\s*(?:(?:const|let|var|auto|static|unsigned|signed|struct)\s+)*"
+        r"(?:[A-Za-z_][A-Za-z0-9_<>\[\]]*(?:\s*\*+\s*|\s+))?"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)(?!=)\s*(.+?);?\s*$"
+    )
+    if_re = re.compile(r"^\s*(?:else\s+)?if\s*\((.+)\)")
+
+    # Prefer full source-line dominator analysis when file is present on disk
+    if caller_file and caller_file != "external" and os.path.isfile(caller_file) and start_line > 0 and hop_line >= start_line:
+        try:
+            with open(caller_file, "r", encoding="utf-8", errors="replace") as f:
+                all_lines = f.readlines()
+            upper = min(len(all_lines), end_line if end_line >= hop_line else hop_line)
+            func_lines = all_lines[start_line - 1:upper]
+            is_python = caller_file.lower().endswith(".py")
+
+            # Precompute which lines dominate hop_line using scope nesting:
+            # A statement at L dominates hop_line iff L < hop_line and every block opened at/before L
+            # either also encloses hop_line OR is a dominating early-exit guard.
+            dominating_lines: set[int] = set()
+            guard_sanitized_vars: dict[int, set[str]] = {}
+
+            if is_python:
+                base_ind = len(func_lines[0]) - len(func_lines[0].lstrip(" \t")) if func_lines else 0
+                hop_rel = hop_line - start_line
+                # Track indent levels active at hop_line
+                active_indents = [base_ind]
+                # Walk backward or compute block spans [b_start, b_end]
+                block_spans = []
+                stack = []  # [(rel_idx, indent, header_line)]
+                for r_idx, raw_ln in enumerate(func_lines):
+                    st = raw_ln.strip()
+                    if not st or st.startswith("#"):
+                        continue
+                    ind = len(raw_ln) - len(raw_ln.lstrip(" \t"))
+                    while stack and ind <= stack[-1][1]:
+                        b_s, b_ind, hdr = stack.pop()
+                        block_spans.append((b_s, r_idx - 1, b_ind, hdr))
+                    if st.endswith(":") and re.match(r"^(?:if|elif|else|with|try|for|while)\b", st):
+                        stack.append((r_idx, ind, st))
+                while stack:
+                    b_s, b_ind, hdr = stack.pop()
+                    block_spans.append((b_s, len(func_lines) - 1, b_ind, hdr))
+
+                for r_idx in range(0, min(len(func_lines), hop_rel)):
+                    ln_num = start_line + r_idx
+                    # Check if r_idx is inside a block that already closed before hop_rel
+                    enclosing_closed = [
+                        (bs, be, hdr) for (bs, be, _bi, hdr) in block_spans
+                        if bs <= r_idx <= be and be < hop_rel
+                    ]
+                    if not enclosing_closed:
+                        dominating_lines.add(ln_num)
+                for bs, be, _bi, hdr in block_spans:
+                    if bs < hop_rel <= be and SANITIZERS_REGEX.search(hdr) and not hdr.lstrip().startswith(("if not ", "elif not ")):
+                        guard_sanitized_vars[start_line + bs] = _extract_sanitizer_arg_idents(hdr)
+                    elif bs <= be < hop_rel and SANITIZERS_REGEX.search(hdr) and ("not " in hdr):
+                        if _is_early_exit_body(func_lines[bs + 1:be + 1]):
+                            guard_sanitized_vars[start_line + be] = _extract_sanitizer_arg_idents(hdr)
+            else:
+                # C/C++/Java/Go/JS/Rust brace-based block span calculation
+                hop_rel = hop_line - start_line
+                block_spans = []
+                brace_stack = []  # [(open_rel_idx, header_text)]
+                for r_idx, raw_ln in enumerate(func_lines):
+                    clean_ln = re.sub(r'//.*?$|/\*.*?\*/|\'(?:\\.|[^\\\'])*\'|"(?:\\.|[^\\"])*"', "", raw_ln)
+                    for ch in clean_ln:
+                        if ch == "{":
+                            brace_stack.append((r_idx, raw_ln.strip()))
+                        elif ch == "}":
+                            if brace_stack:
+                                o_idx, hdr = brace_stack.pop()
+                                block_spans.append((o_idx, r_idx, hdr))
+                while brace_stack:
+                    o_idx, hdr = brace_stack.pop()
+                    block_spans.append((o_idx, len(func_lines) - 1, hdr))
+
+                # Function-body outer brace is typically block_spans containing (0..end)
+                outer_open = min((bs for (bs, be, _h) in block_spans if bs <= 2 and be >= hop_rel), default=0)
+                for r_idx in range(0, min(len(func_lines), hop_rel)):
+                    ln_num = start_line + r_idx
+                    closed_before_hop = [
+                        (bs, be, hdr) for (bs, be, hdr) in block_spans
+                        if bs > outer_open and bs <= r_idx <= be and be < hop_rel
+                    ]
+                    if not closed_before_hop:
+                        dominating_lines.add(ln_num)
+
+                # Positive enclosing `if (is_safe(x)) { ... }` or early-exit `if (!is_safe(x)) { return; }`
+                for bs, be, hdr in block_spans:
+                    if bs <= outer_open:
+                        continue
+                    im = if_re.match(hdr)
+                    if not im:
+                        continue
+                    cond = im.group(1)
+                    if not SANITIZERS_REGEX.search(cond):
+                        continue
+                    negated = cond.lstrip().startswith("!") or "== 0" in cond or "== false" in cond.lower()
+                    if not negated and bs < hop_rel <= be:
+                        guard_sanitized_vars[start_line + bs] = _extract_sanitizer_arg_idents(cond)
+                    elif negated and be < hop_rel:
+                        if _is_early_exit_body(func_lines[bs:be + 1]):
+                            guard_sanitized_vars[start_line + be] = _extract_sanitizer_arg_idents(cond)
+                # Also handle single-line `if (!is_safe(x)) return;` without braces
+                for r_idx in range(0, min(len(func_lines), hop_rel)):
+                    st = func_lines[r_idx].strip()
+                    if re.match(r"^\s*if\s*\([^)]*!\s*[^)]*\)\s*(return|exit|abort|goto|throw)\b", st) and SANITIZERS_REGEX.search(st):
+                        guard_sanitized_vars[start_line + r_idx] = _extract_sanitizer_arg_idents(st)
+
+            for r_idx in range(0, min(len(func_lines), hop_rel)):
+                ln_num = start_line + r_idx
+                if ln_num in guard_sanitized_vars:
+                    for gv in guard_sanitized_vars[ln_num]:
+                        tainted.discard(gv)
+                        sanitized.add(gv)
+                if ln_num not in dominating_lines:
+                    continue
+                raw_ln = func_lines[r_idx].strip()
+                if not raw_ln or raw_ln.startswith(("//", "#", "/*", "*")):
+                    continue
+                am = assign_re.match(raw_ln)
+                if am:
+                    lhs, rhs = am.group(1).strip(), am.group(2).strip()
+                    if SANITIZERS_REGEX.search(rhs) and _is_expr_wrapped_by_sanitizer(rhs, tainted):
+                        tainted.discard(lhs)
+                        sanitized.add(lhs)
+                        continue
+                    rhs_ids = _extract_idents(rhs)
+                    if any(src_api in rhs for src_api in source_set) or (
+                        "*" in tainted and rhs_ids
+                    ) or rhs_ids.intersection(tainted):
+                        tainted.add(lhs)
+                        sanitized.discard(lhs)
+                    elif not rhs_ids.intersection(tainted):
+                        tainted.discard(lhs)
+                elif SANITIZERS_REGEX.search(raw_ln) and not re.match(r"^\s*(?:else\s+)?if\b", raw_ln):
+                    # Standalone sanitizer call e.g. bounds_check(len);
+                    for sv in _extract_sanitizer_arg_idents(raw_ln):
+                        tainted.discard(sv)
+                        sanitized.add(sv)
+            return tainted, sanitized
+        except Exception:
+            pass
+
+    # Fallback: metadata-only def-use & sanitizer tracking from AST assignments
+    assigns = sorted(caller_node.get("assignments", []) or [], key=lambda a: int(a.get("line") or 0))
+    for assign in assigns:
+        aline = int(assign.get("line") or 0)
+        if hop_line > 0 and aline > hop_line:
+            continue
+        tgt = str(assign.get("target") or "").strip()
+        expr_s = str(assign.get("expr") or "")
+        if not tgt:
+            continue
+        if SANITIZERS_REGEX.search(expr_s) and _is_expr_wrapped_by_sanitizer(expr_s, tainted):
+            tainted.discard(tgt)
+            sanitized.add(tgt)
+        elif any(src_api in expr_s for src_api in source_set) or (
+            "*" not in tainted and any(re.search(r"\b" + re.escape(tv) + r"\b", expr_s) for tv in tainted)
+        ):
+            tainted.add(tgt)
+            sanitized.discard(tgt)
+    return tainted, sanitized
 
 
 def trace_interprocedural_paths(G: nx.DiGraph, sink_class_filter: str = "") -> list:
@@ -138,10 +423,11 @@ def trace_interprocedural_paths(G: nx.DiGraph, sink_class_filter: str = "") -> l
                     continue
                 seen_chains.add(chain_key)
 
-                # Trace detailed hop information + parameter-index / return-value taint bindings
+                # Trace detailed hop information + variable- & dominator-aware sanitizer validation
                 call_trace = []
-                is_sanitized = False
                 caller_tainted_params = _extract_source_origin_vars(G, src, source_set)
+                caller_sanitized_params: set[str] = set()
+                path_sanitized = False
                 taint_broken = False
 
                 for i in range(len(path) - 1):
@@ -150,61 +436,82 @@ def trace_interprocedural_paths(G: nx.DiGraph, sink_class_filter: str = "") -> l
                     edge_data = G.get_edge_data(caller, callee, default={})
                     caller_node = G.nodes[caller] if caller in G.nodes else {}
 
-                    # Forward intra-procedural def-use & return-value taint propagation inside caller
-                    if "*" not in caller_tainted_params:
-                        expanded_taint = set(caller_tainted_params)
-                        for assign in caller_node.get("assignments", []):
-                            expr_s = str(assign.get("expr", ""))
-                            if any(re.search(r"\b" + re.escape(tv) + r"\b", expr_s) for tv in expanded_taint):
-                                if assign.get("target"):
-                                    expanded_taint.add(assign["target"])
-                        short_callee = callee.split("::")[-1]
-                        for c_item in caller_node.get("assignments", []):
-                            cex = str(c_item.get("expr", ""))
-                            if (f"{callee}(" in cex or f"{short_callee}(" in cex) and c_item.get("target"):
-                                expanded_taint.add(c_item["target"])
-                        caller_tainted_params = expanded_taint
-
                     hop_file = edge_data.get("file", "")
-                    hop_line = edge_data.get("line", 0)
+                    hop_line = int(edge_data.get("line") or 0)
                     hop_args = edge_data.get("args", [])
                     raw_call = edge_data.get("raw_call", "")
 
-                    # Only mark sanitized if a sanitizer acts on a tainted variable (not unrelated helper args)
-                    if raw_call and SANITIZERS_REGEX.search(raw_call):
-                        if "*" in caller_tainted_params or any(
-                            re.search(r"\b" + re.escape(tv) + r"\b", raw_call)
-                            for tv in caller_tainted_params
-                        ):
-                            is_sanitized = True
+                    # Variable- and dominator-aware intra-procedural def-use & sanitizer validation
+                    caller_tainted_params, caller_sanitized_params = _analyze_caller_dominating_sanitizers(
+                        caller_node,
+                        hop_line,
+                        caller_tainted_params,
+                        caller_sanitized_params,
+                        source_set,
+                    )
 
                     # Reject constant-only calls (e.g. helper("const_literal")) from carrying taint forward
                     if hop_args and all(_is_constant_arg_expr(a) for a in hop_args):
                         taint_broken = True
                         break
 
-                    # Map tainted arguments at caller into callee's formal parameter names by index
+                    # Map tainted vs sanitized arguments at caller into callee's formal parameter names by index
                     callee_params = G.nodes[callee].get("parameters", []) if callee in G.nodes else []
                     bound_params = []
+                    bound_sanitized_params = []
                     any_tainted_arg = False
+                    any_sanitized_arg = False
+
                     for arg_idx, arg_expr in enumerate(hop_args):
                         if _is_constant_arg_expr(arg_expr):
                             continue
-                        tainted_hit = ("*" in caller_tainted_params) or any(
-                            re.search(r"\b" + re.escape(tv) + r"\b", str(arg_expr))
-                            for tv in caller_tainted_params
-                        )
+                        arg_s = str(arg_expr)
+                        arg_ids = _extract_idents(arg_s)
+                        if _is_expr_wrapped_by_sanitizer(arg_s, caller_tainted_params):
+                            any_sanitized_arg = True
+                            if arg_idx < len(callee_params) and callee_params[arg_idx].get("name"):
+                                bound_sanitized_params.append(callee_params[arg_idx]["name"])
+                            continue
+
+                        tainted_hit = False
+                        if "*" in caller_tainted_params:
+                            # If '*' is active, exclude args that ONLY reference sanitized vars
+                            if not arg_ids or not arg_ids.issubset(caller_sanitized_params):
+                                tainted_hit = True
+                        else:
+                            tainted_hit = bool(arg_ids.intersection(caller_tainted_params))
+
                         if tainted_hit:
                             any_tainted_arg = True
                             if arg_idx < len(callee_params):
                                 cname = callee_params[arg_idx].get("name", "")
                                 if cname:
                                     bound_params.append(cname)
-                    if hop_args and not any_tainted_arg and "*" not in caller_tainted_params:
-                        taint_broken = True
-                        break
-                    if bound_params:
+                        elif arg_ids.intersection(caller_sanitized_params):
+                            any_sanitized_arg = True
+                            if arg_idx < len(callee_params):
+                                cname = callee_params[arg_idx].get("name", "")
+                                if cname:
+                                    bound_sanitized_params.append(cname)
+
+                    if hop_args:
+                        if not any_tainted_arg and any_sanitized_arg:
+                            # Every tainted value flowing through this call was sanitized
+                            path_sanitized = True
+                        elif not any_tainted_arg and "*" not in caller_tainted_params:
+                            taint_broken = True
+                            break
+                        elif any_tainted_arg:
+                            # At least one unsanitized tainted argument flows forward
+                            path_sanitized = False
+                    else:
+                        # No explicit args captured; check if caller still has any unsanitized tainted vars
+                        if not caller_tainted_params and caller_sanitized_params:
+                            path_sanitized = True
+
+                    if bound_params or bound_sanitized_params:
                         caller_tainted_params = set(bound_params)
+                        caller_sanitized_params = set(bound_sanitized_params)
 
                     call_trace.append({
                         "caller": caller,
@@ -213,11 +520,14 @@ def trace_interprocedural_paths(G: nx.DiGraph, sink_class_filter: str = "") -> l
                         "line": hop_line,
                         "args": hop_args,
                         "bound_params": bound_params,
+                        "bound_sanitized_params": bound_sanitized_params,
                         "raw_call": raw_call
                     })
 
                 if taint_broken or not call_trace:
                     continue
+
+                is_sanitized = path_sanitized
 
                 # Calculate confidence score
                 score = 80
@@ -247,6 +557,10 @@ def trace_interprocedural_paths(G: nx.DiGraph, sink_class_filter: str = "") -> l
                     "call_chain": path,
                     "call_trace": call_trace,
                     "is_sanitized": is_sanitized,
+                    "sanitization_details": {
+                        "sanitized_vars": sorted(caller_sanitized_params),
+                        "unsanitized_vars": sorted(caller_tainted_params),
+                    },
                     "exploitability_score": score
                 })
 

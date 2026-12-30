@@ -23,6 +23,50 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+_TS_PARSERS: Dict[str, Any] = {}
+_TS_INITIALIZED = False
+
+
+def _get_ts_parser(lang: str) -> Optional[Any]:
+    """Lazily initializes optional Tree-Sitter parser for lang, returning None if grammar is unavailable."""
+    global _TS_INITIALIZED
+    if not _TS_INITIALIZED:
+        _TS_INITIALIZED = True
+        try:
+            import tree_sitter
+            try:
+                import tree_sitter_languages
+                for l in ("c", "cpp", "go", "python", "java", "javascript", "typescript", "php", "rust", "csharp", "ruby"):
+                    try:
+                        _TS_PARSERS[l] = tree_sitter_languages.get_parser(l)
+                    except Exception:
+                        pass
+            except ImportError:
+                for l, mod_name, fn_name in (
+                    ("c", "tree_sitter_c", "language"),
+                    ("cpp", "tree_sitter_cpp", "language"),
+                    ("go", "tree_sitter_go", "language"),
+                    ("python", "tree_sitter_python", "language"),
+                    ("java", "tree_sitter_java", "language"),
+                    ("javascript", "tree_sitter_javascript", "language"),
+                    ("typescript", "tree_sitter_typescript", "language_typescript"),
+                    ("php", "tree_sitter_php", "language_php"),
+                    ("rust", "tree_sitter_rust", "language"),
+                    ("csharp", "tree_sitter_c_sharp", "language"),
+                    ("ruby", "tree_sitter_ruby", "language"),
+                ):
+                    try:
+                        mod = __import__(mod_name)
+                        lfn = getattr(mod, fn_name, None) or getattr(mod, "language", None)
+                        if lfn is None:
+                            continue
+                        _TS_PARSERS[l] = tree_sitter.Parser(tree_sitter.Language(lfn()))
+                    except Exception:
+                        pass
+        except ImportError:
+            pass
+    return _TS_PARSERS.get((lang or "").lower())
+
 
 _GUARD_PATTERNS = [
     re.compile(r"\b(if|unless|guard)\b.*?(isadmin|is_admin|admin|user|session|account|login|principal|auth|authorized|authenticated|role|permission|perm|owner|csrf|nonce|token|verify|validate|sanitize|escape|allowlist|whitelist|check_scope|realpath|clean|len\s*\(|<=|>=|<|>|!=|==)", re.I),
@@ -225,15 +269,20 @@ def parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
                 "removed": [],
                 "added": [],
                 "context": [],
+                "pre_lines": [],
+                "post_lines": [],
             }
             continue
         if cur_hunk is None:
             continue
         if raw.startswith("-") and not raw.startswith("---"):
-            cur_hunk["removed"].append(raw[1:])
+            line = raw[1:]
+            cur_hunk["removed"].append(line)
+            cur_hunk["pre_lines"].append(line)
         elif raw.startswith("+") and not raw.startswith("+++"):
             line = raw[1:]
             cur_hunk["added"].append(line)
+            cur_hunk["post_lines"].append(line)
             if not cur_hunk["symbol"]:
                 fm = _FUNC_RE.search(line)
                 if fm:
@@ -241,6 +290,8 @@ def parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
         else:
             line = raw[1:] if raw.startswith(" ") else raw
             cur_hunk["context"].append(line)
+            cur_hunk["pre_lines"].append(line)
+            cur_hunk["post_lines"].append(line)
             if not cur_hunk["symbol"]:
                 fm = _FUNC_RE.search(line)
                 if fm:
@@ -327,10 +378,155 @@ def _make_drafts(finding: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any
     return draft_a, draft_b
 
 
-def _sink_expr_is_sanitized(sink_expr: str, added_lines: List[str]) -> bool:
+_TS_FUNC_NODE_TYPES = {
+    "function_definition", "function_declaration", "method_declaration",
+    "method_definition", "function_item", "arrow_function",
+}
+_TS_COND_NODE_TYPES = {
+    "if_statement", "if_expression", "elif_clause", "unless_statement",
+    "guard_statement", "conditional_expression", "switch_statement",
+}
+_TS_CALL_NODE_TYPES = {
+    "call_expression", "call", "new_expression", "method_invocation",
+}
+_TS_ASSIGN_NODE_TYPES = {
+    "assignment_expression", "assignment", "variable_declarator",
+    "init_declarator", "short_var_declaration",
+}
+_TS_COMMENT_NODE_TYPES = {"comment", "line_comment", "block_comment"}
+
+
+def _node_text(node: Any, src_bytes: bytes) -> str:
+    return src_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
+
+
+def _ast_count_conjuncts(node: Any, src_bytes: bytes) -> int:
+    count = 0
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if cur.type in _TS_COMMENT_NODE_TYPES:
+            continue
+        if cur.type in ("binary_expression", "logical_expression", "boolean_operator"):
+            op_text = ""
+            for ch in cur.children:
+                if not ch.is_named:
+                    tok = _node_text(ch, src_bytes).strip().lower()
+                    if tok in ("&&", "||", "and", "or"):
+                        op_text = tok
+                        break
+            if op_text:
+                count += 1
+        stack.extend(cur.children)
+    return count
+
+
+def _extract_ts_ast_features(code_text: str, lang: str) -> Optional[Dict[str, Any]]:
+    parser = _get_ts_parser(lang)
+    if parser is None or not code_text.strip():
+        return None
+    src_bytes = code_text.encode("utf-8", errors="replace")
+    try:
+        tree = parser.parse(src_bytes)
+    except Exception:
+        return None
+
+    guards: List[str] = []
+    guard_conjuncts: List[int] = []
+    sinks: List[Tuple[str, str]] = []
+    routes: List[str] = []
+    symbols: List[str] = []
+    sanitized_vars: set = set()
+    ast_sigs: List[str] = []
+
+    def walk(node: Any):
+        if node.type in _TS_COMMENT_NODE_TYPES:
+            return
+        txt = _node_text(node, src_bytes).strip()
+
+        if node.type in _TS_FUNC_NODE_TYPES:
+            name_node = node.child_by_field_name("name") or node.child_by_field_name("declarator")
+            if name_node is not None:
+                nt = _node_text(name_node, src_bytes)
+                fm = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", nt.lstrip("*& "))
+                if fm and fm.group(1) not in symbols:
+                    symbols.append(fm.group(1))
+
+        if node.type in _TS_COND_NODE_TYPES:
+            cond_node = node.child_by_field_name("condition") or node
+            header_line = txt.splitlines()[0].strip() if txt else ""
+            if any(gp.search(txt) for gp in _GUARD_PATTERNS):
+                guards.append(_truncate_text(header_line, 220))
+                guard_conjuncts.append(_ast_count_conjuncts(cond_node, src_bytes))
+            ast_sigs.append(f"COND:{alpha_normalize_code(_truncate_text(header_line, 120), lang)}")
+
+        elif node.type == "decorated_definition" or node.type == "decorator":
+            first_ln = txt.splitlines()[0].strip() if txt else ""
+            if any(gp.search(first_ln) for gp in _GUARD_PATTERNS):
+                guards.append(_truncate_text(first_ln, 220))
+                guard_conjuncts.append(0)
+            for rm in _ROUTE_RE.finditer(first_ln):
+                rt = rm.group(1) or rm.group(2)
+                if rt and rt not in routes:
+                    routes.append(rt)
+
+        if node.type in _TS_ASSIGN_NODE_TYPES:
+            lhs = node.child_by_field_name("left") or node.child_by_field_name("name") or node.child_by_field_name("declarator")
+            rhs = node.child_by_field_name("right") or node.child_by_field_name("value")
+            if lhs is not None and rhs is not None:
+                rhs_txt = _node_text(rhs, src_bytes)
+                if _SANITIZER_HINT.search(rhs_txt):
+                    lhs_m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)$", _node_text(lhs, src_bytes).strip())
+                    if lhs_m:
+                        sanitized_vars.add(lhs_m.group(1))
+            if any(sp.search(txt) for _, sp in _SINK_PATTERNS):
+                for cls, sp in _SINK_PATTERNS:
+                    if sp.search(txt):
+                        sinks.append((cls, _truncate_text(re.sub(r"\s+", " ", txt), 220)))
+                        ast_sigs.append(f"SINK:{cls}:{alpha_normalize_code(txt, lang)}")
+
+        if node.type in _TS_CALL_NODE_TYPES:
+            flat_txt = re.sub(r"\s+", " ", txt)
+            for cls, sp in _SINK_PATTERNS:
+                if sp.search(flat_txt):
+                    sinks.append((cls, _truncate_text(flat_txt, 220)))
+                    ast_sigs.append(f"CALL:{cls}:{alpha_normalize_code(flat_txt, lang)}")
+            for rm in _ROUTE_RE.finditer(flat_txt):
+                rt = rm.group(1) or rm.group(2)
+                if rt and rt not in routes:
+                    routes.append(rt)
+            if any(gp.search(flat_txt) for gp in _GUARD_PATTERNS) and len(flat_txt) <= 180:
+                ast_sigs.append(f"GUARDCALL:{alpha_normalize_code(flat_txt, lang)}")
+
+        for ch in node.children:
+            walk(ch)
+
+    walk(tree.root_node)
+
+    # Deduplicate sinks while preserving order
+    dedup_sinks: List[Tuple[str, str]] = []
+    seen_s: set = set()
+    for cls, expr in sinks:
+        key = (cls, alpha_normalize_code(expr, lang))
+        if key not in seen_s:
+            seen_s.add(key)
+            dedup_sinks.append((cls, expr))
+
+    return {
+        "guards": list(dict.fromkeys(guards)),
+        "guard_conjuncts": guard_conjuncts,
+        "sinks": dedup_sinks,
+        "routes": routes,
+        "symbols": symbols,
+        "sanitized_vars": sanitized_vars,
+        "ast_sigs": list(dict.fromkeys(ast_sigs)),
+    }
+
+
+def _sink_expr_is_sanitized(sink_expr: str, added_lines: List[str], ast_sanitized_vars: Optional[set] = None) -> bool:
     if _SANITIZER_HINT.search(sink_expr or ""):
         return True
-    assigned_sanitized: set = set()
+    assigned_sanitized: set = set(ast_sanitized_vars or set())
     for ln in added_lines:
         if _SANITIZER_HINT.search(ln):
             m_asg = re.match(r"\s*(?:const|let|var)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::?=)\s*", ln)
@@ -343,9 +539,64 @@ def _sink_expr_is_sanitized(sink_expr: str, added_lines: List[str]) -> bool:
 
 
 def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_dir: Optional[str] = None) -> List[Dict[str, Any]]:
-    rem_guards, rem_sinks, rem_routes = extract_guards_and_sinks(h["removed"])
-    add_guards, add_sinks, add_routes = extract_guards_and_sinks(h["added"])
-    ctx_guards, ctx_sinks, ctx_routes = extract_guards_and_sinks(h["context"])
+    lang = h.get("language") or detect_language(h.get("file", ""))
+    pre_text = "\n".join(h.get("pre_lines") or (h["context"] + h["removed"]))
+    post_text = "\n".join(h.get("post_lines") or (h["context"] + h["added"]))
+
+    pre_ast = _extract_ts_ast_features(pre_text, lang)
+    post_ast = _extract_ts_ast_features(post_text, lang)
+    ctx_ast = _extract_ts_ast_features("\n".join(h.get("context") or []), lang)
+
+    analysis_mode = "regex_fallback"
+    ast_node_delta: Dict[str, Any] = {}
+    ast_sanitized_vars: set = set()
+
+    if pre_ast is not None and post_ast is not None:
+        analysis_mode = "tree_sitter"
+        pre_sigs = set(pre_ast["ast_sigs"])
+        post_sigs = set(post_ast["ast_sigs"])
+        added_sigs = sorted(post_sigs - pre_sigs)
+        removed_sigs = sorted(pre_sigs - post_sigs)
+        ast_node_delta = {
+            "added_ast_nodes": _slice_cap(added_sigs, 12),
+            "removed_ast_nodes": _slice_cap(removed_sigs, 12),
+        }
+        ast_sanitized_vars = set(post_ast["sanitized_vars"])
+
+        ctx_guard_set = set((ctx_ast or {}).get("guards") or [])
+        rem_guards = [g for g in pre_ast["guards"] if g not in set(post_ast["guards"]) and g not in ctx_guard_set]
+        add_guards = [g for g in post_ast["guards"] if g not in set(pre_ast["guards"]) and g not in ctx_guard_set]
+        # Supplement with line-level guards if AST missed non-standard framework decorators/throws
+        rx_rem_g, rx_rem_s, rx_rem_r = extract_guards_and_sinks(h["removed"])
+        rx_add_g, rx_add_s, rx_add_r = extract_guards_and_sinks(h["added"])
+        if not rem_guards and rx_rem_g:
+            rem_guards = rx_rem_g
+        if not add_guards and rx_add_g:
+            add_guards = rx_add_g
+
+        pre_sink_norms = {alpha_normalize_code(s, lang) for _, s in pre_ast["sinks"]}
+        ctx_sink_norms = {alpha_normalize_code(s, lang) for _, s in ((ctx_ast or {}).get("sinks") or [])}
+        rem_sinks = [(c, s) for c, s in pre_ast["sinks"] if alpha_normalize_code(s, lang) not in ctx_sink_norms]
+        add_sinks = [(c, s) for c, s in post_ast["sinks"] if alpha_normalize_code(s, lang) not in ctx_sink_norms]
+        ctx_sinks = (ctx_ast or {}).get("sinks") or []
+
+        rem_routes = pre_ast["routes"] or rx_rem_r
+        add_routes = post_ast["routes"] or rx_add_r
+        ctx_routes = (ctx_ast or {}).get("routes") or []
+        if not h.get("symbol"):
+            syms = post_ast["symbols"] or pre_ast["symbols"]
+            if syms:
+                h["symbol"] = syms[0]
+
+        rem_conj = sum(pre_ast["guard_conjuncts"]) if pre_ast["guard_conjuncts"] else sum(_count_conjuncts(g) for g in rem_guards)
+        add_conj = sum(post_ast["guard_conjuncts"]) if post_ast["guard_conjuncts"] else sum(_count_conjuncts(g) for g in add_guards)
+    else:
+        rem_guards, rem_sinks, rem_routes = extract_guards_and_sinks(h["removed"])
+        add_guards, add_sinks, add_routes = extract_guards_and_sinks(h["added"])
+        ctx_guards, ctx_sinks, ctx_routes = extract_guards_and_sinks(h["context"])
+        rem_conj = sum(_count_conjuncts(g) for g in rem_guards)
+        add_conj = sum(_count_conjuncts(g) for g in add_guards)
+
     all_routes = list(dict.fromkeys(add_routes + rem_routes + ctx_routes))
     route = all_routes[0] if all_routes else ""
     sink_cls = (add_sinks[0][0] if add_sinks else (rem_sinks[0][0] if rem_sinks else (ctx_sinks[0][0] if ctx_sinks else "AUTHZ")))
@@ -359,46 +610,52 @@ def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_
     findings: List[Dict[str, Any]] = []
 
     if rem_guards and add_guards:
-        rem_conj = sum(_count_conjuncts(g) for g in rem_guards)
-        add_conj = sum(_count_conjuncts(g) for g in add_guards)
         rem_strict = any(k in "\n".join(rem_guards).lower() for k in ("isadmin", "is_admin", "current_user_can", "preauthorize", "===", "allowlist"))
         add_strict = any(k in "\n".join(add_guards).lower() for k in ("isadmin", "is_admin", "current_user_can", "preauthorize", "===", "allowlist"))
         if (rem_conj > add_conj) or (rem_strict and not add_strict) or (len(rem_guards) > len(add_guards)):
+            delta_payload: Dict[str, Any] = {
+                "analysis_mode": analysis_mode,
+                "removed_guards": _slice_cap(rem_guards, 6),
+                "added_guards": _slice_cap(add_guards, 6),
+                "normalized_removed": alpha_normalize_code(rem_guards[0], lang),
+                "normalized_added": alpha_normalize_code(add_guards[0], lang),
+                "inversion_hint": _invert_guard_hint(add_guards[0]),
+            }
+            if ast_node_delta:
+                delta_payload["ast_node_delta"] = ast_node_delta
             f = {
                 "finding_kind": "weakened_check",
                 "domain_kind": domain_kind,
-                "language": h["language"],
+                "language": lang,
                 "file_path": h["file"],
                 "symbol_name": h["symbol"],
                 "route_or_entrypoint": route,
                 "sink_class": sink_cls,
-                "confidence": 0.86,
-                "ast_delta_json": {
-                    "removed_guards": _slice_cap(rem_guards, 6),
-                    "added_guards": _slice_cap(add_guards, 6),
-                    "normalized_removed": alpha_normalize_code(rem_guards[0], h["language"]),
-                    "normalized_added": alpha_normalize_code(add_guards[0], h["language"]),
-                    "inversion_hint": _invert_guard_hint(add_guards[0]),
-                },
+                "confidence": 0.90 if analysis_mode == "tree_sitter" else 0.86,
+                "ast_delta_json": delta_payload,
                 "call_chain_json": chain,
             }
             f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
             findings.append(f)
 
     if rem_guards and not add_guards:
+        delta_payload = {
+            "analysis_mode": analysis_mode,
+            "removed_guards": _slice_cap(rem_guards, 6),
+            "inversion_hint": "guard_removed_in_patch",
+        }
+        if ast_node_delta:
+            delta_payload["ast_node_delta"] = ast_node_delta
         f = {
             "finding_kind": "removed_guard",
             "domain_kind": domain_kind,
-            "language": h["language"],
+            "language": lang,
             "file_path": h["file"],
             "symbol_name": h["symbol"],
             "route_or_entrypoint": route,
             "sink_class": sink_cls,
-            "confidence": 0.88,
-            "ast_delta_json": {
-                "removed_guards": _slice_cap(rem_guards, 6),
-                "inversion_hint": "guard_removed_in_patch",
-            },
+            "confidence": 0.91 if analysis_mode == "tree_sitter" else 0.88,
+            "ast_delta_json": delta_payload,
             "call_chain_json": chain,
         }
         f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
@@ -406,47 +663,55 @@ def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_
 
     if add_guards and not (rem_guards and len(rem_guards) > len(add_guards)):
         inv = _invert_guard_hint(add_guards[0])
+        delta_payload = {
+            "analysis_mode": analysis_mode,
+            "added_guards": _slice_cap(add_guards, 6),
+            "normalized_added": alpha_normalize_code(add_guards[0], lang),
+            "inversion_hint": inv,
+        }
+        if ast_node_delta:
+            delta_payload["ast_node_delta"] = ast_node_delta
         f = {
             "finding_kind": "added_guard",
             "domain_kind": domain_kind,
-            "language": h["language"],
+            "language": lang,
             "file_path": h["file"],
             "symbol_name": h["symbol"],
             "route_or_entrypoint": route,
             "sink_class": sink_cls,
-            "confidence": 0.82,
-            "ast_delta_json": {
-                "added_guards": _slice_cap(add_guards, 6),
-                "normalized_added": alpha_normalize_code(add_guards[0], h["language"]),
-                "inversion_hint": inv,
-            },
+            "confidence": 0.86 if analysis_mode == "tree_sitter" else 0.82,
+            "ast_delta_json": delta_payload,
             "call_chain_json": chain,
         }
         f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
         findings.append(f)
 
-    rem_sink_sigs = {alpha_normalize_code(s, h["language"]) for _, s in rem_sinks}
+    rem_sink_sigs = {alpha_normalize_code(s, lang) for _, s in rem_sinks}
     new_sinks = [
         (cls, expr)
         for cls, expr in add_sinks
-        if alpha_normalize_code(expr, h["language"]) not in rem_sink_sigs
-        and not _sink_expr_is_sanitized(expr, h["added"])
+        if alpha_normalize_code(expr, lang) not in rem_sink_sigs
+        and not _sink_expr_is_sanitized(expr, h["added"], ast_sanitized_vars=ast_sanitized_vars)
     ]
     if new_sinks:
         cls, _expr = new_sinks[0]
+        delta_payload = {
+            "analysis_mode": analysis_mode,
+            "new_sinks": [{"class": c, "expr": e, "norm": alpha_normalize_code(e, lang)} for c, e in _slice_cap(new_sinks, 6)],
+            "has_sanitizer_on_added_lines": False,
+        }
+        if ast_node_delta:
+            delta_payload["ast_node_delta"] = ast_node_delta
         f = {
             "finding_kind": "new_sink_regression",
             "domain_kind": domain_kind,
-            "language": h["language"],
+            "language": lang,
             "file_path": h["file"],
             "symbol_name": h["symbol"],
             "route_or_entrypoint": route,
             "sink_class": cls,
-            "confidence": 0.84,
-            "ast_delta_json": {
-                "new_sinks": [{"class": c, "expr": e, "norm": alpha_normalize_code(e, h["language"])} for c, e in _slice_cap(new_sinks, 6)],
-                "has_sanitizer_on_added_lines": False,
-            },
+            "confidence": 0.88 if analysis_mode == "tree_sitter" else 0.84,
+            "ast_delta_json": delta_payload,
             "call_chain_json": chain,
         }
         f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
@@ -746,6 +1011,9 @@ def diff_android_manifests(prev_xml: str, curr_xml: str, file_path: str = "Andro
         for attr in ("debuggable", "allowBackup", "usesCleartextTraffic"):
             if re.search(rf'android:{attr}\s*=\s*["\']true["\']', curr_xml) and not re.search(rf'android:{attr}\s*=\s*["\']true["\']', prev_xml):
                 c_flags[attr] = "true"
+            elif attr in ("allowBackup", "usesCleartextTraffic") and re.search(rf'android:{attr}\s*=\s*["\']false["\']', prev_xml) and not re.search(rf'android:{attr}\s*=\s*["\']false["\']', curr_xml):
+                p_flags[attr] = "false"
+                c_flags[attr] = ""
         for m in re.finditer(r'<(activity|activity-alias|service|receiver|provider)\b([^>]*)>', curr_xml):
             tag, attrs = m.group(1), m.group(2)
             nm = re.search(r'android:name\s*=\s*["\']([^"\']+)["\']', attrs)
@@ -753,13 +1021,22 @@ def diff_android_manifests(prev_xml: str, curr_xml: str, file_path: str = "Andro
                 continue
             cname = nm.group(1)
             exp_m = re.search(r'android:exported\s*=\s*["\']([^"\']+)["\']', attrs)
-            if exp_m and exp_m.group(1).lower() == "true":
-                c_comps[f"{tag}:{cname}"] = {"exported": True, "permission": "", "grant_uri": "", "intents": 0}
+            grant_m = re.search(r'android:grantUriPermissions\s*=\s*["\']([^"\']+)["\']', attrs)
+            is_exp = bool(exp_m and exp_m.group(1).lower() == "true")
+            grant_val = grant_m.group(1) if grant_m else ""
+            if is_exp or grant_val.lower() == "true":
+                c_comps[f"{tag}:{cname}"] = {"exported": is_exp, "permission": "", "grant_uri": grant_val, "intents": 0}
         if re.search(r'android:exported\s*=\s*["\']true["\']', curr_xml) and not c_comps:
             c_comps["component:manifest_hunk"] = {"exported": True, "permission": "", "grant_uri": "", "intents": 0}
+        if re.search(r'android:grantUriPermissions\s*=\s*["\']true["\']', curr_xml) and not c_comps:
+            c_comps["provider:manifest_hunk"] = {"exported": False, "permission": "", "grant_uri": "true", "intents": 0}
 
     for attr in ("debuggable", "allowBackup", "usesCleartextTraffic"):
-        if c_flags.get(attr) == "true" and p_flags.get(attr) != "true":
+        curr_v = c_flags.get(attr, "").lower()
+        prev_v = p_flags.get(attr, "").lower()
+        enabled_now = (curr_v == "true" and prev_v != "true")
+        hardening_removed = (attr in ("allowBackup", "usesCleartextTraffic") and prev_v == "false" and curr_v != "false")
+        if enabled_now or hardening_removed:
             f = {
                 "finding_kind": "manifest_exposure",
                 "domain_kind": "android_apk",
@@ -768,8 +1045,13 @@ def diff_android_manifests(prev_xml: str, curr_xml: str, file_path: str = "Andro
                 "symbol_name": f"application.{attr}",
                 "route_or_entrypoint": attr,
                 "sink_class": "ANDROID_CONFIG",
-                "confidence": 0.90,
-                "ast_delta_json": {"flag": attr, "prev": p_flags.get(attr, ""), "curr": "true"},
+                "confidence": 0.90 if enabled_now else 0.85,
+                "ast_delta_json": {
+                    "flag": attr,
+                    "prev": p_flags.get(attr, ""),
+                    "curr": c_flags.get(attr, ""),
+                    "rule": "enabled" if enabled_now else "hardening_removed",
+                },
                 "call_chain_json": [],
             }
             f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
@@ -779,6 +1061,7 @@ def diff_android_manifests(prev_xml: str, curr_xml: str, file_path: str = "Andro
         prev_info = p_comps.get(key)
         newly_exported = info["exported"] and (not prev_info or not prev_info["exported"])
         perm_removed = prev_info and prev_info.get("permission") and not info.get("permission")
+        grant_uri_enabled = info.get("grant_uri", "").lower() == "true" and (not prev_info or prev_info.get("grant_uri", "").lower() != "true")
         if newly_exported or perm_removed:
             f = {
                 "finding_kind": "manifest_exposure",
@@ -790,6 +1073,21 @@ def diff_android_manifests(prev_xml: str, curr_xml: str, file_path: str = "Andro
                 "sink_class": "ANDROID_IPC",
                 "confidence": 0.91 if newly_exported else 0.88,
                 "ast_delta_json": {"component": key, "prev": prev_info, "curr": info},
+                "call_chain_json": [],
+            }
+            f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+            findings.append(f)
+        if grant_uri_enabled:
+            f = {
+                "finding_kind": "manifest_exposure",
+                "domain_kind": "android_apk",
+                "language": "xml",
+                "file_path": file_path,
+                "symbol_name": f"{key}.grantUriPermissions",
+                "route_or_entrypoint": key,
+                "sink_class": "ANDROID_CONTENT_PROVIDER",
+                "confidence": 0.90,
+                "ast_delta_json": {"component": key, "flag": "grantUriPermissions", "prev": prev_info, "curr": info},
                 "call_chain_json": [],
             }
             f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
@@ -920,7 +1218,11 @@ def analyze_diff(
             add_text = "\n".join(h["added"])
             combined_hunk = rem_text + "\n" + add_text + "\n" + "\n".join(h.get("context") or [])
             if fp.endswith("androidmanifest.xml"):
-                if "android:exported" in add_text or "android:debuggable" in add_text or "android:permission" in rem_text:
+                low_hunk = (rem_text + "\n" + add_text).lower()
+                if any(tok in low_hunk for tok in (
+                    "android:exported", "android:debuggable", "android:permission",
+                    "android:allowbackup", "android:usescleartexttraffic", "android:granturipermissions",
+                )):
                     findings.extend(diff_android_manifests(rem_text, add_text, h["file"]))
             elif fp.endswith((".graphql", ".gql", ".proto")):
                 findings.extend(diff_text_api_schemas(rem_text, add_text, h["file"]))

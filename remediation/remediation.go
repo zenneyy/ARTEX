@@ -21,32 +21,34 @@ import (
 
 // PatchRequest specifies parameters for autonomous remediation and dual-criteria verification.
 type PatchRequest struct {
-	SourceFile            string  `json:"source_file"`           // Path to target source code file to patch
-	TargetBinary          string  `json:"target_binary"`         // Path to compiled binary executable
-	BuildCommand          string  `json:"build_command"`         // Command to recompile target after patching
-	TestCommand           string  `json:"test_command"`          // Benign regression test suite command (Criterion 2)
-	PoVScript             string  `json:"pov_script"`            // Verified PoV script that triggers the vulnerability (Criterion 1)
-	VulnClass             string  `json:"vuln_class"`            // Bug class e.g. "heap-buffer-overflow", "use-after-free"
-	CrashTrace            string  `json:"crash_trace,omitempty"` // Raw AddressSanitizer/debugger crash trace
-	FaultLine             int     `json:"fault_line,omitempty"`  // Exact line number where defect manifests
-	PrimitiveID           string  `json:"primitive_id"`          // Associated Primitive ID to update
-	MaxRepairIterations   int     `json:"max_repair_iterations"` // Max self-repair attempts (default 3)
-	Unlimited             bool    `json:"unlimited,omitempty"`   // Convergence-driven unlimited iterations with stall cutoff
-	StallCutoff           int     `json:"stall_cutoff,omitempty"`
-	ApplyToDisk           bool    `json:"apply_to_disk"`        // Whether to apply dual-verified patch to host workspace
-	OutDir                string  `json:"out_dir,omitempty"`    // Directory for output patch files
-	CorpusDir             string  `json:"corpus_dir,omitempty"` // Optional corpus dir to drive post-PoV differential fuzz feedback
-	PoVSeed               string  `json:"pov_seed,omitempty"`
-	DiffMode              string  `json:"diff_mode,omitempty"`
-	DiffCLIArgsTemplate   string  `json:"diff_cli_args_template,omitempty"`
-	EnableDiffFuzz        bool    `json:"enable_diff_fuzz,omitempty"`
-	DiffMaxInputs         int     `json:"diff_max_inputs,omitempty"`
-	EnableBenchmarkGate   bool    `json:"enable_benchmark_gate,omitempty"`
-	BenchmarkInputFile    string  `json:"benchmark_input_file,omitempty"`
-	BenchmarkArgs         string  `json:"benchmark_args,omitempty"`
-	BenchmarkIterations   int     `json:"benchmark_iterations,omitempty"`
-	BenchmarkCPUThreshold float64 `json:"benchmark_cpu_threshold_pct,omitempty"`
-	BenchmarkRSSThreshold float64 `json:"benchmark_rss_threshold_pct,omitempty"`
+	SourceFile            string   `json:"source_file"`             // Path to target source code file to patch
+	TargetBinary          string   `json:"target_binary"`           // Path to compiled binary executable
+	BuildCommand          string   `json:"build_command"`           // Command to recompile target after patching
+	TestCommand           string   `json:"test_command"`            // Benign regression test suite command (Criterion 2)
+	PoVScript             string   `json:"pov_script"`              // Verified PoV script that triggers the vulnerability (Criterion 1)
+	VulnClass             string   `json:"vuln_class"`              // Bug class e.g. "heap-buffer-overflow", "use-after-free"
+	CrashTrace            string   `json:"crash_trace,omitempty"`   // Raw AddressSanitizer/debugger crash trace
+	FaultLine             int      `json:"fault_line,omitempty"`    // Exact line number where defect manifests
+	CPGContext            string   `json:"cpg_context,omitempty"`   // Optional CPG root-cause slice / call-chain context
+	RelatedFiles          []string `json:"related_files,omitempty"` // Optional related caller/callee/header file paths
+	PrimitiveID           string   `json:"primitive_id"`            // Associated Primitive ID to update
+	MaxRepairIterations   int      `json:"max_repair_iterations"`   // Max self-repair attempts (default 3)
+	Unlimited             bool     `json:"unlimited,omitempty"`     // Convergence-driven unlimited iterations with stall cutoff
+	StallCutoff           int      `json:"stall_cutoff,omitempty"`
+	ApplyToDisk           bool     `json:"apply_to_disk"`        // Whether to apply dual-verified patch to host workspace
+	OutDir                string   `json:"out_dir,omitempty"`    // Directory for output patch files
+	CorpusDir             string   `json:"corpus_dir,omitempty"` // Optional corpus dir to drive post-PoV differential fuzz feedback
+	PoVSeed               string   `json:"pov_seed,omitempty"`
+	DiffMode              string   `json:"diff_mode,omitempty"`
+	DiffCLIArgsTemplate   string   `json:"diff_cli_args_template,omitempty"`
+	EnableDiffFuzz        bool     `json:"enable_diff_fuzz,omitempty"`
+	DiffMaxInputs         int      `json:"diff_max_inputs,omitempty"`
+	EnableBenchmarkGate   bool     `json:"enable_benchmark_gate,omitempty"`
+	BenchmarkInputFile    string   `json:"benchmark_input_file,omitempty"`
+	BenchmarkArgs         string   `json:"benchmark_args,omitempty"`
+	BenchmarkIterations   int      `json:"benchmark_iterations,omitempty"`
+	BenchmarkCPUThreshold float64  `json:"benchmark_cpu_threshold_pct,omitempty"`
+	BenchmarkRSSThreshold float64  `json:"benchmark_rss_threshold_pct,omitempty"`
 }
 
 // PatchReceipt represents cryptographic and technical verification of a synthesized patch.
@@ -71,14 +73,18 @@ type PatchReceipt struct {
 	VerifiedAt            string            `json:"verified_at"`
 }
 
-// LLMRepairRequest provides AST/crash/compiler/diff context for LLM-guided patch synthesis fallback.
+// LLMRepairRequest provides AST/crash/compiler/CPG/diff context for LLM-guided patch synthesis fallback.
 type LLMRepairRequest struct {
-	SourceFile   string `json:"source_file"`
-	VulnClass    string `json:"vuln_class"`
-	FaultLine    int    `json:"fault_line"`
-	OriginalCode string `json:"original_code"`
-	Diagnostics  string `json:"diagnostics"`
-	Attempt      int    `json:"attempt"`
+	SourceFile   string            `json:"source_file"`
+	Language     string            `json:"language,omitempty"`
+	ProjectDir   string            `json:"project_dir,omitempty"`
+	VulnClass    string            `json:"vuln_class"`
+	FaultLine    int               `json:"fault_line"`
+	OriginalCode string            `json:"original_code"`
+	Diagnostics  string            `json:"diagnostics"`
+	CPGContext   string            `json:"cpg_context,omitempty"`
+	RelatedFiles map[string]string `json:"related_files,omitempty"`
+	Attempt      int               `json:"attempt"`
 }
 
 // LLMRepairFunc returns a unified diff patch targeting SourceFile when structural AST synthesis falls short.
@@ -277,7 +283,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 	dupDiagDiffStreak := 0
 	stallLimit := req.StallCutoff
 	if stallLimit <= 0 {
-		stallLimit = 2
+		stallLimit = 4
 	}
 	shouldAbortUnlimitedStall := func(feedback, diff string) bool {
 		if !unlimited {
@@ -336,8 +342,13 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			}
 		}
 
-		// 1. Synthesize candidate patch (with LLM repair fallback on failed retry iterations or empty structural diff)
-		patchRes, err := e.SynthesizePatch(ctx, req.SourceFile, req.FaultLine, req.VulnClass, iterTraceFile, outDir, false)
+		// 1. Synthesize candidate patch (skipping redundant Python AST pass on iter > 1 when LLMRepairHook is active)
+		var patchRes map[string]any
+		var err error
+		useLLMOnly := iter > 1 && e.llmRepairHook != nil && lastRepairFeedback != ""
+		if !useLLMOnly {
+			patchRes, err = e.SynthesizePatch(ctx, req.SourceFile, req.FaultLine, req.VulnClass, iterTraceFile, outDir, false)
+		}
 		if iterFeedbackTemp != "" {
 			_ = os.Remove(iterFeedbackTemp)
 		}
@@ -348,13 +359,17 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 		patchDiff, _ := patchRes["unified_diff"].(string)
 		patchFile, _ := patchRes["patch_file"].(string)
 		patchedHash, _ := patchRes["patched_hash"].(string)
-		if (err != nil || strings.TrimSpace(patchDiff) == "" || (iter > 1 && lastRepairFeedback != "")) && e.llmRepairHook != nil {
+		if (useLLMOnly || err != nil || strings.TrimSpace(patchDiff) == "") && e.llmRepairHook != nil {
 			llmDiff, lerr := e.llmRepairHook(ctx, LLMRepairRequest{
 				SourceFile:   req.SourceFile,
+				Language:     inferRepairLanguage(req.SourceFile),
+				ProjectDir:   projDir,
 				VulnClass:    req.VulnClass,
 				FaultLine:    req.FaultLine,
 				OriginalCode: string(origSourceBytes),
 				Diagnostics:  lastRepairFeedback,
+				CPGContext:   req.CPGContext,
+				RelatedFiles: collectRelatedRepairFiles(projDir, req.SourceFile, req.RelatedFiles),
 				Attempt:      iter,
 			})
 			if lerr == nil && strings.Contains(llmDiff, "@@") {
@@ -999,4 +1014,89 @@ func dockerImageHasTool(ctx context.Context, mgr *sandbox.SandboxManager, tool s
 	dockerToolProbeCache[tool] = has
 	dockerToolProbeMu.Unlock()
 	return has
+}
+
+func inferRepairLanguage(path string) string {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(path))) {
+	case ".c", ".h":
+		return "c"
+	case ".cpp", ".cc", ".cxx", ".hpp":
+		return "cpp"
+	case ".go":
+		return "go"
+	case ".py":
+		return "python"
+	case ".js", ".mjs", ".cjs", ".jsx":
+		return "javascript"
+	case ".ts", ".tsx":
+		return "typescript"
+	case ".java":
+		return "java"
+	case ".kt":
+		return "kotlin"
+	case ".rs":
+		return "rust"
+	case ".php":
+		return "php"
+	case ".rb":
+		return "ruby"
+	case ".cs":
+		return "csharp"
+	case ".swift":
+		return "swift"
+	case ".sh":
+		return "bash"
+	default:
+		return "text"
+	}
+}
+
+func collectRelatedRepairFiles(projDir, sourceFile string, related []string) map[string]string {
+	if len(related) == 0 {
+		return nil
+	}
+	absRoot, rErr := filepath.Abs(projDir)
+	absSrc, _ := filepath.Abs(sourceFile)
+	out := make(map[string]string)
+	for _, rawPath := range related {
+		if len(out) >= 6 {
+			break
+		}
+		p := strings.TrimSpace(rawPath)
+		if p == "" {
+			continue
+		}
+		if !filepath.IsAbs(p) && rErr == nil {
+			p = filepath.Join(absRoot, p)
+		}
+		absP, pErr := filepath.Abs(p)
+		if pErr != nil || absP == absSrc {
+			continue
+		}
+		if rErr == nil && !isWithinBase(absRoot, absP) {
+			continue
+		}
+		if info, lerr := os.Lstat(absP); lerr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Size() > 1<<20 {
+			continue
+		}
+		data, err := os.ReadFile(absP)
+		if err != nil {
+			continue
+		}
+		rel := filepath.Base(absP)
+		if rErr == nil {
+			if r, relErr := filepath.Rel(absRoot, absP); relErr == nil && !strings.HasPrefix(r, "..") {
+				rel = filepath.ToSlash(r)
+			}
+		}
+		const maxSnippet = 8000
+		if len(data) > maxSnippet {
+			data = data[:maxSnippet]
+		}
+		out[rel] = string(data)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

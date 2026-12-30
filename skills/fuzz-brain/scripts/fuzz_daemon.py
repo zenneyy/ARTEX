@@ -40,6 +40,7 @@ import os
 import re
 import json
 import time
+import shutil
 import signal
 import hashlib
 import argparse
@@ -246,7 +247,11 @@ class FuzzSession:
         self._active_crash: dict | None = None
         self._emitted_crash_idx: int = 0
         self._emitted_stag_idx: int = 0
-        self._auto_concolic_launched: bool = False
+        self._concolic_in_flight: bool = False
+        self._last_concolic_ts: float = 0.0
+        self._concolic_attempts: int = 0
+        self._cmplog_scanned_files: set = set()
+        self._last_stagnation_emit_ts: float = 0.0
         self._stderr_buffer: str = ""
         env_cmp = os.environ.get("ARTEX_CMP_LOG", "").strip()
         self._cmp_log_path: str = env_cmp if env_cmp else os.path.join(self.artifact_dir, "cmp_trace.log")
@@ -270,6 +275,93 @@ class FuzzSession:
         self._lock = threading.Lock()
 
     # ── build command ─────────────────────────────────────────────────
+
+    def _build_jazzer_command(self) -> list:
+        """Builds Jazzer CLI invocation with --cp=, --target_class=, and --custom_hooks=fuzz.sanitizers.ArtexSecurityHooks."""
+        extra = list(self.extra_args or [])
+        has_cp = any(a == "--cp" or a.startswith("--cp=") for a in extra)
+        has_target = any(a == "--target_class" or a.startswith("--target_class=") for a in extra)
+        has_hooks = any(a == "--custom_hooks" or a.startswith("--custom_hooks=") for a in extra)
+
+        bin_str = str(self.binary or "").strip()
+        bin_low = bin_str.lower()
+        bin_dir = os.path.dirname(os.path.abspath(bin_str)) if bin_str else ""
+
+        # Resolve classpath
+        cp_parts = []
+        env_cp = (os.environ.get("ARTEX_JAZZER_CP") or "").strip()
+        if env_cp:
+            cp_parts.append(env_cp)
+        if bin_dir and bin_dir not in cp_parts:
+            cp_parts.append(bin_dir)
+        if bin_low.endswith(".jar") and bin_str not in cp_parts:
+            cp_parts.append(bin_str)
+        if self.artifact_dir and self.artifact_dir not in cp_parts and os.path.isdir(self.artifact_dir):
+            cp_parts.append(self.artifact_dir)
+        cp_val = os.pathsep.join([p for p in cp_parts if p]) or "."
+
+        # Resolve target_class
+        target_class = (os.environ.get("ARTEX_JAZZER_TARGET_CLASS") or "").strip()
+        if not target_class and bin_str:
+            base = os.path.basename(bin_str)
+            if bin_low.endswith((".java", ".class")):
+                stem = os.path.splitext(base)[0]
+                pkg = ""
+                if bin_low.endswith(".java") and os.path.isfile(bin_str):
+                    try:
+                        head = Path(bin_str).read_text(encoding="utf-8", errors="replace")[:4096]
+                        pm = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", head, re.MULTILINE)
+                        if pm:
+                            pkg = pm.group(1)
+                    except Exception:
+                        pass
+                target_class = f"{pkg}.{stem}" if pkg else stem
+            elif not base.lower().startswith("jazzer"):
+                target_class = base
+
+        # Resolve jazzer executable (native binary vs standalone jar + java)
+        jazzer_bin = ""
+        jazzer_jar = (os.environ.get("JAZZER_JAR") or "").strip()
+        if not jazzer_jar:
+            for cand in (
+                os.path.join(os.environ.get("JAZZER_HOME", ""), "jazzer_standalone.jar"),
+                "/opt/jazzer/jazzer_standalone.jar",
+                "/usr/local/lib/jazzer_standalone.jar",
+            ):
+                if cand and os.path.isfile(cand):
+                    jazzer_jar = cand
+                    break
+
+        if bin_low.endswith((".java", ".class", ".jar")) or (bin_str and os.path.basename(bin_str).lower() in ("java", "javac")):
+            env_jbin = (os.environ.get("JAZZER_BIN") or "").strip()
+            if env_jbin and os.path.isfile(env_jbin):
+                jazzer_bin = env_jbin
+            else:
+                jazzer_bin = shutil.which("jazzer") or ""
+        else:
+            jazzer_bin = bin_str
+
+        if jazzer_bin:
+            cmd = [jazzer_bin]
+        elif jazzer_jar and shutil.which("java"):
+            cmd = ["java", "-cp", f"{cp_val}{os.pathsep}{jazzer_jar}", "com.code_intelligence.jazzer.Jazzer"]
+        else:
+            cmd = [bin_str or "jazzer"]
+
+        if not has_cp:
+            cmd.append(f"--cp={cp_val}")
+        if not has_target and target_class:
+            cmd.append(f"--target_class={target_class}")
+        if not has_hooks and (os.environ.get("ARTEX_JAZZER_NO_CUSTOM_HOOKS") or "").strip() != "1":
+            cmd.append("--custom_hooks=fuzz.sanitizers.ArtexSecurityHooks")
+
+        cmd.append(f"-artifact_prefix={self.artifact_dir}/")
+        if self.max_time > 0:
+            cmd.append(f"-max_total_time={self.max_time}")
+        if self.corpus_dir:
+            cmd.append(self.corpus_dir)
+        cmd.extend(extra)
+        return cmd
 
     def _build_command(self):
         """Construct the fuzzer command line."""
@@ -332,16 +424,7 @@ class FuzzSession:
             return cmd
 
         elif self.engine == "jazzer":
-            cmd = [
-                self.binary,
-                f"-artifact_prefix={self.artifact_dir}/",
-            ]
-            if self.max_time > 0:
-                cmd.append(f"-max_total_time={self.max_time}")
-            if self.corpus_dir:
-                cmd.append(self.corpus_dir)
-            cmd.extend(self.extra_args)
-            return cmd
+            return self._build_jazzer_command()
 
         elif self.engine == "protocol":
             from urllib.parse import urlparse
@@ -963,6 +1046,8 @@ class FuzzSession:
             except Exception:
                 pass
 
+        self._watch_cmplog_companion()
+
         # Auto-ingest concolic/driller seeds produced externally or via ARTEX_DRILLER_SEEDS_DIR
         seed_dirs = []
         env_driller = (os.environ.get("ARTEX_DRILLER_SEEDS_DIR") or "").strip()
@@ -998,14 +1083,128 @@ class FuzzSession:
             except Exception:
                 pass
 
-    def _trigger_auto_concolic_on_stagnation(self):
-        """Optionally invoke forge/scripts/concolic_engine.py when ARTEX_AUTO_CONCOLIC=1 on stagnation."""
-        if (os.environ.get("ARTEX_AUTO_CONCOLIC") or "").strip().lower() not in ("1", "true", "yes", "on"):
+    def _discover_cmplog_binary(self) -> str:
+        env_cmp_bin = (os.environ.get("ARTEX_CMPLOG_BINARY") or "").strip()
+        if env_cmp_bin and os.path.isfile(env_cmp_bin):
+            return env_cmp_bin
+        if not self.binary or not os.path.isfile(self.binary):
+            return ""
+        b_abs = os.path.abspath(self.binary)
+        b_dir = os.path.dirname(b_abs)
+        b_name = os.path.basename(b_abs)
+        stem, ext = os.path.splitext(b_name)
+        cands = []
+        if stem.endswith("_bin"):
+            cands.append(os.path.join(b_dir, f"{stem[:-4]}_cmplog_bin{ext}"))
+        cands.extend([
+            os.path.join(b_dir, f"{stem}_cmplog{ext}"),
+            f"{b_abs}_cmplog",
+            f"{b_abs}.cmplog",
+        ])
+        for c in cands:
+            if c != b_abs and os.path.isfile(c):
+                return c
+        return ""
+
+    def _watch_cmplog_companion(self):
+        """Runs companion CMPLog binary over newly discovered corpus seeds so ARTEX_CMP_LOG populates live."""
+        if self.engine != "libfuzzer" or not self.corpus_dir or not os.path.isdir(self.corpus_dir):
             return
-        with self._lock:
-            if self._auto_concolic_launched:
+        cmplog_bin = self._discover_cmplog_binary()
+        if not cmplog_bin:
+            return
+        try:
+            new_seeds = []
+            for fn in sorted(os.listdir(self.corpus_dir)):
+                if fn.startswith(".") or fn in self._cmplog_scanned_files:
+                    continue
+                fp = os.path.join(self.corpus_dir, fn)
+                if os.path.isfile(fp):
+                    new_seeds.append((fn, fp))
+                    if len(new_seeds) >= 16:
+                        break
+            if not new_seeds:
                 return
-            self._auto_concolic_launched = True
+            os.makedirs(os.path.dirname(self._cmp_log_path), exist_ok=True)
+            env = os.environ.copy()
+            env["ARTEX_CMP_LOG"] = self._cmp_log_path
+            env["ASAN_OPTIONS"] = "detect_leaks=0"
+            subprocess.run(
+                [cmplog_bin] + [fp for _, fp in new_seeds],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                timeout=max(2.0, 5.0 * _resolve_timeout_scale()),
+            )
+            for fn, _ in new_seeds:
+                self._cmplog_scanned_files.add(fn)
+        except Exception:
+            pass
+
+    def _discover_target_sinks_json(self) -> str:
+        env_ts = (os.environ.get("ARTEX_TARGET_SINKS_JSON") or "").strip()
+        if env_ts and os.path.isfile(env_ts):
+            return os.path.abspath(env_ts)
+        cands = []
+        for base in (
+            self.artifact_dir,
+            os.path.dirname(self.artifact_dir) if self.artifact_dir else "",
+            os.path.dirname(os.path.abspath(self.corpus_dir)) if self.corpus_dir else "",
+            os.path.dirname(os.path.abspath(self.binary)) if self.binary else "",
+        ):
+            if not base:
+                continue
+            cands.append(os.path.join(base, "target_sinks.json"))
+            cands.append(os.path.join(base, ".artex_cpg", "target_sinks.json"))
+        for c in cands:
+            if c and os.path.isfile(c):
+                return os.path.abspath(c)
+        return ""
+
+    def _generate_coverage_bitmap_json(self) -> str:
+        env_bm = (os.environ.get("ARTEX_COVERAGE_BITMAP") or "").strip()
+        if env_bm and os.path.isfile(env_bm):
+            return os.path.abspath(env_bm)
+        out_bm = os.path.join(self.artifact_dir, "coverage_bitmap.json")
+        try:
+            import coverage_bitmap_engine as cbe
+            extractor = cbe.CoverageExtractor(self.binary)
+            if self.corpus_dir and os.path.isdir(self.corpus_dir):
+                bm, _ = extractor.evaluate_corpus(self.corpus_dir)
+                doc = bm.to_dict()
+            else:
+                doc = cbe.CoverageBitmap().to_dict()
+            os.makedirs(self.artifact_dir, exist_ok=True)
+            with open(out_bm, "w", encoding="utf-8") as f:
+                json.dump(doc, f, indent=2)
+            return out_bm
+        except Exception:
+            return out_bm if os.path.isfile(out_bm) else ""
+
+    def _build_concolic_command(self, concolic_script: str, out_dir: str, timeout_sec: int, target_sinks: str = "", cov_bitmap: str = "") -> list:
+        cmd = [
+            sys.executable,
+            concolic_script,
+            "--binary", self.binary,
+            "--out-dir", out_dir,
+            "--max-seeds", "4",
+            "--timeout", str(max(5, int(timeout_sec))),
+        ]
+        if self.corpus_dir and os.path.isdir(self.corpus_dir) and any(
+            os.path.isfile(os.path.join(self.corpus_dir, fn)) and not fn.startswith(".")
+            for fn in os.listdir(self.corpus_dir)
+        ):
+            cmd.extend(["--corpus-dir", self.corpus_dir])
+        if target_sinks:
+            cmd.extend(["--target-sinks", target_sinks])
+        if cov_bitmap:
+            cmd.extend(["--coverage-bitmap", cov_bitmap])
+        return cmd
+
+    def _trigger_auto_concolic_on_stagnation(self):
+        """Continuously/recurrently invokes directed concolic_engine.py --target-sinks --coverage-bitmap on plateau."""
+        if (os.environ.get("ARTEX_AUTO_CONCOLIC") or "").strip().lower() in ("0", "false", "no", "off"):
+            return
         if not self.binary or not os.path.isfile(self.binary) or not self.corpus_dir:
             return
         concolic_script = os.path.abspath(
@@ -1013,28 +1212,46 @@ class FuzzSession:
         )
         if not os.path.isfile(concolic_script):
             return
+
+        now = time.time()
+        cooldown = max(2.0, min(30.0, float(self.plateau_timeout or DEFAULT_PLATEAU_TIMEOUT)))
+        with self._lock:
+            if self._concolic_in_flight:
+                return
+            if self._last_concolic_ts > 0 and (now - self._last_concolic_ts) < cooldown:
+                return
+            self._concolic_in_flight = True
+            self._last_concolic_ts = now
+            self._concolic_attempts += 1
+            attempt_no = self._concolic_attempts
+
         out_dir = os.path.join(self.artifact_dir, "auto_driller_seeds")
+        target_sinks = self._discover_target_sinks_json()
+        cov_bitmap = self._generate_coverage_bitmap_json()
 
         def _worker():
             try:
                 tout = max(5.0, 20.0 * _resolve_timeout_scale())
+                cmd = self._build_concolic_command(
+                    concolic_script,
+                    out_dir,
+                    max(5, int(tout - 2)),
+                    target_sinks=target_sinks,
+                    cov_bitmap=cov_bitmap,
+                )
                 subprocess.run(
-                    [
-                        sys.executable, concolic_script,
-                        "--binary", self.binary,
-                        "--corpus-dir", self.corpus_dir,
-                        "--out-dir", out_dir,
-                        "--max-seeds", "4",
-                        "--timeout", str(max(5, int(tout - 2))),
-                    ],
+                    cmd,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=tout,
                 )
             except Exception:
                 pass
+            finally:
+                with self._lock:
+                    self._concolic_in_flight = False
 
-        threading.Thread(target=_worker, daemon=True, name=f"fuzz-concolic-{self.session_id}").start()
+        threading.Thread(target=_worker, daemon=True, name=f"fuzz-concolic-{self.session_id}-{attempt_no}").start()
 
     def _plateau_detector(self):
         """Background thread: periodically checks for coverage stagnation & watches incremental artifacts."""
@@ -1061,6 +1278,7 @@ class FuzzSession:
                         self._known_corpus_files = cur_files
                 except Exception:
                     pass
+            should_trigger_concolic = False
             with self._lock:
                 if not self.is_running or self.stop_requested:
                     break
@@ -1092,23 +1310,38 @@ class FuzzSession:
                         self._seeds_injected += 1
                     # External seed arrival alone must NOT clear _is_stagnated or reset
                     # _last_new_cov_time unless real edge coverage actually increases.
-                if self._peak_coverage == 0:
-                    # Haven't received first coverage reading yet
-                    continue
 
-                elapsed_since_new = time.time() - self._last_new_cov_time
-                if elapsed_since_new >= self.plateau_timeout and not self._is_stagnated:
-                    self._is_stagnated = True
-                    last_snap = (
-                        self._coverage_history[-1]
-                        if self._coverage_history
-                        else None
-                    )
-                    evt = StagnationEvent(
-                        last_snap, elapsed_since_new, self.corpus_dir
-                    )
-                    self._stagnation_events.append(evt)
-            if self._is_stagnated:
+                now = time.time()
+                base_ts = self._last_new_cov_time or self.started_at or now
+                elapsed_since_new = now - base_ts
+                if self.plateau_timeout > 0 and elapsed_since_new >= self.plateau_timeout:
+                    if not self._is_stagnated:
+                        self._is_stagnated = True
+                        self._last_stagnation_emit_ts = now
+                        last_snap = (
+                            self._coverage_history[-1]
+                            if self._coverage_history
+                            else None
+                        )
+                        evt = StagnationEvent(
+                            last_snap, elapsed_since_new, self.corpus_dir
+                        )
+                        self._stagnation_events.append(evt)
+                    elif (now - self._last_stagnation_emit_ts) >= max(5.0, float(self.plateau_timeout)):
+                        self._last_stagnation_emit_ts = now
+                        last_snap = (
+                            self._coverage_history[-1]
+                            if self._coverage_history
+                            else None
+                        )
+                        evt = StagnationEvent(
+                            last_snap, elapsed_since_new, self.corpus_dir
+                        )
+                        self._stagnation_events.append(evt)
+                    should_trigger_concolic = True
+                elif self._is_stagnated:
+                    should_trigger_concolic = True
+            if should_trigger_concolic:
                 self._trigger_auto_concolic_on_stagnation()
 
     # ── seed injection ────────────────────────────────────────────────

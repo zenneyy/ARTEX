@@ -390,10 +390,10 @@ func (v *MemoryVFS) Reset() {
 	v.stagedFiles = make(map[string]*VFSFile)
 }
 
-// MaterializeToDir copies the physical project directory into destDir and overlays
+// MaterializeToDir populates destDir with the project tree and overlays
 // all in-memory staged files and deletions.
-// This allows compiling, testing, and running sandboxes against staged changes without
-// touching the original source directory.
+// Unmodified regular files are hardlinked via os.Link with byte-copy fallback
+// on cross-device or permission errors, keeping large workspaces O(modified files).
 func (v *MemoryVFS) MaterializeToDir(destDir string) error {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
@@ -401,9 +401,16 @@ func (v *MemoryVFS) MaterializeToDir(destDir string) error {
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return fmt.Errorf("failed to create destination directory: %w", err)
 	}
+	cleanDest := filepath.Clean(destDir)
 
-	// 1. Copy base disk directory to destDir
+	// 1. Clone base disk directory to destDir using hardlinks for unmodified files
 	if _, err := os.Stat(v.baseDir); err == nil {
+		realBase, berr := filepath.EvalSymlinks(v.baseDir)
+		if berr == nil {
+			if lfi, lerr := os.Lstat(v.baseDir); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("symlink base directory not permitted during VFS materialization: %s", v.baseDir)
+			}
+		}
 		err := filepath.Walk(v.baseDir, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
@@ -418,14 +425,31 @@ func (v *MemoryVFS) MaterializeToDir(destDir string) error {
 			if info.Mode()&os.ModeSymlink != 0 {
 				return fmt.Errorf("symlink not permitted during VFS materialization: %s", rel)
 			}
-
-			targetPath := filepath.Join(destDir, rel)
-			if info.IsDir() {
-				return os.MkdirAll(targetPath, info.Mode())
+			if berr == nil {
+				if realPath, rerr := filepath.EvalSymlinks(path); rerr != nil || !isWithinBase(realBase, realPath) {
+					return fmt.Errorf("path escapes base directory during VFS materialization: %s", rel)
+				}
 			}
 
-			// Copy regular file
-			return copyFile(path, targetPath, info.Mode())
+			targetPath := filepath.Join(cleanDest, rel)
+			if !isWithinBase(cleanDest, targetPath) {
+				return fmt.Errorf("materialized path escapes destination directory: %s", rel)
+			}
+			if info.IsDir() {
+				return os.MkdirAll(targetPath, info.Mode()|0o700)
+			}
+			if !info.Mode().IsRegular() {
+				return nil
+			}
+
+			// Never hardlink a file that is modified or deleted in the in-memory overlay,
+			// so subsequent writes in step 2 cannot mutate the original inode on disk.
+			relSlash := filepath.ToSlash(rel)
+			if _, staged := v.stagedFiles[relSlash]; staged {
+				return nil
+			}
+
+			return linkOrCopyFile(path, targetPath, info.Mode())
 		})
 		if err != nil {
 			return fmt.Errorf("failed to clone base directory to shadow dir: %w", err)
@@ -434,7 +458,10 @@ func (v *MemoryVFS) MaterializeToDir(destDir string) error {
 
 	// 2. Apply in-memory modifications
 	for rel, vf := range v.stagedFiles {
-		targetPath := filepath.Join(destDir, filepath.FromSlash(rel))
+		targetPath := filepath.Join(cleanDest, filepath.FromSlash(rel))
+		if !isWithinBase(cleanDest, targetPath) {
+			return fmt.Errorf("staged path escapes destination directory: %s", rel)
+		}
 		if vf.Deleted {
 			_ = os.Remove(targetPath)
 			continue
@@ -442,12 +469,25 @@ func (v *MemoryVFS) MaterializeToDir(destDir string) error {
 		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 			return fmt.Errorf("failed to create target dir for %s: %w", rel, err)
 		}
+		// Unlink before writing so an existing file/link at targetPath is never mutated in place.
+		_ = os.Remove(targetPath)
 		if err := os.WriteFile(targetPath, vf.Data, vf.Mode); err != nil {
 			return fmt.Errorf("failed to stage file %s in shadow dir: %w", rel, err)
 		}
 	}
 
 	return nil
+}
+
+func linkOrCopyFile(src, dst string, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	_ = os.Remove(dst)
+	if err := os.Link(src, dst); err == nil {
+		return nil
+	}
+	return copyFile(src, dst, mode)
 }
 
 func copyFile(src, dst string, mode os.FileMode) error {

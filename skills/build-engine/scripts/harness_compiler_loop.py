@@ -121,7 +121,7 @@ class HarnessCompilerLoop:
     Closed-loop iterative compiler repair engine for fuzz harnesses.
     """
 
-    def __init__(self, project_dir: str, func_name: str, analysis_data: dict, out_dir: str, is_cpp: bool = False, extra_sources: list = None, sanitizer: str = "", sancov: bool = False, harness_override: str = "", llm_repair_url: str = ""):
+    def __init__(self, project_dir: str, func_name: str, analysis_data: dict, out_dir: str, is_cpp: bool = False, extra_sources: list = None, sanitizer: str = "", sancov: bool = False, harness_override: str = "", llm_repair_url: str = "", enable_cmplog: bool = True):
         self.project_dir = os.path.abspath(project_dir)
         self.func_name = func_name
         self.analysis = analysis_data
@@ -131,6 +131,7 @@ class HarnessCompilerLoop:
         self.extra_sources = [os.path.abspath(s) for s in (extra_sources or []) if os.path.exists(s)]
         self.sanitizer = (sanitizer or os.environ.get("ARTEX_SANITIZER_MODE") or "asan+ubsan").strip().lower()
         self.sancov = bool(sancov or os.environ.get("ARTEX_INSTRUMENT_SANCOV", "0") == "1")
+        self.enable_cmplog = bool(enable_cmplog) and (os.environ.get("ARTEX_DISABLE_CMPLOG") or "").strip().lower() not in ("1", "true", "yes", "on")
         self.harness_override_code = ""
         if harness_override and os.path.isfile(harness_override):
             with open(harness_override, "r", encoding="utf-8", errors="replace") as hf:
@@ -149,6 +150,7 @@ class HarnessCompilerLoop:
         exe_ext = ".exe" if os.name == "nt" else ""
         self.harness_path = os.path.join(self.out_dir, f"fuzz_{self.func_name}{ext}")
         self.binary_path = os.path.join(self.out_dir, f"fuzz_{self.func_name}{suffix}_bin{exe_ext}")
+        self.cmplog_binary_path = os.path.join(self.out_dir, f"fuzz_{self.func_name}{suffix}_cmplog_bin{exe_ext}")
 
     def run_repair_loop(self, max_rounds: int | None = None) -> dict:
         if max_rounds is None:
@@ -191,16 +193,22 @@ class HarnessCompilerLoop:
             last_compiler_output = compiler_out
 
             if success:
-                return {
+                cmplog_bin, cmplog_status, cmplog_err = self._build_cmplog_companion_safe()
+                out = {
                     "status": "success",
                     "func_name": self.func_name,
                     "harness_source": self.harness_path,
                     "harness_binary": self.binary_path,
+                    "cmplog_binary": cmplog_bin,
+                    "cmplog_status": cmplog_status,
                     "rounds_used": round_idx,
                     "unlimited": unlimited,
                     "repairs_applied": repairs_applied,
                     "compiler_output": compiler_out
                 }
+                if cmplog_err:
+                    out["cmplog_output"] = cmplog_err
+                return out
 
             if unlimited:
                 sig = hashlib.sha256((compiler_out.strip() + "\x00" + harness_code.strip()).encode("utf-8", errors="replace")).hexdigest()
@@ -229,11 +237,14 @@ class HarnessCompilerLoop:
 
         # Final check if binary exists
         is_built = os.path.exists(self.binary_path) and os.path.getsize(self.binary_path) > 0
+        cmplog_bin, cmplog_status, _ = self._build_cmplog_companion_safe() if is_built else ("", "skipped", "")
         return {
             "status": "success" if is_built else "failed",
             "func_name": self.func_name,
             "harness_source": self.harness_path,
             "harness_binary": self.binary_path if is_built else "",
+            "cmplog_binary": cmplog_bin,
+            "cmplog_status": cmplog_status,
             "rounds_used": rounds_used,
             "unlimited": unlimited,
             "repairs_applied": repairs_applied,
@@ -550,6 +561,18 @@ ARTEX_NO_SANCOV int main(int argc, char **argv) {{
             flags.append("-fsanitize-coverage=trace-pc-guard,trace-cmp" if is_clang else "-fsanitize-coverage=trace-pc,trace-cmp")
         return flags
 
+    def _append_target_flags(self, cmd: list) -> None:
+        for inc in self.include_dirs:
+            cmd.extend(["-I", inc])
+        for d in self.definitions:
+            cmd.append(d)
+        for obj in self.object_files:
+            if not _file_defines_main(obj):
+                cmd.append(obj)
+        for src in self.extra_sources:
+            if not _file_defines_main(src):
+                cmd.append(src)
+
     def _compile_harness(self) -> tuple:
         """Executes Clang compilation command with selected sanitizer matrix & Sancov pass."""
         compiler = find_compiler(self.is_cpp)
@@ -568,22 +591,7 @@ ARTEX_NO_SANCOV int main(int argc, char **argv) {{
             "-o",
             self.binary_path
         ])
-
-        # Add include directories
-        for inc in self.include_dirs:
-            cmd.extend(["-I", inc])
-
-        # Add definitions
-        for d in self.definitions:
-            cmd.append(d)
-
-        # Add project object files and extra sources (skipping files that define main())
-        for obj in self.object_files:
-            if not _file_defines_main(obj):
-                cmd.append(obj)
-        for src in self.extra_sources:
-            if not _file_defines_main(src):
-                cmd.append(src)
+        self._append_target_flags(cmd)
 
         try:
             res = subprocess.run(
@@ -600,6 +608,55 @@ ARTEX_NO_SANCOV int main(int argc, char **argv) {{
             return success, output
         except Exception as e:
             return False, str(e)
+
+    def _build_cmplog_companion_safe(self) -> tuple[str, str, str]:
+        """
+        Builds a companion CMPLog / trace-cmp binary alongside -fsanitize=fuzzer so
+        ARTEX_CMP_LOG (cmp_trace.log) populates live during LibFuzzer campaigns.
+        Never fails the baseline build if unsupported or disabled.
+        """
+        if not self.enable_cmplog:
+            return "", "disabled", ""
+
+        compiler = find_compiler(self.is_cpp)
+        has_fuzzer = check_compiler_fuzzer_support(compiler)
+        if not has_fuzzer:
+            # Baseline binary already uses ARTEX_STANDALONE_RUNNER + ARTEX_ENABLE_CMP_LOG + trace-cmp
+            return (self.binary_path if os.path.exists(self.binary_path) else ""), "integrated", ""
+
+        is_clang = "clang" in os.path.basename(compiler).lower()
+        trace_cmp_flag = "-fsanitize-coverage=trace-pc-guard,trace-cmp" if is_clang else "-fsanitize-coverage=trace-pc,trace-cmp"
+
+        attempts = [
+            # Attempt 1: sanitizer + trace-cmp standalone runner
+            ["-g", "-O1", "-fno-omit-frame-pointer"] + self._sanitizer_flags(compiler, has_fuzzer=False),
+            # Attempt 2: trace-cmp-only fallback (no sanitizer runtime overhead/conflicts)
+            ["-g", "-O1", "-fno-omit-frame-pointer", "-DARTEX_STANDALONE_RUNNER=1", "-DARTEX_ENABLE_CMP_LOG=1", trace_cmp_flag],
+            # Attempt 3: minimal trace-cmp only
+            ["-g", "-O1", "-fno-omit-frame-pointer", "-DARTEX_STANDALONE_RUNNER=1", "-DARTEX_ENABLE_CMP_LOG=1", "-fsanitize-coverage=trace-cmp"],
+        ]
+
+        last_err = ""
+        for flags in attempts:
+            cmd = [compiler] + flags + [self.harness_path, "-o", self.cmplog_binary_path]
+            self._append_target_flags(cmd)
+            try:
+                res = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=_scaled_timeout(90.0),
+                )
+                if res.returncode == 0 and os.path.exists(self.cmplog_binary_path) and os.path.getsize(self.cmplog_binary_path) > 0:
+                    return self.cmplog_binary_path, "success", ""
+                last_err = res.stderr or res.stdout or f"exit={res.returncode}"
+            except Exception as e:
+                last_err = str(e)
+
+        return "", "unsupported", _truncate_text(last_err, 1024)
 
     def _diagnose_and_repair(self, compiler_out: str) -> list:
         """Analyzes Clang/GCC compiler diagnostics and updates compilation state."""
@@ -721,6 +778,7 @@ def main():
     parser.add_argument("--sancov", action="store_true", help="Enable trace-pc-guard,trace-cmp instrumentation")
     parser.add_argument("--harness-override", default="", help="Optional path to pre-repaired harness source (e.g. from Go LLM repair hook)")
     parser.add_argument("--llm-repair-url", default="", help="Optional HTTP endpoint for Go->Python LLM repair callback")
+    parser.add_argument("--no-cmplog", action="store_true", help="Disable companion CMPLog binary build")
     parser.add_argument("--out-json", help="Path to write output JSON")
 
     args = parser.parse_args()
@@ -746,6 +804,7 @@ def main():
         sancov=args.sancov,
         harness_override=args.harness_override,
         llm_repair_url=args.llm_repair_url,
+        enable_cmplog=not args.no_cmplog,
     )
     result = loop.run_repair_loop(max_rounds=args.max_rounds)
 

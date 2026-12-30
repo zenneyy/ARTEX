@@ -5,10 +5,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/Autumn-27/artex/remediation"
 	actool "github.com/Autumn-27/norma/tool"
+)
+
+var (
+	appliedPatchTxMu     sync.Mutex
+	appliedPatchTxByFile = map[string]string{}
 )
 
 // remediationSynthesizePatch generates a minimal surgical unified diff patch for a defect.
@@ -194,6 +201,15 @@ func (t *ToolSet) remediationVerifyDualCriteria() actool.CoreTool {
 					"type":        "string",
 					"description": "Directory to save generated patch receipt and unified diff.",
 				},
+				"cpg_context": map[string]any{
+					"type":        "string",
+					"description": "Optional CPG root-cause slice or caller/callee taint context for multi-file LLM repair.",
+				},
+				"related_files": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional related source/header file paths for multi-file LLM repair.",
+				},
 			},
 			"required": []any{"source_file", "pov_script", "vuln_class"},
 		},
@@ -205,6 +221,16 @@ func (t *ToolSet) remediationVerifyDualCriteria() actool.CoreTool {
 			var pErr error
 			if in.SourceFile, pErr = t.resolveConfinedBinToolPath(ctx, in.SourceFile, "", in.ApplyToDisk); pErr != nil {
 				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			for i, rf := range in.RelatedFiles {
+				if strings.TrimSpace(rf) == "" {
+					continue
+				}
+				if resolvedRF, rErr := t.resolveConfinedBinToolPath(ctx, rf, "", false); rErr != nil {
+					return jsonResult(map[string]any{"error": rErr.Error()})
+				} else {
+					in.RelatedFiles[i] = resolvedRF
+				}
 			}
 			if in.TargetBinary != "" {
 				if in.TargetBinary, pErr = t.resolveConfinedBinToolPath(ctx, in.TargetBinary, "", false); pErr != nil {
@@ -282,11 +308,11 @@ func (t *ToolSet) remediationVerifyDualCriteria() actool.CoreTool {
 	)
 }
 
-// remediationApplyPatch applies or rolls back a patch on disk.
+// remediationApplyPatch applies or rolls back a patch on disk via TransactionManager.
 func (t *ToolSet) remediationApplyPatch() actool.CoreTool {
 	return writeTool(
 		"remediation_apply_patch",
-		"Apply or rollback a validated unified diff patch directly on the target codebase workspace with automatic backup.",
+		"Apply or rollback a validated unified diff patch directly on the target codebase workspace via TransactionManager with atomic backup-restore and PathPolicy confinement.",
 		map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -302,19 +328,29 @@ func (t *ToolSet) remediationApplyPatch() actool.CoreTool {
 					"type":        "integer",
 					"description": "Fault line number.",
 				},
+				"diff_text": map[string]any{
+					"type":        "string",
+					"description": "Optional explicit unified diff to stage and commit transactionally instead of synthesizing.",
+				},
+				"transaction_id": map[string]any{
+					"type":        "string",
+					"description": "Optional TransactionManager transaction ID to roll back.",
+				},
 				"rollback": map[string]any{
 					"type":        "boolean",
-					"description": "If true, reverts the patch using .orig backup file.",
+					"description": "If true, reverts the patch atomically via TransactionManager (or .orig backup fallback).",
 				},
 			},
 			"required": []any{"source_file"},
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
-				SourceFile string `json:"source_file"`
-				VulnClass  string `json:"vuln_class"`
-				Line       int    `json:"line"`
-				Rollback   bool   `json:"rollback"`
+				SourceFile    string `json:"source_file"`
+				VulnClass     string `json:"vuln_class"`
+				Line          int    `json:"line"`
+				DiffText      string `json:"diff_text"`
+				TransactionID string `json:"transaction_id"`
+				Rollback      bool   `json:"rollback"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
@@ -324,11 +360,47 @@ func (t *ToolSet) remediationApplyPatch() actool.CoreTool {
 				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
 
+			eng := t.RemediationEng()
+			txMgr := eng.TxManager()
+			fileKey := filepath.Clean(in.SourceFile)
+
 			if in.Rollback {
-				// Revert using backup while preserving original file mode
+				txID := strings.TrimSpace(in.TransactionID)
+				if txID == "" {
+					appliedPatchTxMu.Lock()
+					txID = appliedPatchTxByFile[fileKey]
+					appliedPatchTxMu.Unlock()
+				}
+				if txID != "" {
+					if rerr := txMgr.RollbackTransaction(txID); rerr != nil {
+						return jsonResult(map[string]any{"error": fmt.Sprintf("transaction rollback failed: %v", rerr)})
+					}
+					appliedPatchTxMu.Lock()
+					if appliedPatchTxByFile[fileKey] == txID {
+						delete(appliedPatchTxByFile, fileKey)
+					}
+					appliedPatchTxMu.Unlock()
+					return jsonResult(map[string]any{
+						"status":         "success",
+						"action":         "rollback",
+						"file":           in.SourceFile,
+						"transaction_id": txID,
+						"message":        "source file reverted to original unpatched state via TransactionManager",
+					})
+				}
+
+				// Fallback when rolling back an external/pre-existing .orig backup without an in-memory transaction.
 				orig, oErr := t.resolveConfinedBinToolPath(ctx, in.SourceFile+".orig", "", false)
 				if oErr != nil {
 					return jsonResult(map[string]any{"error": oErr.Error()})
+				}
+				if lfi, lerr := os.Lstat(orig); lerr != nil {
+					return jsonResult(map[string]any{"error": "no .orig backup file found for rollback"})
+				} else if lfi.Mode()&os.ModeSymlink != 0 {
+					return jsonResult(map[string]any{"error": "refusing rollback from symlinked .orig backup"})
+				}
+				if sfi, serr := os.Lstat(in.SourceFile); serr == nil && sfi.Mode()&os.ModeSymlink != 0 {
+					return jsonResult(map[string]any{"error": "refusing rollback over symlinked target file"})
 				}
 				origInfo, err := os.Stat(orig)
 				if err != nil {
@@ -360,15 +432,81 @@ func (t *ToolSet) remediationApplyPatch() actool.CoreTool {
 			if in.VulnClass == "" {
 				in.VulnClass = "heap-buffer-overflow"
 			}
-			eng := t.RemediationEng()
-			res, err := eng.SynthesizePatch(ctx, in.SourceFile, in.Line, in.VulnClass, "", t.defaultWorkPath("fuzz_workspace"), true)
-			if err != nil {
-				return jsonResult(map[string]any{"error": err.Error()})
+			var res map[string]any
+			diffText := strings.TrimSpace(in.DiffText)
+			if diffText == "" {
+				var err error
+				res, err = eng.SynthesizePatch(ctx, in.SourceFile, in.Line, in.VulnClass, "", t.defaultWorkPath("fuzz_workspace"), false)
+				if err != nil {
+					return jsonResult(map[string]any{"error": err.Error()})
+				}
+				diffText, _ = res["unified_diff"].(string)
+			} else {
+				res = map[string]any{
+					"status":       "success",
+					"source_file":  in.SourceFile,
+					"vuln_class":   in.VulnClass,
+					"unified_diff": diffText,
+				}
+			}
+			if strings.TrimSpace(diffText) == "" {
+				return jsonResult(map[string]any{"error": "synthesized patch diff is empty"})
 			}
 
+			projDir := filepath.Dir(in.SourceFile)
+			tx, err := txMgr.BeginTransaction(projDir)
+			if err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("failed to begin VFS transaction: %v", err)})
+			}
+			normalizedDiff := normalizeApplyDiffHeader(diffText, projDir, in.SourceFile)
+			stageRes, err := txMgr.StageDiff(tx.ID, normalizedDiff)
+			if err != nil || stageRes == nil || !stageRes.Success {
+				_ = txMgr.RollbackTransaction(tx.ID)
+				return jsonResult(map[string]any{"error": fmt.Sprintf("failed to stage patch in VFS transaction: %v", err)})
+			}
+			commitRes, err := txMgr.CommitTransaction(tx.ID, true)
+			if err != nil || commitRes == nil || !commitRes.Success {
+				_ = txMgr.RollbackTransaction(tx.ID)
+				return jsonResult(map[string]any{"error": fmt.Sprintf("atomic transaction commit failed: %v", err)})
+			}
+
+			appliedPatchTxMu.Lock()
+			appliedPatchTxByFile[fileKey] = tx.ID
+			appliedPatchTxMu.Unlock()
+
+			res["transaction_id"] = tx.ID
+			res["applied"] = true
+			res["files_committed"] = commitRes.FilesCommitted
+			res["backups_created"] = commitRes.BackupsCreated
 			return jsonResult(res)
 		},
 	)
+}
+
+func normalizeApplyDiffHeader(diffText, projDir, sourceFile string) string {
+	absRoot, err1 := filepath.Abs(projDir)
+	absSrc, err2 := filepath.Abs(sourceFile)
+	if err1 != nil || err2 != nil {
+		return diffText
+	}
+	rel, err := filepath.Rel(absRoot, absSrc)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return diffText
+	}
+	slashRel := filepath.ToSlash(rel)
+	base := filepath.Base(absSrc)
+	absSlash := filepath.ToSlash(absSrc)
+	rawSlash := filepath.ToSlash(filepath.Clean(sourceFile))
+	lines := strings.Split(diffText, "\n")
+	for i, line := range lines {
+		switch {
+		case line == "--- a/"+base || line == "--- "+base || line == "--- a/"+absSlash || line == "--- "+absSlash || line == "--- a/"+rawSlash || line == "--- "+rawSlash:
+			lines[i] = "--- a/" + slashRel
+		case line == "+++ b/"+base || line == "+++ "+base || line == "+++ b/"+absSlash || line == "+++ "+absSlash || line == "+++ b/"+rawSlash || line == "+++ "+rawSlash:
+			lines[i] = "+++ b/" + slashRel
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // vfsBeginTransaction starts an in-memory transactional workspace overlay on a target directory.
