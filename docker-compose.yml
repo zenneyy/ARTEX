@@ -159,12 +159,12 @@ services:
     command:
       - |
         BIND_IP="${ARTEX_ADB_BIND_IP:-127.0.0.1}"
-        socat "TCP-LISTEN:27042,bind=${BIND_IP},fork,reuseaddr" TCP:127.0.0.1:27042 &
-        if [ "$BIND_IP" = "127.0.0.1" ] || [ "$BIND_IP" = "localhost" ]; then
+        socat "TCP-LISTEN:27042,bind=$${BIND_IP},fork,reuseaddr" TCP:127.0.0.1:27042 &
+        if [ "$$BIND_IP" = "127.0.0.1" ] || [ "$$BIND_IP" = "localhost" ]; then
           exec adb -P 5037 nodaemon server
         fi
         adb -P 5038 nodaemon server &
-        exec socat "TCP-LISTEN:5037,bind=${BIND_IP},fork,reuseaddr" TCP:127.0.0.1:5038
+        exec socat "TCP-LISTEN:5037,bind=$${BIND_IP},fork,reuseaddr" TCP:127.0.0.1:5038
     volumes:
       - /dev/bus/usb:/dev/bus/usb
     restart: unless-stopped
