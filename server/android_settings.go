@@ -704,7 +704,7 @@ func (s *Server) enumerateAndroidDevices(ctx context.Context, preferredSocket st
 	sockWG.Wait()
 
 	seenDev := map[string]bool{}
-	var inspectWG sync.WaitGroup
+	var inspectSockets []string
 	for i, parsed := range perSocket {
 		sock := sockets[i]
 		if len(parsed) > 0 && recSocket == "" {
@@ -716,86 +716,93 @@ func (s *Server) enumerateAndroidDevices(ctx context.Context, preferredSocket st
 				continue
 			}
 			seenDev[key] = true
-			idx := len(devices)
 			devices = append(devices, dev)
-			if dev.State == "device" {
-				inspectWG.Add(1)
-				go func(slot int, d DiscoveredAndroidDevice, sAddr string) {
-					defer inspectWG.Done()
-					devCfg := agent.AndroidLabConfig{
-						ADBSocket: sAddr,
-						Serial:    d.Serial,
-					}
-					getP := func(prop string) string {
-						b, pErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "getprop", prop)
-						if pErr != nil {
-							return ""
-						}
-						return strings.TrimSpace(string(b))
-					}
-					var propMu sync.Mutex
-					var pWG sync.WaitGroup
-					pWG.Add(7)
-					go func() {
-						defer pWG.Done()
-						if m := getP("ro.product.model"); m != "" {
-							propMu.Lock()
-							devices[slot].Model = m
-							propMu.Unlock()
-						}
-					}()
-					go func() {
-						defer pWG.Done()
-						v := getP("ro.build.version.sdk")
-						propMu.Lock()
-						devices[slot].API = v
-						propMu.Unlock()
-					}()
-					go func() {
-						defer pWG.Done()
-						v := getP("ro.build.version.release")
-						propMu.Lock()
-						devices[slot].AndroidRelease = v
-						propMu.Unlock()
-					}()
-					go func() {
-						defer pWG.Done()
-						v := getP("ro.product.cpu.abilist")
-						propMu.Lock()
-						devices[slot].ABI = v
-						propMu.Unlock()
-					}()
-					go func() {
-						defer pWG.Done()
-						if getP("ro.kernel.qemu") == "1" {
-							propMu.Lock()
-							devices[slot].IsEmulator = true
-							devices[slot].DeviceKind = "avd"
-							propMu.Unlock()
-						}
-					}()
-					go func() {
-						defer pWG.Done()
-						if idOut, idErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "su -c id 2>/dev/null || id"); idErr == nil {
-							ok := strings.Contains(string(idOut), "uid=0")
-							propMu.Lock()
-							devices[slot].RootOK = ok
-							propMu.Unlock()
-						}
-					}()
-					go func() {
-						defer pWG.Done()
-						if pmOut, pmErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "pm", "path", "com.android.vending"); pmErr == nil {
-							ok := strings.Contains(string(pmOut), "package:")
-							propMu.Lock()
-							devices[slot].PlayStoreInstalled = ok
-							propMu.Unlock()
-						}
-					}()
-					pWG.Wait()
-				}(idx, dev, sock)
-			}
+			inspectSockets = append(inspectSockets, sock)
 		}
+	}
+
+	// Launch device inspection only after `devices` stops growing so slice headers never reallocate concurrently.
+	var inspectWG sync.WaitGroup
+	for slot, dev := range devices {
+		if dev.State != "device" {
+			continue
+		}
+		sock := inspectSockets[slot]
+		inspectWG.Add(1)
+		go func(slot int, d DiscoveredAndroidDevice, sAddr string) {
+			defer inspectWG.Done()
+			devCfg := agent.AndroidLabConfig{
+				ADBSocket: sAddr,
+				Serial:    d.Serial,
+			}
+			getP := func(prop string) string {
+				b, pErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "getprop", prop)
+				if pErr != nil {
+					return ""
+				}
+				return strings.TrimSpace(string(b))
+			}
+			var propMu sync.Mutex
+			var pWG sync.WaitGroup
+			pWG.Add(7)
+			go func() {
+				defer pWG.Done()
+				if m := getP("ro.product.model"); m != "" {
+					propMu.Lock()
+					devices[slot].Model = m
+					propMu.Unlock()
+				}
+			}()
+			go func() {
+				defer pWG.Done()
+				v := getP("ro.build.version.sdk")
+				propMu.Lock()
+				devices[slot].API = v
+				propMu.Unlock()
+			}()
+			go func() {
+				defer pWG.Done()
+				v := getP("ro.build.version.release")
+				propMu.Lock()
+				devices[slot].AndroidRelease = v
+				propMu.Unlock()
+			}()
+			go func() {
+				defer pWG.Done()
+				v := getP("ro.product.cpu.abilist")
+				propMu.Lock()
+				devices[slot].ABI = v
+				propMu.Unlock()
+			}()
+			go func() {
+				defer pWG.Done()
+				if getP("ro.kernel.qemu") == "1" {
+					propMu.Lock()
+					devices[slot].IsEmulator = true
+					devices[slot].DeviceKind = "avd"
+					propMu.Unlock()
+				}
+			}()
+			go func() {
+				defer pWG.Done()
+				if idOut, idErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "su -c id 2>/dev/null || id"); idErr == nil {
+					ok := strings.Contains(string(idOut), "uid=0")
+					propMu.Lock()
+					devices[slot].RootOK = ok
+					propMu.Unlock()
+				}
+			}()
+			go func() {
+				defer pWG.Done()
+				if pmOut, pmErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "pm", "path", "com.android.vending"); pmErr == nil {
+					ok := strings.Contains(string(pmOut), "package:")
+					propMu.Lock()
+					devices[slot].PlayStoreInstalled = ok
+					propMu.Unlock()
+				}
+			}()
+			pWG.Wait()
+		}(slot, dev, sock)
 	}
 	inspectWG.Wait()
 	return devices, probed, recSocket

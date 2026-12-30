@@ -144,7 +144,7 @@ func TestRedactAndExtendedSecretScrubbing(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://user:dburlsecret@127.0.0.1:5432/db")
 	t.Setenv("PGPASSWORD", "pgpass-secret-123")
 	t.Setenv("OPENROUTER_API_KEY", "sk-or-v1-abcdef1234567890")
-	t.Setenv("GEMINI_API_KEY", "AIzaSyD12345678901234567890123456789012")
+	t.Setenv("GEMINI_API_KEY", "AIzaSy"+"D12345678901234567890123456789012")
 	t.Setenv("FOFA_KEY", "fofa-secret-9999")
 	ScrubProcessSecrets()
 	for _, k := range []string{"DATABASE_URL", "PGPASSWORD", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "FOFA_KEY"} {

@@ -386,7 +386,12 @@ func (o *OAST) startDNSListener(addr string) error {
 		}
 	}()
 	o.mu.Lock()
-	o.multiClosers = append(o.multiClosers, func() { _ = udpSrv.Shutdown() })
+	o.multiClosers = append(o.multiClosers, func() {
+		// Always close the underlying PacketConn too in case Shutdown ran before
+		// miekg/dns.ActivateAndServe transitioned to started=true.
+		_ = udpSrv.Shutdown()
+		_ = pc.Close()
+	})
 	o.mu.Unlock()
 
 	// Bind matching TCP DNS on the resolved host:port when available (ignore conflict if ephemeral :0 shared only UDP).
@@ -400,7 +405,10 @@ func (o *OAST) startDNSListener(addr string) error {
 			}
 		}()
 		o.mu.Lock()
-		o.multiClosers = append(o.multiClosers, func() { _ = tcpSrv.Shutdown() })
+		o.multiClosers = append(o.multiClosers, func() {
+			_ = tcpSrv.Shutdown()
+			_ = tcpLn.Close()
+		})
 		o.mu.Unlock()
 	}
 	return nil
