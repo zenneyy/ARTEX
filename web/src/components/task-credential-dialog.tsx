@@ -76,8 +76,12 @@ function fromCredential(c: TaskCredential | null): Form {
     passwordField: c.password_field || "password",
     successStatus: c.success_status ? String(c.success_status) : "",
     successContains: c.success_contains || "",
-    extraFields: Object.entries(c.extra_fields ?? {}).map(([k, v]) => `${k}=${v}`).join("\n"),
-    headers: Object.entries(c.headers ?? {}).map(([k, v]) => `${k}: ${v}`).join("\n"),
+    extraFields: Object.entries(c.extra_fields ?? {})
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\n"),
+    headers: Object.entries(c.headers ?? {})
+      .map(([k, v]) => `${k}: ${v}`)
+      .join("\n"),
   };
 }
 
@@ -116,6 +120,7 @@ export function TaskCredentialDialog({
   onOpenChange: (open: boolean) => void;
   onSaved: (c: TaskCredential) => void;
 }) {
+  const uid = React.useId();
   const [form, setForm] = React.useState<Form>(EMPTY);
   const [saving, setSaving] = React.useState(false);
 
@@ -186,13 +191,22 @@ export function TaskCredentialDialog({
         </DialogHeader>
 
         <div className="grid gap-3 sm:grid-cols-2">
-          <label className="flex flex-col gap-1.5 text-sm">
+          <label htmlFor={`${uid}-role`} className="flex flex-col gap-1.5 text-sm">
             <span className="text-muted-foreground text-xs">角色名（如 admin / user_a）</span>
-            <Input value={form.role} onChange={(e) => set("role", e.target.value)} placeholder="user_a" />
+            <Input
+              id={`${uid}-role`}
+              value={form.role}
+              onChange={(e) => set("role", e.target.value)}
+              placeholder="user_a"
+            />
           </label>
-          <label className="flex flex-col gap-1.5 text-sm">
+          <label htmlFor={`${uid}-auth-mode`} className="flex flex-col gap-1.5 text-sm">
             <span className="text-muted-foreground text-xs">认证模式</span>
-            <NativeSelect value={form.authMode} onChange={(e) => set("authMode", e.target.value as Form["authMode"])}>
+            <NativeSelect
+              id={`${uid}-auth-mode`}
+              value={form.authMode}
+              onChange={(e) => set("authMode", e.target.value as Form["authMode"])}
+            >
               <NativeSelectOption value="form">表单（form）</NativeSelectOption>
               <NativeSelectOption value="json">JSON</NativeSelectOption>
               <NativeSelectOption value="basic">Basic</NativeSelectOption>
@@ -200,20 +214,33 @@ export function TaskCredentialDialog({
               <NativeSelectOption value="cookie">Cookie</NativeSelectOption>
             </NativeSelect>
           </label>
-          <label className="flex flex-col gap-1.5 text-sm sm:col-span-2">
+          <label htmlFor={`${uid}-login-url`} className="flex flex-col gap-1.5 text-sm sm:col-span-2">
             <span className="text-muted-foreground text-xs">登录地址</span>
-            <Input value={form.loginURL} onChange={(e) => set("loginURL", e.target.value)} placeholder="https://target.example.com/api/login" />
+            <Input
+              id={`${uid}-login-url`}
+              value={form.loginURL}
+              onChange={(e) => set("loginURL", e.target.value)}
+              placeholder="https://target.example.com/api/login"
+            />
           </label>
-          <label className="flex flex-col gap-1.5 text-sm">
+          <label htmlFor={`${uid}-method`} className="flex flex-col gap-1.5 text-sm">
             <span className="text-muted-foreground text-xs">请求方法</span>
-            <NativeSelect value={form.method} onChange={(e) => set("method", e.target.value as Form["method"])}>
+            <NativeSelect
+              id={`${uid}-method`}
+              value={form.method}
+              onChange={(e) => set("method", e.target.value as Form["method"])}
+            >
               <NativeSelectOption value="POST">POST</NativeSelectOption>
               <NativeSelectOption value="GET">GET</NativeSelectOption>
             </NativeSelect>
           </label>
-          <label className="flex flex-col gap-1.5 text-sm">
+          <label htmlFor={`${uid}-content-type`} className="flex flex-col gap-1.5 text-sm">
             <span className="text-muted-foreground text-xs">请求体格式</span>
-            <NativeSelect value={form.contentType} onChange={(e) => set("contentType", e.target.value as Form["contentType"])}>
+            <NativeSelect
+              id={`${uid}-content-type`}
+              value={form.contentType}
+              onChange={(e) => set("contentType", e.target.value as Form["contentType"])}
+            >
               <NativeSelectOption value="json">JSON</NativeSelectOption>
               <NativeSelectOption value="form">form-urlencoded</NativeSelectOption>
             </NativeSelect>
@@ -221,54 +248,111 @@ export function TaskCredentialDialog({
 
           {showUserPass ? (
             <>
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor={`${uid}-username`} className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">用户名</span>
-                <Input value={form.username} onChange={(e) => set("username", e.target.value)} autoComplete="off" />
+                <Input
+                  id={`${uid}-username`}
+                  value={form.username}
+                  onChange={(e) => set("username", e.target.value)}
+                  autoComplete="off"
+                />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor={`${uid}-password`} className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">密码{credential ? "（留空=保持不变）" : ""}</span>
-                <Input type="password" value={form.password} onChange={(e) => set("password", e.target.value)} autoComplete="new-password" />
+                <Input
+                  id={`${uid}-password`}
+                  type="password"
+                  value={form.password}
+                  onChange={(e) => set("password", e.target.value)}
+                  autoComplete="new-password"
+                />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor={`${uid}-username-field`} className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">用户名字段</span>
-                <Input value={form.usernameField} onChange={(e) => set("usernameField", e.target.value)} />
+                <Input
+                  id={`${uid}-username-field`}
+                  value={form.usernameField}
+                  onChange={(e) => set("usernameField", e.target.value)}
+                />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor={`${uid}-password-field`} className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">密码字段</span>
-                <Input value={form.passwordField} onChange={(e) => set("passwordField", e.target.value)} />
+                <Input
+                  id={`${uid}-password-field`}
+                  value={form.passwordField}
+                  onChange={(e) => set("passwordField", e.target.value)}
+                />
               </label>
             </>
           ) : null}
 
           {showToken ? (
-            <label className="flex flex-col gap-1.5 text-sm sm:col-span-2">
+            <label htmlFor={`${uid}-token`} className="flex flex-col gap-1.5 text-sm sm:col-span-2">
               <span className="text-muted-foreground text-xs">Token{credential ? "（留空=保持不变）" : ""}</span>
-              <Input type="password" value={form.token} onChange={(e) => set("token", e.target.value)} autoComplete="new-password" />
+              <Input
+                id={`${uid}-token`}
+                type="password"
+                value={form.token}
+                onChange={(e) => set("token", e.target.value)}
+                autoComplete="new-password"
+              />
             </label>
           ) : null}
 
-          <label className="flex flex-col gap-1.5 text-sm">
-            <span className="text-muted-foreground text-xs">TOTP 密钥（可选）{credential ? "，留空=保持不变" : ""}</span>
-            <Input type="password" value={form.totpSecret} onChange={(e) => set("totpSecret", e.target.value)} autoComplete="off" />
+          <label htmlFor={`${uid}-totp`} className="flex flex-col gap-1.5 text-sm">
+            <span className="text-muted-foreground text-xs">
+              TOTP 密钥（可选）{credential ? "，留空=保持不变" : ""}
+            </span>
+            <Input
+              id={`${uid}-totp`}
+              type="password"
+              value={form.totpSecret}
+              onChange={(e) => set("totpSecret", e.target.value)}
+              autoComplete="off"
+            />
           </label>
-          <label className="flex flex-col gap-1.5 text-sm">
+          <label htmlFor={`${uid}-status`} className="flex flex-col gap-1.5 text-sm">
             <span className="text-muted-foreground text-xs">成功状态码（0=2xx/3xx）</span>
-            <Input type="number" min={0} max={599} value={form.successStatus} onChange={(e) => set("successStatus", e.target.value)} />
+            <Input
+              id={`${uid}-status`}
+              type="number"
+              min={0}
+              max={599}
+              value={form.successStatus}
+              onChange={(e) => set("successStatus", e.target.value)}
+            />
           </label>
-          <label className="flex flex-col gap-1.5 text-sm sm:col-span-2">
+          <label htmlFor={`${uid}-contains`} className="flex flex-col gap-1.5 text-sm sm:col-span-2">
             <span className="text-muted-foreground text-xs">响应包含（可选）</span>
-            <Input value={form.successContains} onChange={(e) => set("successContains", e.target.value)} placeholder="例如 token / dashboard" />
+            <Input
+              id={`${uid}-contains`}
+              value={form.successContains}
+              onChange={(e) => set("successContains", e.target.value)}
+              placeholder="例如 token / dashboard"
+            />
           </label>
-          <label className="flex flex-col gap-1.5 text-sm">
+          <label htmlFor={`${uid}-extra`} className="flex flex-col gap-1.5 text-sm">
             <span className="text-muted-foreground text-xs">附加字段（每行 k=v）</span>
-            <Textarea rows={3} value={form.extraFields} onChange={(e) => set("extraFields", e.target.value)} placeholder="remember=true" />
+            <Textarea
+              id={`${uid}-extra`}
+              rows={3}
+              value={form.extraFields}
+              onChange={(e) => set("extraFields", e.target.value)}
+              placeholder="remember=true"
+            />
           </label>
-          <label className="flex flex-col gap-1.5 text-sm">
+          <label htmlFor={`${uid}-headers`} className="flex flex-col gap-1.5 text-sm">
             <span className="text-muted-foreground text-xs">附加请求头（每行 Key: Value）</span>
-            <Textarea rows={3} value={form.headers} onChange={(e) => set("headers", e.target.value)} placeholder="X-Requested-With: XMLHttpRequest" />
+            <Textarea
+              id={`${uid}-headers`}
+              rows={3}
+              value={form.headers}
+              onChange={(e) => set("headers", e.target.value)}
+              placeholder="X-Requested-With: XMLHttpRequest"
+            />
           </label>
-          <label className="flex items-center gap-2 text-sm sm:col-span-2">
-            <Switch checked={form.enabled} onCheckedChange={(v) => set("enabled", !!v)} />
+          <label htmlFor={`${uid}-enabled`} className="flex items-center gap-2 text-sm sm:col-span-2">
+            <Switch id={`${uid}-enabled`} checked={form.enabled} onCheckedChange={(v) => set("enabled", !!v)} />
             启用该凭据（关闭后 worker 不会看到）
           </label>
         </div>

@@ -67,18 +67,20 @@ function buildTree(entries: string[]): TreeNode[] {
   const dirMap = new Map<string, TreeNode>();
 
   function ensureDir(dirPath: string, _parentNodes: TreeNode[]): TreeNode[] {
-    if (dirMap.has(dirPath)) return dirMap.get(dirPath)!.children;
+    const existing = dirMap.get(dirPath);
+    if (existing) return existing.children;
     const parts = dirPath.split("/");
     let nodes = root;
     let cur = "";
     for (const part of parts) {
       cur = cur ? `${cur}/${part}` : part;
-      if (!dirMap.has(cur)) {
-        const d: TreeNode = { name: part, path: cur, type: "dir", children: [] };
-        nodes.push(d);
-        dirMap.set(cur, d);
+      let dir = dirMap.get(cur);
+      if (!dir) {
+        dir = { name: part, path: cur, type: "dir", children: [] };
+        nodes.push(dir);
+        dirMap.set(cur, dir);
       }
-      nodes = dirMap.get(cur)!.children;
+      nodes = dir.children;
     }
     return nodes;
   }
@@ -94,12 +96,13 @@ function buildTree(entries: string[]): TreeNode[] {
       let cur = "";
       for (let i = 0; i < parts.length - 1; i++) {
         cur = cur ? `${cur}/${parts[i]}` : parts[i];
-        if (!dirMap.has(cur)) {
-          const d: TreeNode = { name: parts[i], path: cur, type: "dir", children: [] };
-          nodes.push(d);
-          dirMap.set(cur, d);
+        let dir = dirMap.get(cur);
+        if (!dir) {
+          dir = { name: parts[i], path: cur, type: "dir", children: [] };
+          nodes.push(dir);
+          dirMap.set(cur, dir);
         }
-        nodes = dirMap.get(cur)!.children;
+        nodes = dir.children;
       }
       const fname = parts[parts.length - 1];
       if (fname) nodes.push({ name: fname, path: entry, type: "file", children: [] });
@@ -156,7 +159,7 @@ function SkillsOverview({
     const neverUsed = skills.filter((s) => s.calls === 0);
     const recent = skills
       .filter((s) => s.last_used)
-      .sort((a, b) => (a.last_used! < b.last_used! ? 1 : -1))
+      .sort((a, b) => ((a.last_used ?? "") < (b.last_used ?? "") ? 1 : -1))
       .slice(0, 6);
     const missingCalls = missing.reduce((n, m) => n + m.calls, 0);
     return {
@@ -366,27 +369,37 @@ export default function SkillsPage() {
     api
       .agents()
       .then(setAgents)
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
     api
       .mcpServers()
       .then(setMcpOptions)
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
     api
       .missingSkills()
       .then(setMissing)
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
     api
       .skills()
       .then((ss) => {
         setSkills(ss);
-        ss.forEach((s) =>
-          api
+        for (const s of ss) {
+          void api
             .skillVisibility(s.name)
             .then((ids) => setVisibility((v) => ({ ...v, [s.name]: ids })))
-            .catch(() => {}),
-        );
+            .catch(() => {
+              /* ignore */
+            });
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
   }, []);
 
   React.useEffect(() => {
@@ -424,7 +437,7 @@ export default function SkillsPage() {
   function onUploadPick(e: React.ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
     e.target.value = ""; // reset so picking the same file again re-fires
-    if (f) uploadZip(f);
+    if (f) void uploadZip(f);
   }
 
   React.useEffect(() => {
@@ -746,20 +759,23 @@ export default function SkillsPage() {
         const open = expanded.has(key);
         return (
           <div key={node.path}>
-            <div
-              className="group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm hover:bg-muted"
-              style={{ paddingLeft: baseIndent }}
-              onClick={() => toggleExpanded(key)}
-            >
-              <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
-              {open ? (
-                <FolderOpenIcon className="size-3.5 shrink-0 text-amber-500" />
-              ) : (
-                <FolderIcon className="size-3.5 shrink-0 text-amber-500" />
-              )}
-              <span className="min-w-0 flex-1 truncate" title={node.path}>
-                {node.name}
-              </span>
+            <div className="group relative flex items-center rounded text-sm hover:bg-muted">
+              <button
+                type="button"
+                className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 py-0.5 pr-1 text-left"
+                style={{ paddingLeft: baseIndent }}
+                onClick={() => toggleExpanded(key)}
+              >
+                <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
+                {open ? (
+                  <FolderOpenIcon className="size-3.5 shrink-0 text-amber-500" />
+                ) : (
+                  <FolderIcon className="size-3.5 shrink-0 text-amber-500" />
+                )}
+                <span className="min-w-0 flex-1 truncate" title={node.path}>
+                  {node.name}
+                </span>
+              </button>
               {/* Absolute so a long name can never push the actions out of view */}
               <span className="absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded bg-muted pl-1 group-hover:flex">
                 <Button
@@ -767,10 +783,7 @@ export default function SkillsPage() {
                   variant="ghost"
                   className="size-5"
                   title="新建文件"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    startCreate(skill, node.path, "file");
-                  }}
+                  onClick={() => startCreate(skill, node.path, "file")}
                 >
                   <FilePlusIcon className="size-3 text-muted-foreground" />
                 </Button>
@@ -779,10 +792,7 @@ export default function SkillsPage() {
                   variant="ghost"
                   className="size-5"
                   title="新建文件夹"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    startCreate(skill, node.path, "dir");
-                  }}
+                  onClick={() => startCreate(skill, node.path, "dir")}
                 >
                   <FolderPlusIcon className="size-3 text-muted-foreground" />
                 </Button>
@@ -791,10 +801,7 @@ export default function SkillsPage() {
                   variant="ghost"
                   className="size-5"
                   title="删除文件夹"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setPendingDelete({ kind: "dir", skill, path: node.path });
-                  }}
+                  onClick={() => setPendingDelete({ kind: "dir", skill, path: node.path })}
                 >
                   <Trash2Icon className="size-3 text-destructive" />
                 </Button>
@@ -816,16 +823,21 @@ export default function SkillsPage() {
         <div
           key={node.path}
           className={cn(
-            "group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm",
+            "group relative flex items-center rounded text-sm",
             isSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
           )}
-          style={{ paddingLeft: baseIndent + 16 }}
-          onClick={() => setSelected({ skill, path: node.path })}
         >
-          <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate font-mono text-xs" title={node.path}>
-            {node.name}
-          </span>
+          <button
+            type="button"
+            className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 py-0.5 pr-1 text-left"
+            style={{ paddingLeft: baseIndent + 16 }}
+            onClick={() => setSelected({ skill, path: node.path })}
+          >
+            <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate font-mono text-xs" title={node.path}>
+              {node.name}
+            </span>
+          </button>
           <span
             className={cn(
               "absolute inset-y-0 right-1 hidden items-center rounded pl-1 group-hover:flex",
@@ -837,10 +849,7 @@ export default function SkillsPage() {
               variant="ghost"
               className="size-5"
               title="删除文件"
-              onClick={(e) => {
-                e.stopPropagation();
-                setPendingDelete({ kind: "file", skill, path: node.path });
-              }}
+              onClick={() => setPendingDelete({ kind: "file", skill, path: node.path })}
             >
               <Trash2Icon className="size-3 text-destructive" />
             </Button>
@@ -889,7 +898,7 @@ export default function SkillsPage() {
       </div>
       <div className="flex flex-1 flex-col overflow-hidden lg:flex-row">
         {/* ── 左侧文件树 ── */}
-        <div className="flex w-full shrink-0 flex-col border-b lg:w-64 lg:border-b-0 lg:border-r">
+        <div className="flex w-full shrink-0 flex-col border-b lg:w-64 lg:border-r lg:border-b-0">
           <div className="flex flex-col gap-2 border-b p-2">
             <Button size="sm" variant="outline" className="w-full" onClick={() => setNewOpen(true)}>
               <PlusIcon className="size-3.5" />
@@ -1012,49 +1021,54 @@ export default function SkillsPage() {
                       {/* skill 根节点 */}
                       <div
                         className={cn(
-                          "group relative flex cursor-pointer select-none items-center gap-1 rounded px-2 py-1 text-sm",
+                          "group relative flex items-center rounded text-sm",
                           isSkillSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
                         )}
-                        onClick={() => {
-                          toggleExpanded(s.name);
-                          setSelected({ skill: s.name, path: null });
-                        }}
                       >
-                        <ChevronRightIcon
-                          className={cn("size-3.5 shrink-0 transition-transform", isOpen && "rotate-90")}
-                        />
-                        {isOpen ? (
-                          <FolderOpenIcon className="size-3.5 shrink-0 text-blue-500" />
-                        ) : (
-                          <FolderIcon className="size-3.5 shrink-0 text-blue-500" />
-                        )}
-                        <span className="min-w-0 flex-1 truncate font-semibold" title={s.name}>
-                          {s.name}
-                        </span>
-                        {(s.ref_count ?? 0) > 0 && (
-                          <span
-                            className="shrink-0 rounded border px-1 text-[9px] text-muted-foreground"
-                            title={`包含 ${s.ref_count} 个参考文档`}
-                          >
-                            {s.ref_count}ref
+                        <button
+                          type="button"
+                          className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 px-2 py-1 text-left"
+                          onClick={() => {
+                            toggleExpanded(s.name);
+                            setSelected({ skill: s.name, path: null });
+                          }}
+                        >
+                          <ChevronRightIcon
+                            className={cn("size-3.5 shrink-0 transition-transform", isOpen && "rotate-90")}
+                          />
+                          {isOpen ? (
+                            <FolderOpenIcon className="size-3.5 shrink-0 text-blue-500" />
+                          ) : (
+                            <FolderIcon className="size-3.5 shrink-0 text-blue-500" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate font-semibold" title={s.name}>
+                            {s.name}
                           </span>
-                        )}
-                        {(s.kb_pack_count ?? 0) > 0 && (
-                          <span
-                            className="shrink-0 rounded border px-1 text-[9px] text-primary"
-                            title={`包含 ${s.kb_pack_count} 个 KB 内容包`}
-                          >
-                            KB
-                          </span>
-                        )}
-                        {s.calls > 0 && (
-                          <span
-                            className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground tabular-nums"
-                            title={`被调用 ${s.calls} 次 · 最近 ${fmtTime(s.last_used)}`}
-                          >
-                            {s.calls}
-                          </span>
-                        )}
+                          {(s.ref_count ?? 0) > 0 && (
+                            <span
+                              className="shrink-0 rounded border px-1 text-[9px] text-muted-foreground"
+                              title={`包含 ${s.ref_count} 个参考文档`}
+                            >
+                              {s.ref_count}ref
+                            </span>
+                          )}
+                          {(s.kb_pack_count ?? 0) > 0 && (
+                            <span
+                              className="shrink-0 rounded border px-1 text-[9px] text-primary"
+                              title={`包含 ${s.kb_pack_count} 个 KB 内容包`}
+                            >
+                              KB
+                            </span>
+                          )}
+                          {s.calls > 0 && (
+                            <span
+                              className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground tabular-nums"
+                              title={`被调用 ${s.calls} 次 · 最近 ${fmtTime(s.last_used)}`}
+                            >
+                              {s.calls}
+                            </span>
+                          )}
+                        </button>
                         <span
                           className={cn(
                             "absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded pl-1 group-hover:flex",
@@ -1066,10 +1080,7 @@ export default function SkillsPage() {
                             variant="ghost"
                             className="size-5"
                             title="新建文件"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              startCreate(s.name, "", "file");
-                            }}
+                            onClick={() => startCreate(s.name, "", "file")}
                           >
                             <FilePlusIcon className="size-3 text-muted-foreground" />
                           </Button>
@@ -1078,10 +1089,7 @@ export default function SkillsPage() {
                             variant="ghost"
                             className="size-5"
                             title="新建文件夹"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              startCreate(s.name, "", "dir");
-                            }}
+                            onClick={() => startCreate(s.name, "", "dir")}
                           >
                             <FolderPlusIcon className="size-3 text-muted-foreground" />
                           </Button>
@@ -1090,10 +1098,7 @@ export default function SkillsPage() {
                             variant="ghost"
                             className="size-5"
                             title="删除 Skill"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setPendingDelete({ kind: "skill", skill: s.name });
-                            }}
+                            onClick={() => setPendingDelete({ kind: "skill", skill: s.name })}
                           >
                             <Trash2Icon className="size-3 text-destructive" />
                           </Button>
@@ -1195,46 +1200,58 @@ export default function SkillsPage() {
                       ))}
                     </div>
                   )}
-                  {usageLoading ? (
-                    <p className="text-muted-foreground text-xs">加载调用明细…</p>
-                  ) : usageCalls.length > 0 ? (
-                    <div className="rounded-md border">
-                      <div className="border-b px-2 py-1 text-muted-foreground text-xs">
-                        最近 {usageCalls.length} 次调用
-                      </div>
-                      <div className="max-h-56 overflow-y-auto">
-                        {usageCalls.map((c, i) => (
-                          <div
-                            key={`${c.ts}-${i}`}
-                            className="flex items-center gap-2 border-b px-2 py-1 text-xs last:border-b-0"
-                          >
-                            <span className="text-muted-foreground tabular-nums">{fmtTime(c.ts)}</span>
-                            <Badge variant="outline" className="font-normal">
-                              {c.agent_key || "—"}
-                            </Badge>
-                            <span className="ml-auto text-muted-foreground">
-                              {c.task_id > 0 ? `任务 #${c.task_id}` : c.session_id ? "对话会话" : "—"}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                      {usageCalls.length >= usageLimit && (
-                        <div className="border-t p-1.5 text-center">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            className="h-6 text-xs"
-                            onClick={() => setUsageLimit((n) => n + 50)}
-                          >
-                            加载更多调用记录
-                          </Button>
+                  {(() => {
+                    if (usageLoading) {
+                      return <p className="text-muted-foreground text-xs">加载调用明细…</p>;
+                    }
+                    if (usageCalls.length === 0) {
+                      return <p className="text-muted-foreground text-xs">还没有调用记录。</p>;
+                    }
+                    const seenCalls = new Map<string, number>();
+                    return (
+                      <div className="rounded-md border">
+                        <div className="border-b px-2 py-1 text-muted-foreground text-xs">
+                          最近 {usageCalls.length} 次调用
                         </div>
-                      )}
-                    </div>
-                  ) : (
-                    <p className="text-muted-foreground text-xs">还没有调用记录。</p>
-                  )}
+                        <div className="max-h-56 overflow-y-auto">
+                          {usageCalls.map((c) => {
+                            const base = `${c.ts}-${c.agent_key}-${c.task_id}-${c.session_id ?? ""}`;
+                            const seq = (seenCalls.get(base) ?? 0) + 1;
+                            seenCalls.set(base, seq);
+                            const callKey = seq === 1 ? base : `${base}#${seq}`;
+                            let sourceLabel = "—";
+                            if (c.task_id > 0) sourceLabel = `任务 #${c.task_id}`;
+                            else if (c.session_id) sourceLabel = "对话会话";
+                            return (
+                              <div
+                                key={callKey}
+                                className="flex items-center gap-2 border-b px-2 py-1 text-xs last:border-b-0"
+                              >
+                                <span className="text-muted-foreground tabular-nums">{fmtTime(c.ts)}</span>
+                                <Badge variant="outline" className="font-normal">
+                                  {c.agent_key || "—"}
+                                </Badge>
+                                <span className="ml-auto text-muted-foreground">{sourceLabel}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                        {usageCalls.length >= usageLimit && (
+                          <div className="border-t p-1.5 text-center">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 text-xs"
+                              onClick={() => setUsageLimit((n) => n + 50)}
+                            >
+                              加载更多调用记录
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* ── 左侧：元数据编辑 + 关联 MCP + 可见性 ── */}
@@ -1320,15 +1337,23 @@ export default function SkillsPage() {
                       <p className="text-muted-foreground text-xs">暂无 MCP，可在「MCP」页添加。</p>
                     ) : (
                       <div className="flex flex-wrap gap-x-4 gap-y-2">
-                        {mcpOptions.map((m) => (
-                          <label key={m.id} className="flex cursor-pointer items-center gap-2 text-sm">
-                            <Checkbox
-                              checked={detailMcps.includes(m.name)}
-                              onCheckedChange={(on) => toggleSkillMcp(selectedSkill.name, m.name, !!on)}
-                            />
-                            {m.name}
-                          </label>
-                        ))}
+                        {mcpOptions.map((m) => {
+                          const mcpId = `skill-detail-mcp-${m.id}`;
+                          return (
+                            <label
+                              key={m.id}
+                              htmlFor={mcpId}
+                              className="flex cursor-pointer items-center gap-2 text-sm"
+                            >
+                              <Checkbox
+                                id={mcpId}
+                                checked={detailMcps.includes(m.name)}
+                                onCheckedChange={(on) => toggleSkillMcp(selectedSkill.name, m.name, !!on)}
+                              />
+                              {m.name}
+                            </label>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -1336,15 +1361,19 @@ export default function SkillsPage() {
                   <div className="space-y-2">
                     <Label className="text-muted-foreground text-xs">可见性（按 Agent 授权）</Label>
                     <div className="space-y-2">
-                      {agents.map((a) => (
-                        <label key={a.key} className="flex cursor-pointer items-center gap-2 text-sm">
-                          <Checkbox
-                            checked={(visibility[selectedSkill.name] ?? []).includes(a.id)}
-                            onCheckedChange={() => toggleVisibility(selectedSkill.name, a.id, a.name)}
-                          />
-                          {a.name}
-                        </label>
-                      ))}
+                      {agents.map((a) => {
+                        const visId = `skill-detail-vis-${a.key}`;
+                        return (
+                          <label key={a.key} htmlFor={visId} className="flex cursor-pointer items-center gap-2 text-sm">
+                            <Checkbox
+                              id={visId}
+                              checked={(visibility[selectedSkill.name] ?? []).includes(a.id)}
+                              onCheckedChange={() => toggleVisibility(selectedSkill.name, a.id, a.name)}
+                            />
+                            {a.name}
+                          </label>
+                        );
+                      })}
                       {agents.length === 0 && <span className="text-muted-foreground text-xs">（暂无 Agent）</span>}
                     </div>
                   </div>
@@ -1395,11 +1424,15 @@ export default function SkillsPage() {
               {pendingDelete?.kind === "file" && `删除文件「${pendingDelete.path}」？`}
             </AlertDialogTitle>
             <AlertDialogDescription>
-              {pendingDelete?.kind === "skill"
-                ? "将删除该 Skill 的全部文件、MCP 关联与可见性配置。此操作不可撤销。"
-                : pendingDelete?.kind === "dir"
-                  ? "将一并删除该文件夹下的所有文件。此操作不可撤销。"
-                  : "此操作不可撤销。"}
+              {(() => {
+                if (pendingDelete?.kind === "skill") {
+                  return "将删除该 Skill 的全部文件、MCP 关联与可见性配置。此操作不可撤销。";
+                }
+                if (pendingDelete?.kind === "dir") {
+                  return "将一并删除该文件夹下的所有文件。此操作不可撤销。";
+                }
+                return "此操作不可撤销。";
+              })()}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -1513,17 +1546,21 @@ export default function SkillsPage() {
                 <p className="text-muted-foreground text-xs">暂无 MCP，可在「MCP」页添加。</p>
               ) : (
                 <div className="flex flex-col gap-2">
-                  {mcpOptions.map((m) => (
-                    <label key={m.id} className="flex cursor-pointer items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={newMcps.includes(m.name)}
-                        onCheckedChange={(on) =>
-                          setNewMcps((cur) => (on ? [...cur, m.name] : cur.filter((n) => n !== m.name)))
-                        }
-                      />
-                      {m.name}
-                    </label>
-                  ))}
+                  {mcpOptions.map((m) => {
+                    const mcpId = `skill-new-mcp-${m.id}`;
+                    return (
+                      <label key={m.id} htmlFor={mcpId} className="flex cursor-pointer items-center gap-2 text-sm">
+                        <Checkbox
+                          id={mcpId}
+                          checked={newMcps.includes(m.name)}
+                          onCheckedChange={(on) =>
+                            setNewMcps((cur) => (on ? [...cur, m.name] : cur.filter((n) => n !== m.name)))
+                          }
+                        />
+                        {m.name}
+                      </label>
+                    );
+                  })}
                 </div>
               )}
             </TabsContent>
@@ -1535,17 +1572,21 @@ export default function SkillsPage() {
                 <p className="text-muted-foreground text-xs">（暂无 Agent）</p>
               ) : (
                 <div className="flex flex-col gap-2">
-                  {agents.map((a) => (
-                    <label key={a.key} className="flex cursor-pointer items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={newVisibility.includes(a.id)}
-                        onCheckedChange={(on) =>
-                          setNewVisibility((cur) => (on ? [...cur, a.id] : cur.filter((id) => id !== a.id)))
-                        }
-                      />
-                      {a.name}
-                    </label>
-                  ))}
+                  {agents.map((a) => {
+                    const visId = `skill-new-vis-${a.key}`;
+                    return (
+                      <label key={a.key} htmlFor={visId} className="flex cursor-pointer items-center gap-2 text-sm">
+                        <Checkbox
+                          id={visId}
+                          checked={newVisibility.includes(a.id)}
+                          onCheckedChange={(on) =>
+                            setNewVisibility((cur) => (on ? [...cur, a.id] : cur.filter((id) => id !== a.id)))
+                          }
+                        />
+                        {a.name}
+                      </label>
+                    );
+                  })}
                 </div>
               )}
             </TabsContent>

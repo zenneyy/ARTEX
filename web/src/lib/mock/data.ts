@@ -3066,16 +3066,20 @@ export const tokenWorkers: TokenUsage[] = [
   { worker: "work#13", input_tokens: 144000, output_tokens: 9200, cache_read_tokens: 96000, cache_write_tokens: 14000 },
 ];
 
+function resolveActivitySession(item: Activity): string | null {
+  if (item.worker === "mainagent") return "main";
+  if (item.worker === "planner") return "plan";
+  if (item.intent_id) return `intent:${item.intent_id}`;
+  return null;
+}
+
 // Mirrors TokenStatsBySession: completed usage is keyed by the stable UI session
 // (main | plan | intent:<id>) instead of the reusable work#N executor name.
 export const tokenSessions: SessionTokenUsage[] = (() => {
   const totals = new Map<string, SessionTokenUsage>();
   for (const item of activity) {
     if (item.kind !== "result") continue;
-    let session = "";
-    if (item.worker === "mainagent") session = "main";
-    else if (item.worker === "planner") session = "plan";
-    else if (item.intent_id) session = `intent:${item.intent_id}`;
+    const session = resolveActivitySession(item);
     if (!session) continue;
     const current = totals.get(session) ?? {
       session,
@@ -3500,6 +3504,12 @@ export function agentLLMRoute(key: string, taskID?: string): AgentLLMRoute {
       ];
     }),
   );
+  let taskChainReason = "未选择任务";
+  if (taskProfile) taskChainReason = `任务配置链激活（游标 #${taskProfile.id}）`;
+  else if (task) taskChainReason = "该任务没有显式配置链";
+  let globalReason = "全局激活配置";
+  if (bindingProfile) globalReason = "被 Agent 绑定覆盖";
+  else if (taskProfile) globalReason = "被任务配置链覆盖";
   return {
     scope: task ? "task" : "static",
     agent: {
@@ -3522,17 +3532,13 @@ export function agentLLMRoute(key: string, taskID?: string): AgentLLMRoute {
         layer: "task_chain",
         hit: !!taskProfile,
         profile: taskProfile,
-        reason: taskProfile
-          ? `任务配置链激活（游标 #${taskProfile.id}）`
-          : task
-            ? "该任务没有显式配置链"
-            : "未选择任务",
+        reason: taskChainReason,
       },
       {
         layer: "global_profile",
         hit: !bindingProfile && !taskProfile,
         profile: globalProfile,
-        reason: bindingProfile ? "被 Agent 绑定覆盖" : taskProfile ? "被任务配置链覆盖" : "全局激活配置",
+        reason: globalReason,
       },
       { layer: "environment", hit: false, reason: "未配置环境变量覆盖" },
     ],

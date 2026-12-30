@@ -708,7 +708,7 @@ export default function DashboardPage() {
             {llmProfiles.map((p) => {
               const key = Number(p.id);
               const hasData = tokenByProfile.has(key) || (p.is_default && tokenByProfile.has(defaultProfileId));
-              const resolvedKey = tokenByProfile.has(key) ? key : p.is_default ? defaultProfileId : key;
+              const resolvedKey = !tokenByProfile.has(key) && p.is_default ? defaultProfileId : key;
               return (
                 <button
                   type="button"
@@ -763,19 +763,19 @@ export default function DashboardPage() {
                   {
                     label: "输入(未命中)",
                     value: displayedTokens.input - displayedTokens.cacheRead,
-                    barColor: dailyTrendConfig.input.color!,
+                    barColor: dailyTrendConfig.input.color ?? "",
                     text: "text-blue-400",
                   },
                   {
                     label: "缓存命中",
                     value: displayedTokens.cacheRead,
-                    barColor: dailyTrendConfig.cacheRead.color!,
+                    barColor: dailyTrendConfig.cacheRead.color ?? "",
                     text: "text-emerald-400",
                   },
                   {
                     label: "输出",
                     value: displayedTokens.output,
-                    barColor: dailyTrendConfig.output.color!,
+                    barColor: dailyTrendConfig.output.color ?? "",
                     text: "text-violet-400",
                   },
                 ].map(({ label, value, barColor, text }) => {

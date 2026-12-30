@@ -138,14 +138,14 @@ export function PlanReviewSheet({
                     #{it.id} · P{it.priority}
                   </Badge>
                   <Badge
-                    variant={it.state === "running" ? "default" : it.state === "paused" ? "outline" : "secondary"}
+                    variant={(() => {
+                      if (it.state === "running") return "default";
+                      return it.state === "paused" ? "outline" : "secondary";
+                    })()}
                     className="shrink-0"
                   >
-                    {it.state === "running" ? (
-                      <PlayIcon className="size-3" />
-                    ) : it.state === "paused" ? (
-                      <PauseIcon className="size-3" />
-                    ) : null}
+                    {it.state === "running" && <PlayIcon className="size-3" />}
+                    {it.state === "paused" && <PauseIcon className="size-3" />}
                     {statusMeta("intent", it.state).label}
                   </Badge>
                   <span className="min-w-0 truncate" title={it.summary}>
@@ -178,25 +178,21 @@ export function PlanReviewSheet({
                 <Spinner /> 正在加载规划态势…
               </div>
             )}
-            {items.map((it) => (
-              <div
-                key={it.seq}
-                className={
-                  it.kind === "user"
-                    ? "ml-8 rounded-lg bg-primary/10 px-3 py-2 text-sm"
-                    : it.kind === "plan_change"
-                      ? "rounded-md border border-dashed px-3 py-2 text-xs"
-                      : "rounded-md bg-muted/60 px-3 py-2 text-sm"
-                }
-              >
-                <div className="mb-0.5 flex items-center gap-2 text-muted-foreground text-[11px]">
-                  <span>{it.worker || it.kind}</span>
-                  {it.tool && <span className="font-mono">{it.tool}</span>}
-                  {it.kind === "plan_change" && <Badge variant="outline">计划变更</Badge>}
+            {items.map((it) => {
+              let itemClass = "rounded-md bg-muted/60 px-3 py-2 text-sm";
+              if (it.kind === "user") itemClass = "ml-8 rounded-lg bg-primary/10 px-3 py-2 text-sm";
+              else if (it.kind === "plan_change") itemClass = "rounded-md border border-dashed px-3 py-2 text-xs";
+              return (
+                <div key={it.seq} className={itemClass}>
+                  <div className="mb-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
+                    <span>{it.worker || it.kind}</span>
+                    {it.tool && <span className="font-mono">{it.tool}</span>}
+                    {it.kind === "plan_change" && <Badge variant="outline">计划变更</Badge>}
+                  </div>
+                  <div className="whitespace-pre-wrap break-words">{it.summary}</div>
                 </div>
-                <div className="whitespace-pre-wrap break-words">{it.summary}</div>
-              </div>
-            ))}
+              );
+            })}
             {running && (
               <div className="flex items-center gap-2 text-muted-foreground text-xs">
                 <Loader2Icon className="size-3 animate-spin" /> 规划助手正在研判…
@@ -228,7 +224,11 @@ export function PlanReviewSheet({
             <span className="text-muted-foreground text-xs">
               {terminal ? "任务已结束：仅可查看历史规划态势与对话。" : "规划助手可读写本任务计划，但不会执行目标操作。"}
             </span>
-            <Button size="sm" onClick={() => void send()} disabled={terminal || !text.trim() || sending || !convId}>
+            <Button
+              size="sm"
+              onClick={() => void send()}
+              disabled={!(!terminal && text.trim().length > 0 && !sending && Boolean(convId))}
+            >
               {sending ? <Spinner data-icon="inline-start" /> : <SendIcon className="size-4" />}
               发送
             </Button>

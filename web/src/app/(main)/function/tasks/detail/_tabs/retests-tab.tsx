@@ -81,16 +81,22 @@ export function RetestsTab({ taskId }: { taskId: string }) {
     setSelectedSevs((prev) => (prev.includes(sev) ? prev.filter((s) => s !== sev) : [...prev, sev]));
   };
 
+  const latestRefreshRef = React.useRef(refreshVersion);
+  latestRefreshRef.current = refreshVersion;
+
   React.useEffect(() => {
     let disposed = false;
+    const reqVersion = refreshVersion;
     api
       .retestCandidates(taskId, activeSevs)
       .then((r) => {
-        if (disposed) return;
+        if (disposed || reqVersion !== latestRefreshRef.current) return;
         setCandidates(r.candidates.length);
         setStates(Object.fromEntries(r.states.map((s) => [s.finding_id, s])));
       })
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
     return () => {
       disposed = true;
     };
@@ -193,7 +199,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
             ) : (
               <span className="text-muted-foreground">
                 待复测（{selectedSevs.length ? selectedSevs.join("/") : "全部级别"} 且无进行中复测）：
-                <span className="text-foreground font-medium">{candidates}</span> 条
+                <span className="font-medium text-foreground">{candidates}</span> 条
               </span>
             )}
             <div className="flex flex-wrap items-center gap-1">
@@ -215,9 +221,10 @@ export function RetestsTab({ taskId }: { taskId: string }) {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <label htmlFor="retest-delay-ms" className="flex items-center gap-1.5 text-muted-foreground text-xs">
               <span>间隔(ms)</span>
               <Input
+                id="retest-delay-ms"
                 type="number"
                 min={0}
                 max={30000}
@@ -286,7 +293,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
                       const badge = retestBadge(states[Number(finding.finding_id || finding.id)]);
                       if (!badge) return null;
                       return (
-                        <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${badge.className}`}>
+                        <span className={`rounded-full px-2 py-0.5 font-medium text-xs ${badge.className}`}>
                           {badge.text}
                         </span>
                       );

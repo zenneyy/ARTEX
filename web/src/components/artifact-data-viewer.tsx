@@ -10,13 +10,7 @@ import * as React from "react";
 import { DownloadIcon, Loader2Icon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { api } from "@/lib/api";
 import type { TaskArtifact } from "@/lib/types";
 
@@ -65,7 +59,15 @@ export function useArtifactDataPreview(taskId: string, artifact: TaskArtifact | 
   return { data, loading, error };
 }
 
-export function ArtifactDataCells({ data, loading, error }: { data: DataPreview | null; loading: boolean; error: string }) {
+export function ArtifactDataCells({
+  data,
+  loading,
+  error,
+}: {
+  data: DataPreview | null;
+  loading: boolean;
+  error: string;
+}) {
   if (loading) {
     return (
       <div className="flex items-center justify-center gap-2 py-10 text-muted-foreground text-sm">
@@ -80,6 +82,13 @@ export function ArtifactDataCells({ data, loading, error }: { data: DataPreview 
 
   if (data.type === "json" || data.type === "csv" || data.type === "jsonl") {
     const columns = data.columns ?? [];
+    const seen = new Map<string, number>();
+    const keyedRows = (data.rows ?? []).map((row) => {
+      const sig = JSON.stringify(row) ?? "";
+      const occ = (seen.get(sig) ?? 0) + 1;
+      seen.set(sig, occ);
+      return { key: `${sig}#${occ}`, row };
+    });
     return (
       <div className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
@@ -94,19 +103,23 @@ export function ArtifactDataCells({ data, loading, error }: { data: DataPreview 
               <tr>
                 <th className="border-b px-2 py-1.5 text-left font-medium text-muted-foreground">#</th>
                 {columns.map((c) => (
-                  <th key={c} className="border-b px-2 py-1.5 text-left font-medium whitespace-nowrap">
+                  <th key={c} className="whitespace-nowrap border-b px-2 py-1.5 text-left font-medium">
                     {c}
                   </th>
                 ))}
               </tr>
             </thead>
             <tbody>
-              {(data.rows ?? []).map((row, i) => (
-                <tr key={i} className="hover:bg-muted/40">
+              {keyedRows.map((item, i) => (
+                <tr key={item.key} className="hover:bg-muted/40">
                   <td className="border-b px-2 py-1 text-muted-foreground tabular-nums">{i + 1}</td>
                   {columns.map((c, ci) => (
-                    <td key={c} className="max-w-[20rem] truncate border-b px-2 py-1 font-mono" title={String(row[ci] ?? "")}>
-                      {row[ci] === null || row[ci] === undefined ? "—" : String(row[ci])}
+                    <td
+                      key={c}
+                      className="max-w-[20rem] truncate border-b px-2 py-1 font-mono"
+                      title={String(item.row[ci] ?? "")}
+                    >
+                      {item.row[ci] === null || item.row[ci] === undefined ? "—" : String(item.row[ci])}
                     </td>
                   ))}
                 </tr>
@@ -120,8 +133,10 @@ export function ArtifactDataCells({ data, loading, error }: { data: DataPreview 
 
   return (
     <div className="flex flex-col gap-2">
-      <div className="text-muted-foreground text-xs">共 {data.total_rows} 行{data.truncated ? "（预览前 200 行）" : ""}</div>
-      <pre className="max-h-[58vh] overflow-auto rounded-md border bg-muted/30 p-3 font-mono text-xs whitespace-pre-wrap">
+      <div className="text-muted-foreground text-xs">
+        共 {data.total_rows} 行{data.truncated ? "（预览前 200 行）" : ""}
+      </div>
+      <pre className="max-h-[58vh] overflow-auto whitespace-pre-wrap rounded-md border bg-muted/30 p-3 font-mono text-xs">
         {data.text}
       </pre>
     </div>

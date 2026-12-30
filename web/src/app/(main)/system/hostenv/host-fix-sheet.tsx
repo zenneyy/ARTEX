@@ -152,7 +152,7 @@ export function HostFixSheet({
                     : "rounded-md bg-muted/60 px-3 py-2 text-sm"
                 }
               >
-                <div className="mb-0.5 flex items-center gap-2 text-muted-foreground text-[11px]">
+                <div className="mb-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
                   <span>{it.worker || it.kind}</span>
                   {it.tool && <span className="font-mono">{it.tool}</span>}
                 </div>

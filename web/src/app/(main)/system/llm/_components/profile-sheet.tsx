@@ -102,10 +102,16 @@ const VISION_SOURCE_LABELS: Record<string, string> = {
   default: "默认（未识别为视觉模型）",
 };
 
+function normalizeFormat(fmt?: string): "anthropic" | "openai" | "openai-responses" {
+  if (fmt === "anthropic") return "anthropic";
+  if (fmt === "openai-responses") return "openai-responses";
+  return "openai";
+}
+
 function initialSnapshotFor(p: LLMProfile | null): string {
   return JSON.stringify({
     name: p?.name ?? "",
-    format: p?.format === "anthropic" ? "anthropic" : p?.format === "openai-responses" ? "openai-responses" : "openai",
+    format: normalizeFormat(p?.format),
     model: p?.model ?? "",
     baseUrl: p?.base_url ?? "",
     proxy: p?.proxy ?? "",
@@ -278,9 +284,7 @@ export function ProfileSheet({
     if (!open) return;
     const p = profile;
     setName(p?.name ?? "");
-    setFormat(
-      p?.format === "anthropic" ? "anthropic" : p?.format === "openai-responses" ? "openai-responses" : "openai",
-    );
+    setFormat(normalizeFormat(p?.format));
     setModel(p?.model ?? "");
     setBaseUrl(p?.base_url ?? "");
     setProxy(p?.proxy ?? "");
@@ -769,15 +773,15 @@ export function ProfileSheet({
           toast.error(`已保存但激活失败：${(e as Error).message}；可在卡片上「设为激活」`);
         }
       }
-      toast.success(
-        isNew
-          ? andActivate
-            ? `已新建并激活：${name.trim()}`
-            : `已新建：${name.trim()}（在卡片上「设为激活」以启用）`
-          : profile?.is_default
-            ? "已保存，激活配置即时生效，无需重启"
-            : "已保存",
-      );
+      let saveToast = "已保存";
+      if (isNew) {
+        saveToast = andActivate
+          ? `已新建并激活：${name.trim()}`
+          : `已新建：${name.trim()}（在卡片上「设为激活」以启用）`;
+      } else if (profile?.is_default) {
+        saveToast = "已保存，激活配置即时生效，无需重启";
+      }
+      toast.success(saveToast);
       // 保存成功 ≠ 跑得通：用探测接口做最终验收（失败不阻止——配置已生效）。
       // 不再静默发起第二次 saveLLMProfile 覆盖用户已保存的协议与地址，仅提示建议组合。
       const effectiveBase = saved.base_url || baseUrl.trim();
@@ -916,7 +920,7 @@ export function ProfileSheet({
                     {info && ((info.context_k ?? 0) > 0 || typeof info.vision === "boolean") && (
                       <span className="shrink-0 text-[10px] text-muted-foreground">
                         {(info.context_k ?? 0) > 0 ? `${info.context_k}K` : ""}
-                        {typeof info.vision === "boolean" ? (info.vision ? " · 视觉" : "") : ""}
+                        {info.vision === true ? " · 视觉" : ""}
                       </span>
                     )}
                   </button>
@@ -986,6 +990,10 @@ export function ProfileSheet({
     </div>
   );
 
+  let keyPlaceholder = "粘贴 Key";
+  if (isNew) keyPlaceholder = "粘贴厂商控制台的 Key";
+  else if (keyHint) keyPlaceholder = `已存 Key（${keyHint}），留空保持不变`;
+
   const keyField = (
     <div className="grid gap-2">
       <Label htmlFor="p-key">
@@ -1001,7 +1009,7 @@ export function ProfileSheet({
           id="p-key"
           type={showKey ? "text" : "password"}
           autoComplete="off"
-          placeholder={isNew ? "粘贴厂商控制台的 Key" : keyHint ? `已存 Key（${keyHint}），留空保持不变` : "粘贴 Key"}
+          placeholder={keyPlaceholder}
           value={apiKey}
           onChange={(e) => setApiKey(e.target.value)}
           className="pr-10"
@@ -1091,12 +1099,9 @@ export function ProfileSheet({
       source = profile.vision_source ?? "default";
     }
     const sourceLabel = VISION_SOURCE_LABELS[source] ?? source;
-    const conclusion =
-      supported === null
-        ? "未填模型或待探测（默认按仅文本）"
-        : supported
-          ? `支持图片输入（${sourceLabel}）`
-          : `仅文本，不发图片（${sourceLabel}）`;
+    let conclusion = "未填模型或待探测（默认按仅文本）";
+    if (supported === true) conclusion = `支持图片输入（${sourceLabel}）`;
+    else if (supported === false) conclusion = `仅文本，不发图片（${sourceLabel}）`;
     let probeVerdictMsg = "";
     if (probeVerdict) {
       if (probeVerdict.ok) {
@@ -1178,7 +1183,7 @@ export function ProfileSheet({
     <div className="grid gap-3 rounded-lg border p-3">
       <div className="flex items-start justify-between gap-4">
         <div className="grid gap-0.5">
-          <Label htmlFor="p-thinking" className="text-sm font-medium">
+          <Label htmlFor="p-thinking" className="font-medium text-sm">
             思考开关（thinking.type）
           </Label>
           <p className="text-muted-foreground text-xs leading-relaxed">
@@ -1207,7 +1212,7 @@ export function ProfileSheet({
       </div>
       <div className="flex items-start justify-between gap-4 border-t pt-3">
         <div className="grid gap-0.5">
-          <Label htmlFor="p-effort" className="text-sm font-medium">
+          <Label htmlFor="p-effort" className="font-medium text-sm">
             思考强度 · reasoning_effort
           </Label>
           <p className="text-muted-foreground text-xs leading-relaxed">
@@ -1256,10 +1261,17 @@ export function ProfileSheet({
     </div>
   );
 
+  let inheritSummaryText = "；本配置不是全局激活配置";
+  if (profile?.is_default) {
+    inheritSummaryText = promptApplyInherited
+      ? `；未绑定 Agent 会作为全局默认继承：${unboundAgents.length > 0 ? agentListText(unboundAgents, 10) : "（无）"}`
+      : "；未绑定 Agent 不会继承（「继承时也生效」关闭）";
+  }
+
   // 独立提示词：只在该配置被显式绑定（或开启继承时也生效）时进入 Agent 的 system prompt。
   const promptSection = (
     <Collapsible open={promptOpen} onOpenChange={setPromptOpen} className="rounded-lg border">
-      <CollapsibleTrigger className="group flex w-full items-center gap-2 px-3 py-2 text-sm font-medium">
+      <CollapsibleTrigger className="group flex w-full items-center gap-2 px-3 py-2 font-medium text-sm">
         独立提示词（装载到 Agent 时生效）
         <span className="ml-auto text-muted-foreground text-xs">
           {prompt.trim() ? `已设置 · ${promptChars} 字符` : "未设置"}
@@ -1307,7 +1319,7 @@ export function ProfileSheet({
               <SelectItem value="replace">替换正文（replace）</SelectItem>
             </SelectContent>
           </Select>
-          <p className="text-muted-foreground text-[11px]">
+          <p className="text-[11px] text-muted-foreground">
             append 位于正文 + 技能索引之后、代码硬尾巴之前；replace 只替换正文，技能索引与代码硬尾巴仍保留。
           </p>
         </div>
@@ -1346,43 +1358,41 @@ export function ProfileSheet({
               : "当前没有被 Agent 显式绑定。"}
           </div>
         )}
-        <p className="text-muted-foreground text-[11px]">
+        <p className="text-[11px] text-muted-foreground">
           当前被以下 Agent 显式绑定：{boundAgents.length > 0 ? agentListText(boundAgents, 12) : "（无）"}
-          {profile?.is_default
-            ? promptApplyInherited
-              ? `；未绑定 Agent 会作为全局默认继承：${unboundAgents.length > 0 ? agentListText(unboundAgents, 10) : "（无）"}`
-              : "；未绑定 Agent 不会继承（「继承时也生效」关闭）"
-            : "；本配置不是全局激活配置"}
+          {inheritSummaryText}
           ；改动对下一轮运行生效。
         </p>
       </CollapsibleContent>
     </Collapsible>
   );
 
+  const effortOverrides = profile?.effort_overrides ?? [];
   // 反向引用：哪些 Agent 覆盖了本配置的思考强度（只读，帮助清理配置时不漏）。
-  const effortRefsSection = profile?.effort_overrides?.length ? (
-    <div className="rounded-lg border px-3 py-2">
-      <p className="font-medium text-sm">被以下 Agent 覆盖思考强度</p>
-      <p className="mt-0.5 text-muted-foreground text-xs">
-        这些都是 (Agent, 本配置) 的独立 effort 覆盖，优先于本配置自身的
-        reasoning_effort；只影响请求参数，不改变模型选择。
-      </p>
-      <div className="mt-2 grid gap-1">
-        {profile.effort_overrides!.map((r) => (
-          <div key={r.agent_key} className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="font-mono">{r.agent_key}</span>
-            <span className="text-muted-foreground">effort → {r.reasoning_effort}</span>
-            {r.updated_at && <span className="text-muted-foreground text-[10px]">{r.updated_at}</span>}
-          </div>
-        ))}
+  const effortRefsSection =
+    effortOverrides.length > 0 ? (
+      <div className="rounded-lg border px-3 py-2">
+        <p className="font-medium text-sm">被以下 Agent 覆盖思考强度</p>
+        <p className="mt-0.5 text-muted-foreground text-xs">
+          这些都是 (Agent, 本配置) 的独立 effort 覆盖，优先于本配置自身的
+          reasoning_effort；只影响请求参数，不改变模型选择。
+        </p>
+        <div className="mt-2 grid gap-1">
+          {effortOverrides.map((r) => (
+            <div key={r.agent_key} className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-mono">{r.agent_key}</span>
+              <span className="text-muted-foreground">effort → {r.reasoning_effort}</span>
+              {r.updated_at && <span className="text-[10px] text-muted-foreground">{r.updated_at}</span>}
+            </div>
+          ))}
+        </div>
       </div>
-    </div>
-  ) : null;
+    ) : null;
 
   // 高级设置折叠区（极客参数都收进来；两模式共用）
   const advancedSection = (
     <Collapsible open={advOpen} onOpenChange={setAdvOpen} className="rounded-lg border">
-      <CollapsibleTrigger className="group flex w-full items-center justify-between px-3 py-2 text-sm font-medium">
+      <CollapsibleTrigger className="group flex w-full items-center justify-between px-3 py-2 font-medium text-sm">
         高级设置（限速 / 输出上限 / 轮询顺位 / 重试覆盖…）
         <ChevronDownIcon className="size-4 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
       </CollapsibleTrigger>

@@ -48,6 +48,7 @@ export function TrafficRetentionDialog({
   onOpenChange: (open: boolean) => void;
   onChanged: () => void;
 }) {
+  const uid = React.useId();
   const [status, setStatus] = React.useState<TrafficRetentionStatus | null>(null);
   const [days, setDays] = React.useState("0");
   const [loading, setLoading] = React.useState(false);
@@ -147,7 +148,7 @@ export function TrafficRetentionDialog({
           </DialogHeader>
 
           <div className="flex flex-col gap-4 text-sm">
-            <div className="rounded-lg border bg-muted/30 p-3 text-xs text-muted-foreground">
+            <div className="rounded-lg border bg-muted/30 p-3 text-muted-foreground text-xs">
               <div className="flex items-center gap-2 font-medium text-foreground">
                 <ShieldCheckIcon className="size-3.5 text-emerald-500" /> 保护集 fail-closed
               </div>
@@ -158,9 +159,10 @@ export function TrafficRetentionDialog({
             </div>
 
             <div className="grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end">
-              <label className="flex flex-col gap-1.5">
+              <label htmlFor={`${uid}-days`} className="flex flex-col gap-1.5">
                 <span className="text-muted-foreground text-xs">保留天数（0=关闭，最多 3650）</span>
                 <Input
+                  id={`${uid}-days`}
                   type="number"
                   min={0}
                   max={3650}
@@ -183,7 +185,7 @@ export function TrafficRetentionDialog({
                 ["可清理", deletable],
               ].map(([label, value]) => (
                 <div key={String(label)} className="rounded-md border p-2.5">
-                  <div className="text-muted-foreground text-[11px]">{label}</div>
+                  <div className="text-[11px] text-muted-foreground">{label}</div>
                   <div className="mt-0.5 font-semibold tabular-nums">{fmt(Number(value))}</div>
                 </div>
               ))}

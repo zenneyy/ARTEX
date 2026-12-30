@@ -30,6 +30,25 @@ import { HostFixSheet } from "./host-fix-sheet";
 import { InstallSources } from "./install-sources";
 
 const TERMINAL_STATES = new Set(["done", "failed", "cancelled"]);
+const SKELETON_KEYS = ["sk-1", "sk-2", "sk-3", "sk-4", "sk-5", "sk-6"];
+
+function installBtnLabel(state: InstallJob["state"] | null): string {
+  if (state === "queued") return "排队中";
+  if (state === "running") return "安装中";
+  return "安装";
+}
+
+function jobTabVariant(j: InstallJob, selectedJobTool: string | null): "default" | "destructive" | "outline" {
+  if (j.tool_id === selectedJobTool) return "default";
+  if (j.state === "failed") return "destructive";
+  return "outline";
+}
+
+function selectedJobVariant(state: InstallJob["state"]): "default" | "destructive" | "secondary" {
+  if (state === "done") return "default";
+  if (state === "failed") return "destructive";
+  return "secondary";
+}
 
 const KIND_LABEL: Record<HostTool["kind"], string> = {
   apt: "系统源",
@@ -331,8 +350,8 @@ export default function HostEnvPage() {
         <CardContent id="install-proxy-settings" className="flex flex-col gap-4">
           {!loaded ? (
             <div className="space-y-2">
-              {Array.from({ length: 6 }).map((_, i) => (
-                <Skeleton key={i} className="h-8 w-full" />
+              {SKELETON_KEYS.map((k) => (
+                <Skeleton key={k} className="h-8 w-full" />
               ))}
             </div>
           ) : (
@@ -518,25 +537,24 @@ export default function HostEnvPage() {
                                   )}
                                 </TableCell>
                                 <TableCell className="text-right">
-                                  {!t.available && t.installable && installerReady && (
-                                    <Button
-                                      size="sm"
-                                      variant="outline"
-                                      disabled={installing}
-                                      onClick={() => install(t)}
-                                    >
-                                      {toolJobState(t.id) && !TERMINAL_STATES.has(toolJobState(t.id)!) ? (
-                                        <Loader2Icon className="animate-spin" />
-                                      ) : (
-                                        <DownloadIcon />
-                                      )}
-                                      {toolJobState(t.id) === "queued"
-                                        ? "排队中"
-                                        : toolJobState(t.id) === "running"
-                                          ? "安装中"
-                                          : "安装"}
-                                    </Button>
-                                  )}
+                                  {!t.available &&
+                                    t.installable &&
+                                    installerReady &&
+                                    (() => {
+                                      const st = toolJobState(t.id);
+                                      const active = st !== null && !TERMINAL_STATES.has(st);
+                                      return (
+                                        <Button
+                                          size="sm"
+                                          variant="outline"
+                                          disabled={installing}
+                                          onClick={() => install(t)}
+                                        >
+                                          {active ? <Loader2Icon className="animate-spin" /> : <DownloadIcon />}
+                                          {installBtnLabel(st)}
+                                        </Button>
+                                      );
+                                    })()}
                                 </TableCell>
                               </TableRow>
                             ))}
@@ -571,11 +589,7 @@ export default function HostEnvPage() {
                       className="focus:outline-none"
                       title={`${j.tool_name} · ${j.state}`}
                     >
-                      <Badge
-                        variant={
-                          j.tool_id === selectedJobTool ? "default" : j.state === "failed" ? "destructive" : "outline"
-                        }
-                      >
+                      <Badge variant={jobTabVariant(j, selectedJobTool)}>
                         {j.state === "running" && <Loader2Icon className="mr-1 size-3 animate-spin" />}
                         {j.tool_name}
                       </Badge>
@@ -612,17 +626,7 @@ export default function HostEnvPage() {
           <CardContent>
             <CardDescription className="mb-2 flex items-center gap-2">
               <span className="font-medium text-foreground">{selectedJob.tool_name}</span>
-              <Badge
-                variant={
-                  selectedJob.state === "done"
-                    ? "default"
-                    : selectedJob.state === "failed"
-                      ? "destructive"
-                      : "secondary"
-                }
-              >
-                {selectedJob.state}
-              </Badge>
+              <Badge variant={selectedJobVariant(selectedJob.state)}>{selectedJob.state}</Badge>
               {selectedJob.error && <span className="text-destructive">{selectedJob.error}</span>}
             </CardDescription>
             <pre

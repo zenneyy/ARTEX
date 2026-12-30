@@ -41,7 +41,7 @@ function fmtBytes(n: number): string {
 
 function fmtTime(iso: string): string {
   const d = new Date(iso);
-  return isNaN(d.getTime()) ? iso : d.toLocaleString();
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
 }
 
 export default function C2Page() {
@@ -237,7 +237,7 @@ export default function C2Page() {
               {savingCfg ? "保存中…" : "保存配置"}
             </Button>
             {cfg && (
-              <span className="text-muted-foreground ml-3 text-sm">
+              <span className="ml-3 text-muted-foreground text-sm">
                 当前：<b>{MODE_LABEL[cfg.mode] ?? cfg.mode}</b>
                 {cfg.ssh ? ` · ${cfg.ssh}` : ""}
               </span>
@@ -297,7 +297,7 @@ export default function C2Page() {
               {expanded === l.name && (
                 <div className="border-t">
                   {l.sessions.length === 0 ? (
-                    <p className="text-muted-foreground p-3 text-sm">尚无回连会话。</p>
+                    <p className="p-3 text-muted-foreground text-sm">尚无回连会话。</p>
                   ) : (
                     l.sessions.map((s) => <SessionRow key={s.id} s={s} />)
                   )}
@@ -354,10 +354,10 @@ function SessionRow({ s }: { s: ListenerSession }) {
         <span className="font-mono">{s.remote}</span>
         <span className="text-muted-foreground">接入 {fmtTime(s.connected_at)}</span>
         <span className="text-muted-foreground">{fmtBytes(Number(s.bytes_in))}</span>
-        <span className="text-muted-foreground grow text-right text-xs">{openView ? "收起" : "查看捕获内容"}</span>
+        <span className="grow text-right text-muted-foreground text-xs">{openView ? "收起" : "查看捕获内容"}</span>
       </button>
       {openView && (
-        <pre className="bg-muted mt-2 max-h-64 overflow-auto rounded p-2 text-xs whitespace-pre-wrap">
+        <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap rounded bg-muted p-2 text-xs">
           {s.preview || "（无捕获内容）"}
         </pre>
       )}

@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+
 import { ListTodo } from "lucide-react";
 
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -42,11 +43,18 @@ export function TodoPopover({
 
   // refetch on each open — todos change as the run progresses.
   React.useEffect(() => {
-    if (open) load();
+    if (open) void load();
   }, [open, load]);
 
   const disabled = seq == null;
   const MARK: Record<string, string> = { pending: "☐", in_progress: "▶", completed: "✔" };
+  const seen = new Map<string, number>();
+  const keyedTodos = (todos ?? []).map((t) => {
+    const sig = `${t.status}:${t.content}`;
+    const occ = (seen.get(sig) ?? 0) + 1;
+    seen.set(sig, occ);
+    return { key: `${sig}#${occ}`, todo: t };
+  });
   return (
     <Popover open={open} onOpenChange={disabled ? undefined : setOpen}>
       <PopoverTrigger asChild>
@@ -65,14 +73,15 @@ export function TodoPopover({
           最近 Todo{loading ? " · 加载中…" : ""}
         </p>
         {err && <p className="px-1 text-destructive text-xs">{err}</p>}
-        {todos && todos.length === 0 && !loading && (
-          <p className="px-1 text-muted-foreground text-xs">（空）</p>
-        )}
+        {todos && todos.length === 0 && !loading && <p className="px-1 text-muted-foreground text-xs">（空）</p>}
         <ul className="space-y-0.5">
-          {(todos ?? []).map((t, i) => (
+          {keyedTodos.map(({ key, todo: t }) => (
             <li
-              key={`${i}:${t.content}`}
-              className={cn("flex gap-1.5 px-1 text-xs", t.status === "completed" && "text-muted-foreground line-through")}
+              key={key}
+              className={cn(
+                "flex gap-1.5 px-1 text-xs",
+                t.status === "completed" && "text-muted-foreground line-through",
+              )}
             >
               <span className="shrink-0">{MARK[t.status] ?? "☐"}</span>
               <span className="break-words">{t.content}</span>

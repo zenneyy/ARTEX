@@ -93,19 +93,39 @@ export function AgentPromptChain({
     })();
   };
 
-  const body =
-    pc.loading && !pc.chain ? (
+  const onStageKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === "Escape" && pc.sel) {
+      e.stopPropagation();
+      const id = pc.sel;
+      void (async () => {
+        if (!(await pc.confirmDiscard())) return;
+        void pc.select(null);
+        requestAnimationFrame(() => {
+          pc.stageRef.current?.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`)?.focus();
+        });
+      })();
+    }
+  };
+
+  const skeletonGroups = ["g-1", "g-2", "g-3"];
+  const skeletonRows = ["r-1", "r-2", "r-3", "r-4"];
+
+  let body: React.ReactNode;
+  if (pc.loading && !pc.chain) {
+    body = (
       <div className="grid gap-2">
-        {Array.from({ length: 3 }).map((_, i) => (
-          <div key={i} className="grid gap-2">
+        {skeletonGroups.map((gk) => (
+          <div key={gk} className="grid gap-2">
             <div className="h-6 w-40 animate-pulse rounded bg-muted/60" />
-            {Array.from({ length: 4 }).map((__, j) => (
-              <div key={j} className="h-9 animate-pulse rounded-md border bg-muted/40" />
+            {skeletonRows.map((rk) => (
+              <div key={rk} className="h-9 animate-pulse rounded-md border bg-muted/40" />
             ))}
           </div>
         ))}
       </div>
-    ) : pc.error ? (
+    );
+  } else if (pc.error) {
+    body = (
       <div className="rounded-lg border border-red-700/40 bg-red-700/5 p-4 dark:border-red-400/40 dark:bg-red-400/5">
         <p className="font-medium text-red-700 text-sm dark:text-red-400">装配链读取失败</p>
         <p className="mt-1 text-muted-foreground text-xs">{pc.error}</p>
@@ -118,9 +138,11 @@ export function AgentPromptChain({
           <RefreshCwIcon className="size-3.5" /> 重试
         </Button>
       </div>
-    ) : !pc.chain ? (
-      <p className="p-4 text-center text-muted-foreground text-sm">（暂无装配数据）</p>
-    ) : (
+    );
+  } else if (!pc.chain) {
+    body = <p className="p-4 text-center text-muted-foreground text-sm">（暂无装配数据）</p>;
+  } else {
+    body = (
       <div
         className={cn(
           "grid min-h-0 flex-1 gap-0",
@@ -129,10 +151,11 @@ export function AgentPromptChain({
       >
         <div
           ref={pc.stageRef}
-          role="group"
+          role="application"
           aria-label="装配舞台"
           className="relative min-w-0 overflow-auto"
           onClick={onStageClick}
+          onKeyDown={onStageKeyDown}
         >
           {view === "map" ? <ChainMap pc={pc} /> : <ChainList pc={pc} />}
         </div>
@@ -145,6 +168,7 @@ export function AgentPromptChain({
         )}
       </div>
     );
+  }
 
   return (
     <div ref={wrapRef} className="flex min-h-0 flex-1 flex-col">

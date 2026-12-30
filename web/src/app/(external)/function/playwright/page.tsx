@@ -2,6 +2,8 @@
 
 import * as React from "react";
 
+import Image from "next/image";
+
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -245,7 +247,8 @@ export default function PlaywrightDashboardPage() {
     }
   };
 
-  const handleCanvasClick = (e: React.MouseEvent<HTMLImageElement>) => {
+  const handleCanvasClick = (e: React.MouseEvent<HTMLElement>) => {
+    if (e.detail === 0) return;
     const img = imgRef.current;
     if (!img || !activeId) return;
     const rect = img.getBoundingClientRect();
@@ -257,13 +260,13 @@ export default function PlaywrightDashboardPage() {
     void runAction({ cmd: "click", x, y, button: "left", click_count: 1 });
   };
 
-  const handleCanvasWheel = (e: React.WheelEvent<HTMLImageElement>) => {
+  const handleCanvasWheel = (e: React.WheelEvent<HTMLElement>) => {
     if (!activeId) return;
     e.preventDefault();
     void runAction({ cmd: "wheel", delta_x: e.deltaX, delta_y: e.deltaY });
   };
 
-  const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+  const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
     if (!captureKeys || !activeId) return;
     e.preventDefault();
     if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -375,8 +378,8 @@ export default function PlaywrightDashboardPage() {
     <div className="dark flex h-dvh w-screen overflow-hidden bg-[#16191f] text-zinc-100">
       {/* Left Rail: SESSIONS */}
       {!expandViewport ? (
-        <aside className="flex w-64 shrink-0 flex-col border-r border-zinc-800/90 bg-[#12151a]">
-          <div className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-800/90 px-3">
+        <aside className="flex w-64 shrink-0 flex-col border-zinc-800/90 border-r bg-[#12151a]">
+          <div className="flex h-11 shrink-0 items-center justify-between border-zinc-800/90 border-b px-3">
             <div className="flex items-center gap-2">
               <GlobeIcon className="size-3.5 text-emerald-500" />
               <span className="font-semibold text-[11px] text-zinc-300 tracking-wider">SESSIONS</span>
@@ -463,7 +466,7 @@ export default function PlaywrightDashboardPage() {
             </div>
 
             {savedStates.length > 0 ? (
-              <div className="border-t border-zinc-800/90 p-2">
+              <div className="border-zinc-800/90 border-t p-2">
                 <div className="px-2 pb-1.5 font-semibold text-[10px] text-zinc-500 tracking-wider">
                   SAVED AUTH PROFILES
                 </div>
@@ -515,7 +518,7 @@ export default function PlaywrightDashboardPage() {
       {/* Main Content Area: Top Toolbar + Launcher Strip + Dark Viewport + Bottom Actions */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[#181b21]">
         {/* Top Console Toolbar */}
-        <div className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-800/90 bg-[#14171d] px-3">
+        <div className="flex h-11 shrink-0 items-center justify-between border-zinc-800/90 border-b bg-[#14171d] px-3">
           <div className="flex items-center gap-1.5">
             <Button
               variant="ghost"
@@ -583,7 +586,7 @@ export default function PlaywrightDashboardPage() {
                 />
                 <Button
                   size="sm"
-                  className="h-7 bg-emerald-600 px-2.5 text-xs text-white hover:bg-emerald-500"
+                  className="h-7 bg-emerald-600 px-2.5 text-white text-xs hover:bg-emerald-500"
                   disabled={busy}
                   onClick={() => void handleSaveState()}
                 >
@@ -612,7 +615,7 @@ export default function PlaywrightDashboardPage() {
 
         {/* Collapsible Session Launcher Strip (clean non-overlapping responsive layout) */}
         {showLauncher ? (
-          <div className="shrink-0 border-b border-zinc-800/90 bg-[#14171d]/95 px-4 py-3">
+          <div className="shrink-0 border-zinc-800/90 border-b bg-[#14171d]/95 px-4 py-3">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12">
               <div className="min-w-0 space-y-1 lg:col-span-4">
                 <Label htmlFor="pw-url" className="text-xs text-zinc-300">
@@ -680,8 +683,11 @@ export default function PlaywrightDashboardPage() {
                 </Select>
               </div>
               <div className="flex items-end justify-between gap-2 lg:col-span-2">
-                <label className="flex cursor-pointer items-center gap-1.5 pb-1.5 text-xs text-zinc-300">
-                  <Checkbox checked={headless} onCheckedChange={(v) => setHeadless(v === true)} />
+                <label
+                  htmlFor="pw-headless"
+                  className="flex cursor-pointer items-center gap-1.5 pb-1.5 text-xs text-zinc-300"
+                >
+                  <Checkbox id="pw-headless" checked={headless} onCheckedChange={(v) => setHeadless(v === true)} />
                   Headless
                 </label>
                 <Button
@@ -702,7 +708,7 @@ export default function PlaywrightDashboardPage() {
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
             {activeSession ? (
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-zinc-800/90 bg-[#14171d] px-3 py-1.5">
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-zinc-800/90 border-b bg-[#14171d] px-3 py-1.5">
                 <Button
                   variant="outline"
                   size="icon"
@@ -750,8 +756,15 @@ export default function PlaywrightDashboardPage() {
                 >
                   Go
                 </Button>
-                <label className="ml-1 flex cursor-pointer items-center gap-1.5 text-xs text-zinc-300">
-                  <Checkbox checked={captureKeys} onCheckedChange={(v) => setCaptureKeys(v === true)} />
+                <label
+                  htmlFor="pw-capture-keys"
+                  className="ml-1 flex cursor-pointer items-center gap-1.5 text-xs text-zinc-300"
+                >
+                  <Checkbox
+                    id="pw-capture-keys"
+                    checked={captureKeys}
+                    onCheckedChange={(v) => setCaptureKeys(v === true)}
+                  />
                   <KeyboardIcon className="size-3.5" />
                   直通键盘
                 </label>
@@ -762,24 +775,31 @@ export default function PlaywrightDashboardPage() {
             <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-auto bg-[#1b1f26] p-4">
               {activeSession && snapshot?.screenshot ? (
                 <div className="flex w-full max-w-6xl flex-col gap-2">
-                  <div
-                    tabIndex={0}
+                  <button
+                    type="button"
+                    aria-label={snapshot.title || "Playwright live viewport"}
                     onKeyDown={handleViewportKeyDown}
-                    className={`relative overflow-hidden rounded-md border border-zinc-800 bg-black shadow-2xl outline-none ${
+                    onKeyUp={(e) => {
+                      if (captureKeys && e.key === " ") e.preventDefault();
+                    }}
+                    onClick={handleCanvasClick}
+                    onWheel={handleCanvasWheel}
+                    className={`relative block w-full overflow-hidden rounded-md border border-zinc-800 bg-black p-0 text-left shadow-2xl outline-none ${
                       captureKeys ? "ring-2 ring-emerald-500" : ""
                     }`}
                   >
-                    <img
+                    <Image
                       ref={imgRef}
                       src={`data:image/jpeg;base64,${snapshot.screenshot}`}
                       alt={snapshot.title || "Playwright live viewport"}
+                      width={snapshot.width || 1280}
+                      height={snapshot.height || 720}
+                      unoptimized
                       className={`block h-auto w-full select-none ${
                         lockedView ? "cursor-not-allowed opacity-90" : "cursor-crosshair"
                       }`}
-                      onClick={handleCanvasClick}
-                      onWheel={handleCanvasWheel}
                     />
-                  </div>
+                  </button>
 
                   {/* Quick text / password / OTP bar */}
                   <div className="flex flex-wrap items-center gap-1.5 rounded border border-zinc-800 bg-zinc-900/90 p-1.5">
@@ -835,8 +855,8 @@ export default function PlaywrightDashboardPage() {
             </div>
 
             {/* Bottom Actions Dock */}
-            <div className="flex h-44 shrink-0 flex-col border-t border-zinc-800/90 bg-[#12151a]">
-              <div className="flex h-8 shrink-0 items-center justify-between border-b border-zinc-800/90 px-3">
+            <div className="flex h-44 shrink-0 flex-col border-zinc-800/90 border-t bg-[#12151a]">
+              <div className="flex h-8 shrink-0 items-center justify-between border-zinc-800/90 border-b px-3">
                 <div className="flex items-center gap-2">
                   <TerminalIcon className="size-3.5 text-zinc-400" />
                   <span className="font-semibold text-xs text-zinc-200">Actions</span>
@@ -918,8 +938,8 @@ export default function PlaywrightDashboardPage() {
 
           {/* Right Collapsible Drawer: Auth Vault & Live Cookies/JWT */}
           {showVault ? (
-            <aside className="flex w-80 shrink-0 flex-col border-l border-zinc-800/90 bg-[#12151a]">
-              <div className="flex items-center justify-between border-b border-zinc-800/90 px-3 py-2">
+            <aside className="flex w-80 shrink-0 flex-col border-zinc-800/90 border-l bg-[#12151a]">
+              <div className="flex items-center justify-between border-zinc-800/90 border-b px-3 py-2">
                 <span className="font-semibold text-xs text-zinc-200">Auth Vault & Telemetry</span>
                 <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
                   <span>{cookies.length} Cookies</span>
@@ -1031,7 +1051,7 @@ export default function PlaywrightDashboardPage() {
 
                       {inspectedRaw ? (
                         <div className="mt-3 space-y-1.5 rounded-md border border-zinc-800 bg-zinc-900 p-2">
-                          <div className="flex items-center justify-between text-xs font-medium">
+                          <div className="flex items-center justify-between font-medium text-xs">
                             <span>{inspectedRaw.name}.json</span>
                             <Button
                               size="sm"
@@ -1068,7 +1088,7 @@ export default function PlaywrightDashboardPage() {
                       <div className="space-y-1.5">
                         {cookies.map((c) => (
                           <div key={`${c.domain}:${c.name}`} className="rounded border border-zinc-800 p-2 text-[11px]">
-                            <div className="flex items-center justify-between font-mono font-medium">
+                            <div className="flex items-center justify-between font-medium font-mono">
                               <span className="truncate">{c.name}</span>
                               <span className="text-[10px] text-zinc-500">{c.domain}</span>
                             </div>
@@ -1079,7 +1099,7 @@ export default function PlaywrightDashboardPage() {
                         ))}
                         {localEntries.map(([k, v]) => (
                           <div key={`ls:${k}`} className="rounded border border-zinc-800 p-2 text-[11px]">
-                            <div className="font-mono font-medium text-blue-400">LS: {k}</div>
+                            <div className="font-medium font-mono text-blue-400">LS: {k}</div>
                             <div className="mt-0.5 truncate font-mono text-zinc-400" title={String(v)}>
                               {String(v)}
                             </div>

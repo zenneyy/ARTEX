@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import Image from "next/image";
 import Link from "next/link";
 
 import {
@@ -154,6 +155,94 @@ function StatCard({
       {sub && <CardContent className="text-muted-foreground text-xs">{sub}</CardContent>}
     </Card>
   );
+}
+
+const SCOPE_PLACEHOLDER: Record<string, string> = {
+  company: "公司名或 id",
+  ip: "如 10.0.0.1 或 10.0.0.0/24",
+  cidr: "如 10.0.0.1 或 10.0.0.0/24",
+  icp: "如 京ICP备12345678号-1",
+  keyword: "如 企业名称关键词",
+};
+
+const ARTIFACT_PREVIEW_LABEL: Record<string, string> = {
+  pending: "预览生成中…",
+  failed: "预览失败",
+  skipped: "未生成预览",
+};
+
+const EMPTY_PROGRAM_FORM = {
+  platform: "",
+  handle: "",
+  scope: "",
+  excluded: "",
+  scanners: "",
+  rps: "",
+  exploitationMode: "non_destructive" as ExploitationMode,
+  dryRun: false,
+  allowRace: false,
+  allowedHosts: "",
+  deniedHosts: "",
+  windowStart: "",
+  windowEnd: "",
+  timezone: "",
+  maxConcurrent: "",
+  allowedTaxonomyCategories: [] as string[],
+  allowedSeverities: [] as string[],
+  excludedVulnClasses: "",
+  strictTaxonomy: false,
+  reportLanguage: "" as ReportLanguage | "",
+};
+
+type ProgramFormState = typeof EMPTY_PROGRAM_FORM;
+
+function programFormFromProfile(p: ProgramProfile | null): ProgramFormState {
+  return {
+    platform: p?.platform ?? "",
+    handle: p?.handle ?? "",
+    scope: (p?.scope ?? []).join("\n"),
+    excluded: (p?.excluded ?? []).join("\n"),
+    scanners: (p?.scanners_allowed ?? []).join(", "),
+    rps: p?.rps ? String(p.rps) : "",
+    exploitationMode: resolveExploitationMode(p),
+    dryRun: !!p?.dry_run,
+    allowRace: !!p?.allow_race,
+    allowedHosts: (p?.allowed_hosts ?? []).join("\n"),
+    deniedHosts: (p?.denied_hosts ?? []).join("\n"),
+    windowStart: p?.window_start ?? "",
+    windowEnd: p?.window_end ?? "",
+    timezone: p?.timezone ?? "",
+    maxConcurrent: p?.max_concurrent ? String(p.max_concurrent) : "",
+    allowedTaxonomyCategories: p?.allowed_taxonomy_categories ?? [],
+    allowedSeverities: deriveAllowedSeverities(p?.allowed_severities, p?.min_report_severity, p?.platform),
+    excludedVulnClasses: (p?.excluded_vuln_classes ?? []).join(", "),
+    strictTaxonomy: !!p?.strict_taxonomy,
+    reportLanguage: p?.report_language ?? "",
+  };
+}
+
+function formatCaptureLabel(snapshot: TaskEgressResponse["snapshot"] | undefined): string {
+  if (!snapshot) return "—";
+  if (!snapshot.capture.enabled) return "关闭";
+  if (snapshot.capture.effective) return "开启（监听正常）";
+  if (snapshot.capture.injected) return "开启（监听未就绪）";
+  return "开启（记录代理不可用）";
+}
+
+function formatRowAddress(r: NonNullable<TaskEgressResponse["snapshot"]>["roles"][number]): string {
+  if (r.kind === "direct") return "—（直连）";
+  if (!r.parse_ok) return "地址不可解析";
+  return r.address || "—";
+}
+
+function formatTaskAuthSubtitle(creds: TaskCredential[], cfg: TaskAuthConfigView | null): string {
+  if (creds.length > 0) {
+    return "多角色凭据池：worker 只看到 credential_id / 角色 / 健康状态，session_login 由平台解析秘密；连续鉴权失败会自动熔断。";
+  }
+  if (cfg?.enabled) {
+    return `旧版单账号：${cfg.method} ${cfg.login_url} · 用户名 ${cfg.username || "—"}${cfg.has_password ? " · 密码已保存（不回显）" : ""}${cfg.has_totp ? " · 含 TOTP" : ""}`;
+  }
+  return "未配置登录凭据。可添加 admin / user_a / user_b 等多角色，供越权对照使用。";
 }
 
 export function OverviewTab({ taskId }: { taskId: string }) {
@@ -439,7 +528,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   }, [taskId]);
 
   React.useEffect(() => {
-    void refreshOverview().catch(() => {});
+    void refreshOverview().catch(() => {
+      /* ignore */
+    });
     void loadScope();
     void loadTokens();
     void loadGoals();
@@ -897,17 +988,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </NativeSelect>
             <Input
               className="h-7 w-56 text-sm"
-              placeholder={
-                scopeKind === "company"
-                  ? "公司名或 id"
-                  : scopeKind === "ip" || scopeKind === "cidr"
-                    ? "如 10.0.0.1 或 10.0.0.0/24"
-                    : scopeKind === "icp"
-                      ? "如 京ICP备12345678号-1"
-                      : scopeKind === "keyword"
-                        ? "如 企业名称关键词"
-                        : "如 example.com"
-              }
+              placeholder={SCOPE_PLACEHOLDER[scopeKind] ?? "如 example.com"}
               value={scopeValueInput}
               onChange={(e) => setScopeValueInput(e.target.value)}
               onKeyDown={(e) => {
@@ -1554,72 +1635,6 @@ function egressAddressText(snapshot: TaskEgressSnapshot): string {
 // SRC/众测 program profile 卡（v0.4.112）：任务级元数据，默认未配置=零行为变化。
 // 保存后 invalidate agent bundle，下一次 planner/worker 装配生效；运行中的 run 不中断。
 function TaskProgramProfileCard({ taskId }: { taskId: string }) {
-  type Form = {
-    platform: string;
-    handle: string;
-    scope: string;
-    excluded: string;
-    scanners: string;
-    rps: string;
-    exploitationMode: ExploitationMode;
-    dryRun: boolean;
-    allowRace: boolean;
-    allowedHosts: string;
-    deniedHosts: string;
-    windowStart: string;
-    windowEnd: string;
-    timezone: string;
-    maxConcurrent: string;
-    allowedTaxonomyCategories: string[];
-    allowedSeverities: string[];
-    excludedVulnClasses: string;
-    strictTaxonomy: boolean;
-    reportLanguage: ReportLanguage | "";
-  };
-  const empty: Form = {
-    platform: "",
-    handle: "",
-    scope: "",
-    excluded: "",
-    scanners: "",
-    rps: "",
-    exploitationMode: "non_destructive",
-    dryRun: false,
-    allowRace: false,
-    allowedHosts: "",
-    deniedHosts: "",
-    windowStart: "",
-    windowEnd: "",
-    timezone: "",
-    maxConcurrent: "",
-    allowedTaxonomyCategories: [],
-    allowedSeverities: [],
-    excludedVulnClasses: "",
-    strictTaxonomy: false,
-    reportLanguage: "",
-  };
-  const fromProfile = (p: ProgramProfile | null): Form => ({
-    platform: p?.platform ?? "",
-    handle: p?.handle ?? "",
-    scope: (p?.scope ?? []).join("\n"),
-    excluded: (p?.excluded ?? []).join("\n"),
-    scanners: (p?.scanners_allowed ?? []).join(", "),
-    rps: p?.rps ? String(p.rps) : "",
-    exploitationMode: resolveExploitationMode(p),
-    dryRun: !!p?.dry_run,
-    allowRace: !!p?.allow_race,
-    allowedHosts: (p?.allowed_hosts ?? []).join("\n"),
-    deniedHosts: (p?.denied_hosts ?? []).join("\n"),
-    windowStart: p?.window_start ?? "",
-    windowEnd: p?.window_end ?? "",
-    timezone: p?.timezone ?? "",
-    maxConcurrent: p?.max_concurrent ? String(p.max_concurrent) : "",
-    allowedTaxonomyCategories: p?.allowed_taxonomy_categories ?? [],
-    allowedSeverities: deriveAllowedSeverities(p?.allowed_severities, p?.min_report_severity, p?.platform),
-    excludedVulnClasses: (p?.excluded_vuln_classes ?? []).join(", "),
-    strictTaxonomy: !!p?.strict_taxonomy,
-    reportLanguage: p?.report_language ?? "",
-  });
   const splitLines = (s: string) =>
     s
       .split(/\r?\n/)
@@ -1631,7 +1646,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
       .map((x) => x.trim())
       .filter(Boolean);
 
-  const [form, setForm] = React.useState<Form>(empty);
+  const [form, setForm] = React.useState<ProgramFormState>(EMPTY_PROGRAM_FORM);
   const [saved, setSaved] = React.useState<ProgramProfile | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
@@ -1645,7 +1660,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
       .then((r) => {
         if (!alive) return;
         setSaved(r.profile);
-        setForm(fromProfile(r.profile));
+        setForm(programFormFromProfile(r.profile));
         setError(false);
       })
       .catch(() => {
@@ -1664,7 +1679,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
     try {
       const r = await api.saveTaskProgramProfile(taskId, profile);
       setSaved(r.profile);
-      setForm(fromProfile(r.profile));
+      setForm(programFormFromProfile(r.profile));
       toast.success(r.profile ? "Program profile 已保存" : "Program profile 已清除");
     } catch (e) {
       toast.error(`保存失败：${(e as Error).message}`);
@@ -1831,17 +1846,19 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
               }
             />
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor="prog-handle" className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">Program handle</span>
                 <Input
+                  id="prog-handle"
                   value={form.handle}
                   onChange={(e) => setForm({ ...form, handle: e.target.value })}
                   placeholder="acme"
                 />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor="prog-rps" className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">目标 RPS（0=不限）</span>
                 <Input
+                  id="prog-rps"
                   type="number"
                   min={0}
                   max={DEFAULT_PROGRAM_PROFILE_LIMITS.maxRPS > 0 ? DEFAULT_PROGRAM_PROFILE_LIMITS.maxRPS : undefined}
@@ -1851,9 +1868,10 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
                   placeholder="2"
                 />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor="prog-scanners" className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">允许的扫描器（逗号分隔）</span>
                 <Input
+                  id="prog-scanners"
                   value={form.scanners}
                   onChange={(e) => setForm({ ...form, scanners: e.target.value })}
                   placeholder="nuclei, httpx"
@@ -1861,18 +1879,20 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
               </label>
             </div>
             <div className="grid gap-3 lg:grid-cols-2">
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor="prog-scope" className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">Program 公开 scope（每行一条，仅上下文）</span>
                 <Textarea
+                  id="prog-scope"
                   rows={3}
                   value={form.scope}
                   onChange={(e) => setForm({ ...form, scope: e.target.value })}
                   placeholder="example.com"
                 />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor="prog-excluded" className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">Excluded（每行一条，永不可测）</span>
                 <Textarea
+                  id="prog-excluded"
                   rows={3}
                   value={form.excluded}
                   onChange={(e) => setForm({ ...form, excluded: e.target.value })}
@@ -1881,20 +1901,22 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
               </label>
             </div>
             <div className="grid gap-3 lg:grid-cols-2">
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor="prog-allowed-hosts" className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">
                   原生 HTTP allowlist（每行 host，支持 *.example.com；空=不限）
                 </span>
                 <Textarea
+                  id="prog-allowed-hosts"
                   rows={3}
                   value={form.allowedHosts}
                   onChange={(e) => setForm({ ...form, allowedHosts: e.target.value })}
                   placeholder="example.com 或 *.api.example.com"
                 />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor="prog-denied-hosts" className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">原生 HTTP denylist（每行 host，优先于 allow）</span>
                 <Textarea
+                  id="prog-denied-hosts"
                   rows={3}
                   value={form.deniedHosts}
                   onChange={(e) => setForm({ ...form, deniedHosts: e.target.value })}
@@ -1903,17 +1925,19 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
               </label>
             </div>
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor="prog-window-start" className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">测试时间窗开始（HH:MM）</span>
                 <Input
+                  id="prog-window-start"
                   type="time"
                   value={form.windowStart}
                   onChange={(e) => setForm({ ...form, windowStart: e.target.value })}
                 />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor="prog-window-end" className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">测试时间窗结束（HH:MM）</span>
                 <Input
+                  id="prog-window-end"
                   type="time"
                   value={form.windowEnd}
                   onChange={(e) => setForm({ ...form, windowEnd: e.target.value })}
@@ -1929,9 +1953,10 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
                   emptyLabel="UTC（默认）"
                 />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm">
+              <label htmlFor="prog-max-concurrent" className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">原生 HTTP 并发上限（0=不限）</span>
                 <Input
+                  id="prog-max-concurrent"
                   type="number"
                   min={0}
                   max={
@@ -1946,27 +1971,28 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
               </label>
             </div>
             <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
-              <label className="flex items-center gap-2 text-sm">
+              <label htmlFor="prog-dry-run" className="flex items-center gap-2 text-sm">
                 <Switch
+                  id="prog-dry-run"
                   checked={form.dryRun}
                   onCheckedChange={(v) => {
                     const checked = !!v;
+                    let nextMode = form.exploitationMode;
+                    if (checked) nextMode = "dry_run";
+                    else if (form.exploitationMode === "dry_run") nextMode = "non_destructive";
                     setForm({
                       ...form,
                       dryRun: checked,
                       allowRace: checked ? false : form.allowRace,
-                      exploitationMode: checked
-                        ? "dry_run"
-                        : form.exploitationMode === "dry_run"
-                          ? "non_destructive"
-                          : form.exploitationMode,
+                      exploitationMode: nextMode,
                     });
                   }}
                 />
                 dry-run（原生 http_request 拒绝写方法）
               </label>
-              <label className="flex items-center gap-2 text-sm">
+              <label htmlFor="prog-allow-race" className="flex items-center gap-2 text-sm">
                 <Switch
+                  id="prog-allow-race"
                   checked={form.allowRace}
                   disabled={form.dryRun}
                   onCheckedChange={(v) => setForm({ ...form, allowRace: !!v })}
@@ -1978,7 +2004,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
                   variant="outline"
                   size="sm"
                   onClick={() => {
-                    setForm(empty);
+                    setForm(EMPTY_PROGRAM_FORM);
                     void persist({});
                   }}
                   disabled={saving}
@@ -2038,15 +2064,7 @@ function TaskEgressCard({ taskId, status }: { taskId: string; status?: string })
   const singleFixedUA = fixedValues.length === 1 ? (fixedValues[0] ?? "") : "";
   const chrome = singleFixedUA ? (singleFixedUA.match(/Chrome\/[\d.]+/)?.[0] ?? singleFixedUA) : "";
   const capturedAt = snapshot?.captured_at ? new Date(snapshot.captured_at).toLocaleString("zh-CN") : "";
-  const captureLabel = !snapshot
-    ? "—"
-    : snapshot.capture.enabled
-      ? snapshot.capture.effective
-        ? "开启（监听正常）"
-        : snapshot.capture.injected
-          ? "开启（监听未就绪）"
-          : "开启（记录代理不可用）"
-      : "关闭";
+  const captureLabel = formatCaptureLabel(snapshot);
 
   return (
     <Card>
@@ -2077,7 +2095,7 @@ function TaskEgressCard({ taskId, status }: { taskId: string; status?: string })
             尚未记录构建快照——任务首次运行并构建 Agent 后生成；归档/恢复后的任务需下次运行才会重新记录。
           </p>
         )}
-        {data && data.built && data.compatible === false && (
+        {data?.built && data.compatible === false && (
           <p className="text-muted-foreground text-sm">
             {data.reason === "unsupported_schema_version"
               ? `该回执由更新版本的平台写入（schema v${data.schema_version ?? "?"}），当前界面无法解析；升级平台后即可查看。`
@@ -2122,7 +2140,7 @@ function TaskEgressCard({ taskId, status }: { taskId: string; status?: string })
                     className={
                       snapshot.capture.effective
                         ? "text-muted-foreground text-xs"
-                        : "text-xs text-amber-600 dark:text-amber-500"
+                        : "text-amber-600 text-xs dark:text-amber-500"
                     }
                   >
                     {snapshot.capture.note}
@@ -2188,7 +2206,7 @@ function TaskEgressCard({ taskId, status }: { taskId: string; status?: string })
                             <Badge variant={egressBadgeVariant(r.kind)}>{EGRESS_KIND_LABEL[r.kind] ?? r.kind}</Badge>
                           </td>
                           <td className="max-w-[18rem] truncate py-1 font-mono" title={r.address || "—"}>
-                            {r.kind === "direct" ? "—（直连）" : !r.parse_ok ? "地址不可解析" : r.address || "—"}
+                            {formatRowAddress(r)}
                           </td>
                         </tr>
                       ))}
@@ -2371,20 +2389,14 @@ function TaskAuthCard({ taskId }: { taskId: string }) {
             </Button>
           ) : null}
         </CardTitle>
-        <CardDescription>
-          {creds.length > 0
-            ? "多角色凭据池：worker 只看到 credential_id / 角色 / 健康状态，session_login 由平台解析秘密；连续鉴权失败会自动熔断。"
-            : cfg?.enabled
-              ? `旧版单账号：${cfg.method} ${cfg.login_url} · 用户名 ${cfg.username || "—"}${cfg.has_password ? " · 密码已保存（不回显）" : ""}${cfg.has_totp ? " · 含 TOTP" : ""}`
-              : "未配置登录凭据。可添加 admin / user_a / user_b 等多角色，供越权对照使用。"}
-        </CardDescription>
+        <CardDescription>{formatTaskAuthSubtitle(creds, cfg)}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-3 text-sm">
-        {creds.length > 0 ? (
+        {creds.length > 0 && (
           <div className="flex flex-col gap-2">
             {creds.map((c) => (
               <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-md border p-2.5">
-                <span className="font-mono text-xs text-muted-foreground">#{c.id}</span>
+                <span className="font-mono text-muted-foreground text-xs">#{c.id}</span>
                 <span className="font-medium">{c.role}</span>
                 {statusBadge(c.status)}
                 <span className="text-muted-foreground text-xs">
@@ -2431,7 +2443,8 @@ function TaskAuthCard({ taskId }: { taskId: string }) {
               </p>
             ) : null}
           </div>
-        ) : cfg?.enabled && result ? (
+        )}
+        {creds.length === 0 && cfg?.enabled && result && (
           <div className="text-sm">
             <span className={result.ok ? "text-emerald-600" : "text-red-600"}>
               {result.ok ? "登录成功" : "登录未通过"}
@@ -2441,7 +2454,7 @@ function TaskAuthCard({ taskId }: { taskId: string }) {
               · {result.detail} · {result.elapsed_ms}ms
             </span>
           </div>
-        ) : null}
+        )}
       </CardContent>
 
       <TaskCredentialDialog
@@ -2486,7 +2499,9 @@ function TaskArtifactsCard({ taskId }: { taskId: string }) {
         .then((items) => {
           if (alive.v) setList(items);
         })
-        .catch(() => {}),
+        .catch(() => {
+          /* ignore */
+        }),
     [taskId],
   );
   React.useEffect(() => {
@@ -2504,7 +2519,9 @@ function TaskArtifactsCard({ taskId }: { taskId: string }) {
       .then((fs) => {
         if (alive) setFindings(fs);
       })
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
     return () => {
       alive = false;
     };
@@ -2643,16 +2660,14 @@ function TaskArtifactsCard({ taskId }: { taskId: string }) {
     { key: "data", label: `数据 ${dataFiles.length}` },
     { key: "file", label: `其他 ${files.length}` },
   ];
-  const visibleIDs =
-    filter === "image"
-      ? images.map((a) => a.id)
-      : filter === "document"
-        ? documents.map((a) => a.id)
-        : filter === "data"
-          ? dataFiles.map((a) => a.id)
-          : filter === "file"
-            ? files.map((a) => a.id)
-            : list.map((a) => a.id);
+  const visibleSource = (() => {
+    if (filter === "image") return images;
+    if (filter === "document") return documents;
+    if (filter === "data") return dataFiles;
+    if (filter === "file") return files;
+    return list;
+  })();
+  const visibleIDs = visibleSource.map((a) => a.id);
   const selectVisible = () => setSelected((cur) => Array.from(new Set([...cur, ...visibleIDs])));
   return (
     <>
@@ -2756,11 +2771,13 @@ function TaskArtifactsCard({ taskId }: { taskId: string }) {
                           <span className="line-clamp-2 break-all">{a.name}</span>
                         </span>
                       ) : (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
+                        <Image
                           src={thumbUrl(a.id)}
                           alt={a.note || a.name}
+                          width={240}
+                          height={240}
                           loading="lazy"
+                          unoptimized
                           onError={() => setBroken((b) => ({ ...b, [a.id]: true }))}
                           className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
                         />
@@ -2787,14 +2804,7 @@ function TaskArtifactsCard({ taskId }: { taskId: string }) {
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
                 {documents.map((a) => {
                   const ready = a.preview_state === "ready" && (a.preview_pages ?? 0) > 0;
-                  const stateText =
-                    a.preview_state === "pending"
-                      ? "预览生成中…"
-                      : a.preview_state === "failed"
-                        ? "预览失败"
-                        : a.preview_state === "skipped"
-                          ? "未生成预览"
-                          : "点击生成预览";
+                  const stateText = ARTIFACT_PREVIEW_LABEL[a.preview_state ?? ""] ?? "点击生成预览";
                   return (
                     <div key={a.id} className="relative">
                       <button
@@ -2807,11 +2817,13 @@ function TaskArtifactsCard({ taskId }: { taskId: string }) {
                         title={a.preview_error || a.note || a.name}
                       >
                         {ready ? (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
+                          <Image
                             src={previewUrl(a.id, 1)}
                             alt={a.note || a.name}
+                            width={320}
+                            height={420}
                             loading="lazy"
+                            unoptimized
                             className="h-full w-full object-cover object-top transition-transform duration-200 group-hover:scale-105"
                           />
                         ) : (

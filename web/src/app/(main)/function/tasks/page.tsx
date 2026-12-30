@@ -246,15 +246,22 @@ function taskStalled(task: Task, nowSec: number): boolean {
   return nowSec - last > TASK_STALL_SECONDS;
 }
 
+function resolveCreateCapabilityLevel(capChoice: string, capLevel: number): number {
+  if (capChoice === "inherit") return 0;
+  if (capChoice === "finite_max") return CAPABILITY_LEVEL_FINITE_MAX;
+  if (capChoice === "unlimited") return CAPABILITY_LEVEL_UNLIMITED;
+  return normalizeTaskCapabilityLevel(capLevel);
+}
+
 function taskDuration(task: Task, nowSec: number): number {
   const start = task.created_unix ?? 0;
   if (!start) return 0;
-  const end =
-    task.status === "running"
-      ? nowSec
-      : task.completed_unix && task.completed_unix > 0
-        ? task.completed_unix
-        : (task.last_activity_unix ?? 0);
+  let end = task.last_activity_unix ?? 0;
+  if (task.status === "running") {
+    end = nowSec;
+  } else if (task.completed_unix && task.completed_unix > 0) {
+    end = task.completed_unix;
+  }
   return end > start ? end - start : 0;
 }
 
@@ -1126,29 +1133,30 @@ export default function TasksPage() {
                 />
               </div>
 
-              {tasks.length === 0 ? (
-                llmReady === false ? (
-                  // 冷启动第一屏：没配 LLM 时空列表只会让人茫然——直接给出下一步。
-                  <div className="mx-4 flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed py-16 text-center lg:mx-6">
-                    <p className="font-medium text-sm text-foreground">先配置 LLM 通道，再创建第一个任务</p>
-                    <p className="text-muted-foreground max-w-md text-sm">
-                      探索由 LLM 多 Agent 驱动：没有可用通道，任务创建后也无法推进。 支持 Anthropic / OpenAI / 任意
-                      OpenAI 兼容网关，建议配 ≥2 个通道开启轮询。
-                    </p>
-                    <Button asChild size="sm">
-                      <Link href="/system/llm">去配置 LLM</Link>
-                    </Button>
-                  </div>
-                ) : (
-                  <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
-                    暂无任务，点击右上角「新建任务」开始。
-                  </div>
-                )
-              ) : filtered.length === 0 ? (
+              {tasks.length === 0 && llmReady === false && (
+                // 冷启动第一屏：没配 LLM 时空列表只会让人茫然——直接给出下一步。
+                <div className="mx-4 flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed py-16 text-center lg:mx-6">
+                  <p className="font-medium text-foreground text-sm">先配置 LLM 通道，再创建第一个任务</p>
+                  <p className="max-w-md text-muted-foreground text-sm">
+                    探索由 LLM 多 Agent 驱动：没有可用通道，任务创建后也无法推进。 支持 Anthropic / OpenAI / 任意 OpenAI
+                    兼容网关，建议配 ≥2 个通道开启轮询。
+                  </p>
+                  <Button asChild size="sm">
+                    <Link href="/system/llm">去配置 LLM</Link>
+                  </Button>
+                </div>
+              )}
+              {tasks.length === 0 && llmReady !== false && (
+                <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
+                  暂无任务，点击右上角「新建任务」开始。
+                </div>
+              )}
+              {tasks.length > 0 && filtered.length === 0 && (
                 <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
                   没有匹配的任务。
                 </div>
-              ) : (
+              )}
+              {tasks.length > 0 && filtered.length > 0 && (
                 <>
                   {/* 手机端（<md）卡片列表：表格 1624px 宽，在手机上只剩 ID/操作两列。
                     卡片把名称/状态/描述/目标进度/漏洞数/时长/Token/操作都放在一屏内。 */}
@@ -1531,27 +1539,31 @@ const TaskRow = React.memo(function TaskRow({
         })()}
       </TableCell>
       <TableCell className="text-center text-xs tabular-nums">
-        {task.in_flight && task.in_flight > 0 ? (
-          <span className="font-medium text-foreground">{task.in_flight}</span>
-        ) : task.status === "running" && taskStalled(task, nowSec) ? (
-          // 0 个 Worker 但任务还是 running —— 多半是 planner 卡住了。
-          //
-          // 为什么要有这个提示：planner 的规划轮是串行的，某一轮卡住（比如上游
-          // 半开连接）就再也不会有新的意图被派发，worker 领不到活就陆续收工，
-          // 最后「运行中 Worker」恒为 0。此时任务状态仍是 running，看起来像
-          // 「在跑但没人干活」——和「任务真的跑完了」在界面上没区别。
-          //
-          // 实测（线上 2026-10-20）：planner 卡住后 6 小时零规划轮、零新意图，
-          // 界面只显示「运行中 Worker 0」，完全看不出任务已经僵死。
-          <span
-            className="font-medium text-amber-600 dark:text-amber-400"
-            title={`已 ${fmtDuration(nowSec - (task.last_activity_unix ?? nowSec))} 无任何活动——planner 可能已卡住（可暂停/恢复任务触发重新规划）`}
-          >
-            疑似卡住
-          </span>
-        ) : (
-          <span className="text-muted-foreground">0</span>
-        )}
+        {(() => {
+          if (task.in_flight && task.in_flight > 0) {
+            return <span className="font-medium text-foreground">{task.in_flight}</span>;
+          }
+          if (task.status === "running" && taskStalled(task, nowSec)) {
+            // 0 个 Worker 但任务还是 running —— 多半是 planner 卡住了。
+            //
+            // 为什么要有这个提示：planner 的规划轮是串行的，某一轮卡住（比如上游
+            // 半开连接）就再也不会有新的意图被派发，worker 领不到活就陆续收工，
+            // 最后「运行中 Worker」恒为 0。此时任务状态仍是 running，看起来像
+            // 「在跑但没人干活」——和「任务真的跑完了」在界面上没区别。
+            //
+            // 实测（线上 2026-10-20）：planner 卡住后 6 小时零规划轮、零新意图，
+            // 界面只显示「运行中 Worker 0」，完全看不出任务已经僵死。
+            return (
+              <span
+                className="font-medium text-amber-600 dark:text-amber-400"
+                title={`已 ${fmtDuration(nowSec - (task.last_activity_unix ?? nowSec))} 无任何活动——planner 可能已卡住（可暂停/恢复任务触发重新规划）`}
+              >
+                疑似卡住
+              </span>
+            );
+          }
+          return <span className="text-muted-foreground">0</span>;
+        })()}
       </TableCell>
       <TableCell className="whitespace-nowrap text-right text-muted-foreground text-xs tabular-nums">
         {fmtDateTime(task.created_unix)}
@@ -1886,13 +1898,13 @@ function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task,
         className="min-w-0 truncate rounded-sm hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         title={task.name?.trim() ? task.name : task.description}
       >
-        {task.name?.trim() ? (
-          task.name
-        ) : task.description?.trim() ? (
-          <span className="line-clamp-1 text-muted-foreground">{task.description}</span>
-        ) : (
-          <span className="text-muted-foreground">未命名</span>
-        )}
+        {(() => {
+          if (task.name?.trim()) return task.name;
+          if (task.description.trim()) {
+            return <span className="line-clamp-1 text-muted-foreground">{task.description}</span>;
+          }
+          return <span className="text-muted-foreground">未命名</span>;
+        })()}
       </Link>
       <Button
         type="button"
@@ -1962,8 +1974,9 @@ function TaskControlButton({
 }) {
   const [pending, setPending] = React.useState(false);
   const action = taskControlAction(task);
-  const label =
-    action === "resume" ? "继续任务" : task.peak_hold && !task.paused ? "峰谷暂停中（点击锁定手动暂停）" : "暂停任务";
+  let label = "暂停任务";
+  if (action === "resume") label = "继续任务";
+  else if (task.peak_hold && !task.paused) label = "峰谷暂停中（点击锁定手动暂停）";
   return (
     <Button
       size="icon"
@@ -2371,18 +2384,20 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
             </>
           )}
         </div>
-        {loading ? (
+        {loading && (
           <div className="flex justify-center py-20">
             <Spinner />
           </div>
-        ) : archives.length === 0 ? (
+        )}
+        {!loading && archives.length === 0 && (
           <Empty className="mx-4 border border-dashed lg:mx-6">
             <EmptyHeader>
               <EmptyTitle>暂无任务归档</EmptyTitle>
               <EmptyDescription>暂停或终态任务可从当前任务列表归档。</EmptyDescription>
             </EmptyHeader>
           </Empty>
-        ) : (
+        )}
+        {!loading && archives.length > 0 && (
           <Table className="**:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4">
             <TableHeader className="[&_tr]:border-t">
               <TableRow>
@@ -3400,7 +3415,8 @@ function CategoryManagementSheet({
     void moveTask(task, destination.slice("category:".length));
   }
 
-  const saveLabel = saving ? "保存中" : selectedView === "new" ? "创建分类" : "保存修改";
+  let saveLabel = selectedView === "new" ? "创建分类" : "保存修改";
+  if (saving) saveLabel = "保存中";
 
   return (
     <>
@@ -3821,14 +3837,9 @@ function CreateTaskSheet({
         ...(rpsNum > 0 ? { rps: rpsNum } : {}),
         ...(maxConcNum > 0 ? { max_concurrent: Math.floor(maxConcNum) } : {}),
         ...(progWindowStart.trim() && progWindowEnd.trim()
-          ? {
-              window_start: progWindowStart.trim(),
-              window_end: progWindowEnd.trim(),
-              ...(progTimezone.trim() ? { timezone: progTimezone.trim() } : {}),
-            }
-          : progTimezone.trim()
-            ? { timezone: progTimezone.trim() }
-            : {}),
+          ? { window_start: progWindowStart.trim(), window_end: progWindowEnd.trim() }
+          : {}),
+        ...(progTimezone.trim() ? { timezone: progTimezone.trim() } : {}),
       };
       const hasOptProfile = Object.keys(optProfile).length > 0;
       const enabledCreds = credSlots.filter((s) => s.enabled).map((s) => draftSlotToCredentialInput(s));
@@ -3889,14 +3900,7 @@ function CreateTaskSheet({
         credentials: enabledCreds.length ? enabledCreds : undefined,
         verifyCredentials: enabledCreds.length > 0 && verifyCredsOnCreate,
         targetArtifacts: targetArtifacts.length ? targetArtifacts : undefined,
-        capabilityLevel:
-          capChoice === "inherit"
-            ? 0
-            : capChoice === "finite_max"
-              ? CAPABILITY_LEVEL_FINITE_MAX
-              : capChoice === "unlimited"
-                ? CAPABILITY_LEVEL_UNLIMITED
-                : normalizeTaskCapabilityLevel(capLevel),
+        capabilityLevel: resolveCreateCapabilityLevel(capChoice, capLevel),
         capabilityOverrides: Object.keys(capOverrides).length > 0 ? capOverrides : undefined,
         stealthMode: stealthOverride,
       });
@@ -4071,7 +4075,7 @@ function CreateTaskSheet({
               <CollapsibleTrigger asChild>
                 <button
                   type="button"
-                  className="flex w-full items-center justify-between text-left text-sm font-medium"
+                  className="flex w-full items-center justify-between text-left font-medium text-sm"
                 >
                   <span className="flex items-center gap-2">
                     <SmartphoneIcon className="size-4 text-emerald-500" />
@@ -4079,7 +4083,10 @@ function CreateTaskSheet({
                     多平面目标产物：Android APK / URL 与 浏览器扩展（可选，可与 Web 组合）
                   </span>
                   <span className="text-muted-foreground text-xs">
-                    {artifactsExpanded ? "收起" : androidEnabled || extEnabled ? "已配置" : "展开"}
+                    {(() => {
+                      if (artifactsExpanded) return "收起";
+                      return androidEnabled || extEnabled ? "已配置" : "展开";
+                    })()}
                   </span>
                 </button>
               </CollapsibleTrigger>
@@ -4087,8 +4094,12 @@ function CreateTaskSheet({
                 {/* Android APK / Direct URL / Play Store / Physical Device */}
                 <div className="space-y-2.5 rounded-md border bg-muted/20 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="flex items-center gap-2 font-medium text-sm">
-                      <Checkbox checked={androidEnabled} onCheckedChange={(v) => setAndroidEnabled(!!v)} />
+                    <label htmlFor="create-android-enabled" className="flex items-center gap-2 font-medium text-sm">
+                      <Checkbox
+                        id="create-android-enabled"
+                        checked={androidEnabled}
+                        onCheckedChange={(v) => setAndroidEnabled(!!v)}
+                      />
                       Android 目标（APK / XAPK / 直链 URL / Play Store / 包名）
                     </label>
                     <div className="flex items-center gap-1.5 text-[11px]">
@@ -4150,8 +4161,9 @@ function CreateTaskSheet({
                           value={androidPackage}
                           onChange={(e) => setAndroidPackage(e.target.value)}
                         />
-                        <label className="flex items-center gap-1.5 text-xs">
+                        <label htmlFor="create-android-install" className="flex items-center gap-1.5 text-xs">
                           <Checkbox
+                            id="create-android-install"
                             checked={androidInstallToDevice}
                             onCheckedChange={(v) => setAndroidInstallToDevice(!!v)}
                           />
@@ -4165,8 +4177,12 @@ function CreateTaskSheet({
                 {/* Browser Extension (Chrome / Chromium / Edge / Firefox) */}
                 <div className="space-y-2.5 rounded-md border bg-muted/20 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="flex items-center gap-2 font-medium text-sm">
-                      <Checkbox checked={extEnabled} onCheckedChange={(v) => setExtEnabled(!!v)} />
+                    <label htmlFor="create-ext-enabled" className="flex items-center gap-2 font-medium text-sm">
+                      <Checkbox
+                        id="create-ext-enabled"
+                        checked={extEnabled}
+                        onCheckedChange={(v) => setExtEnabled(!!v)}
+                      />
                       浏览器扩展目标（.crx / .xpi / .zip / Chrome·Edge·Firefox 商店链接）
                     </label>
                     <Badge variant="outline" className="font-mono text-[10px]">
@@ -4218,9 +4234,11 @@ function CreateTaskSheet({
                           <div className="flex flex-wrap gap-2">
                             {extEngines.map((eng) => {
                               const checked = extSelectedEngines.includes(eng.engine);
+                              const engId = `create-ext-engine-${eng.engine}`;
                               return (
                                 <label
                                   key={eng.engine}
+                                  htmlFor={engId}
                                   title={eng.notes || eng.driver || eng.binary || ""}
                                   className={cn(
                                     "flex items-center gap-1.5 rounded border px-2 py-1 text-xs",
@@ -4228,6 +4246,7 @@ function CreateTaskSheet({
                                   )}
                                 >
                                   <Checkbox
+                                    id={engId}
                                     disabled={!eng.available}
                                     checked={checked && eng.available}
                                     onCheckedChange={(v) => {
@@ -4281,8 +4300,9 @@ function CreateTaskSheet({
             <Field>
               <FieldLabel htmlFor="task-auth-url">目标登录凭据（可选）</FieldLabel>
               <div className="grid gap-2">
-                <label className="flex items-center gap-2 text-sm">
+                <label htmlFor="create-auth-enabled" className="flex items-center gap-2 text-sm">
                   <Checkbox
+                    id="create-auth-enabled"
                     checked={authCfg.enabled}
                     onCheckedChange={(v) => setAuthCfg((c) => ({ ...c, enabled: !!v }))}
                   />
@@ -4445,7 +4465,7 @@ function CreateTaskSheet({
                 </div>
                 <div className="grid gap-2 rounded-md border p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <Label className="text-sm font-medium">闭环能力等级（可选覆盖）</Label>
+                    <Label className="font-medium text-sm">闭环能力等级（可选覆盖）</Label>
                     <Select
                       value={capChoice}
                       onValueChange={(v) => setCapChoice(v as "inherit" | "slider" | "finite_max" | "unlimited")}
@@ -4489,7 +4509,7 @@ function CreateTaskSheet({
                     </div>
                   )}
                   <div className="grid gap-1.5 pt-1">
-                    <Label className="text-xs text-muted-foreground">Stealth Mode（正交隐蔽调速）</Label>
+                    <Label className="text-muted-foreground text-xs">Stealth Mode（正交隐蔽调速）</Label>
                     <Select
                       value={stealthOverride}
                       onValueChange={(v) => {
@@ -4560,8 +4580,12 @@ function CreateTaskSheet({
                           onChange={(e) => setStealthBackoffMaxMs(e.target.value)}
                           placeholder="最大退避 ms"
                         />
-                        <label className="flex items-center gap-1.5 text-[11px]">
+                        <label
+                          htmlFor="create-stealth-suppress-brute"
+                          className="flex items-center gap-1.5 text-[11px]"
+                        >
                           <Checkbox
+                            id="create-stealth-suppress-brute"
                             checked={stealthSuppressBrute}
                             onCheckedChange={(c) => setStealthSuppressBrute(!!c)}
                           />
@@ -4615,7 +4639,7 @@ function CreateTaskSheet({
               <CollapsibleTrigger asChild>
                 <button
                   type="button"
-                  className="flex w-full items-center justify-between text-left text-sm font-medium"
+                  className="flex w-full items-center justify-between text-left font-medium text-sm"
                 >
                   <span>Program 速率、域名白黑名单与时间窗（高级，可选）</span>
                   <span className="text-muted-foreground text-xs">{progExpanded ? "收起" : "展开"}</span>
@@ -4700,8 +4724,9 @@ function CreateTaskSheet({
                   )}
                 </div>
                 <div className="flex flex-wrap gap-4 text-xs">
-                  <label className="flex items-center gap-1.5">
+                  <label htmlFor="create-prog-dry-run" className="flex items-center gap-1.5">
                     <Checkbox
+                      id="create-prog-dry-run"
                       checked={progDryRun}
                       onCheckedChange={(v) => {
                         const checked = !!v;
@@ -4716,8 +4741,9 @@ function CreateTaskSheet({
                     />
                     dry-run（禁用写方法）
                   </label>
-                  <label className="flex items-center gap-1.5">
+                  <label htmlFor="create-prog-allow-race" className="flex items-center gap-1.5">
                     <Checkbox
+                      id="create-prog-allow-race"
                       checked={progAllowRace}
                       disabled={progDryRun}
                       onCheckedChange={(v) => setProgAllowRace(!!v)}

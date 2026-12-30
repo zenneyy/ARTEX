@@ -6,16 +6,12 @@
 
 import * as React from "react";
 
+import Image from "next/image";
+
 import { Maximize2Icon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 interface ZoomState {
   scale: number;
@@ -48,9 +44,14 @@ export function ZoomableImageDialog({
   const dragRef = React.useRef<{ startX: number; startY: number; baseX: number; baseY: number } | null>(null);
   const [dragging, setDragging] = React.useState(false);
 
-  // 打开时重置
+  // 打开时重置（含 src 翻页切换时重置）
+  const prevSrcRef = React.useRef(src);
   React.useEffect(() => {
-    if (open) setZoom({ scale: 1, x: 0, y: 0 });
+    const srcChanged = prevSrcRef.current !== src;
+    prevSrcRef.current = src;
+    if (open || srcChanged) {
+      if (open) setZoom({ scale: 1, x: 0, y: 0 });
+    }
   }, [open, src]);
 
   const handleWheel = React.useCallback((e: React.WheelEvent) => {
@@ -89,6 +90,11 @@ export function ZoomableImageDialog({
     setDragging(false);
   }, []);
 
+  let cursor = "default";
+  if (zoom.scale > 1) {
+    cursor = dragging ? "grabbing" : "grab";
+  }
+
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="flex max-h-[90dvh] flex-col sm:max-w-5xl">
@@ -97,21 +103,25 @@ export function ZoomableImageDialog({
           {description ? <DialogDescription className="break-all">{description}</DialogDescription> : null}
         </DialogHeader>
         <div
-          className="relative flex-1 overflow-hidden rounded-md border bg-black/5 select-none"
+          role="application"
+          aria-label={title}
+          className="relative flex-1 select-none overflow-hidden rounded-md border bg-black/5"
           onWheel={handleWheel}
           onDoubleClick={handleDoubleClick}
           onMouseDown={handleMouseDown}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
           onMouseLeave={handleMouseUp}
-          style={{ cursor: zoom.scale > 1 ? (dragging ? "grabbing" : "grab") : "default", minHeight: "300px" }}
+          style={{ cursor, minHeight: "300px" }}
         >
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
+          <Image
             src={src}
             alt={title}
+            width={0}
+            height={0}
+            unoptimized
             draggable={false}
-            className="mx-auto max-h-[62vh] w-auto max-w-full origin-center object-contain transition-transform duration-100"
+            className="mx-auto h-auto max-h-[62vh] w-auto max-w-full origin-center object-contain transition-transform duration-100"
             style={{
               transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})`,
             }}

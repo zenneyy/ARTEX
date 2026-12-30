@@ -4,6 +4,7 @@
 // are passed through and formatted at the call site.
 
 import type { ChatMention } from "@/lib/chat-mentions";
+import { deleteClientCookie } from "@/lib/cookie.client";
 import { MOCK } from "@/lib/mock/enabled";
 import type {
   ActiveFindingRetest,
@@ -210,6 +211,12 @@ import type {
   WorkspaceListing,
 } from "@/lib/types";
 
+function reportMimeType(format: ReportExportFormat): string {
+  if (format === "html") return "text/html";
+  if (format === "md") return "text/markdown";
+  return "application/octet-stream";
+}
+
 function handleUnauthorizedResponse(path: string, message: string): never {
   const isSessionInvalid = message === "未授权" || /token|expired|unauthorized/i.test(message);
   const preserveAuthForm = path === "/auth/login" || (path === "/auth/change-password" && !isSessionInvalid);
@@ -217,7 +224,7 @@ function handleUnauthorizedResponse(path: string, message: string): never {
     try {
       localStorage.removeItem("artex_token");
       sessionStorage.removeItem("artex_user_meta");
-      document.cookie = "artex_token=; path=/; max-age=0";
+      deleteClientCookie("artex_token");
     } catch {
       // Ignore storage restrictions.
     }
@@ -1195,9 +1202,10 @@ export const api = {
     } else if (opts.scope === "filtered" && opts.filters) {
       for (const [k, v] of findingFilterParams(opts.filters)) p.set(k, v);
     }
+    const ext = opts.format === "csv" || opts.format === "json" ? opts.format : "txt";
     const { blob, filename } = await fetchBlob(`/exploration/findings/export?${p.toString()}`, () => ({
       blob: new Blob(["# ARTEX Findings Export (demo)\n"], { type: "text/plain" }),
-      filename: `findings-export.${opts.format === "csv" ? "csv" : opts.format === "json" ? "json" : "txt"}`,
+      filename: `findings-export.${ext}`,
     }));
     triggerBlobDownload(blob, filename ?? "findings-export");
   },
@@ -1820,12 +1828,12 @@ export const api = {
   downloadTaskReport: async (task: string, format: ReportExportFormat = "docx", lang?: "en" | "zh") => {
     const qs = new URLSearchParams();
     if (task) qs.set("task", task);
-    if (format && format !== "docx") qs.set("format", format);
+    if (format !== "docx") qs.set("format", format);
     if (lang) qs.set("lang", lang);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     const { blob, filename } = await fetchBlob(`/report/export${suffix}`, () => ({
       blob: new Blob([mockReport(task)], {
-        type: format === "html" ? "text/html" : format === "md" ? "text/markdown" : "application/octet-stream",
+        type: reportMimeType(format),
       }),
       filename: `artex-report-${task || "active"}-${new Date().toISOString().slice(0, 10)}.${format}`,
     }));
@@ -1838,12 +1846,12 @@ export const api = {
   // 单漏洞报告导出（md / docx / pdf / html）
   downloadFindingReport: async (id: number | string, format: ReportExportFormat = "docx", lang?: "en" | "zh") => {
     const qs = new URLSearchParams();
-    if (format && format !== "docx") qs.set("format", format);
+    if (format !== "docx") qs.set("format", format);
     if (lang) qs.set("lang", lang);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     const { blob, filename } = await fetchBlob(`/findings/${enc(id)}/export${suffix}`, () => ({
       blob: new Blob([`# ARTEX Finding #${id} (${format.toUpperCase()})\n`], {
-        type: format === "html" ? "text/html" : format === "md" ? "text/markdown" : "application/octet-stream",
+        type: reportMimeType(format),
       }),
       filename: `artex-finding-${id}-${new Date().toISOString().slice(0, 10)}.${format}`,
     }));

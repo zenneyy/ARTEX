@@ -11,10 +11,14 @@ import { setAppDirty } from "@/lib/dirty-state";
 import type { AgentPromptChain as AgentPromptChainData } from "@/lib/types";
 import { copyText as writeClipboardText } from "@/lib/utils";
 
+function fallback<T>(value: T | null | undefined, def: T): T {
+  return value ?? def;
+}
+
 // Go 的 nil slice 序列化成 null；mock 模式未知路由返回 {}。取数后统一补形，
 // 下游的 .map/.length/filter 才不用各自判空。
 function normalizeChain(data: AgentPromptChainData): AgentPromptChainData {
-  const tools = data.tools ?? {
+  const tools = fallback(data.tools, {
     builtin: [],
     custom: [],
     traffic: [],
@@ -22,8 +26,8 @@ function normalizeChain(data: AgentPromptChainData): AgentPromptChainData {
     deferred_names: [],
     excluded: [],
     total: 0,
-  };
-  const llm = data.llm ?? {
+  });
+  const llm = fallback(data.llm, {
     profile_id: null,
     name: "",
     model: "",
@@ -38,32 +42,32 @@ function normalizeChain(data: AgentPromptChainData): AgentPromptChainData {
     prompt_active: false,
     default_prompt_mode: "",
     default_prompt_chars: 0,
-  };
+  });
   return {
     ...data,
-    agent_key: data.agent_key ?? "",
-    agent_kind: data.agent_kind ?? "builtin",
+    agent_key: fallback(data.agent_key, ""),
+    agent_kind: fallback(data.agent_kind, "builtin"),
     llm,
-    totals: data.totals ?? { segments: 0, chars: 0, est_tokens: 0 },
-    segments: data.segments ?? [],
-    mcp: (data.mcp ?? []).map((m) => ({ ...m, tools: m.tools ?? [] })),
-    skills: (data.skills ?? []).map((s) => ({
+    totals: fallback(data.totals, { segments: 0, chars: 0, est_tokens: 0 }),
+    segments: fallback(data.segments, []),
+    mcp: fallback(data.mcp, []).map((m) => ({ ...m, tools: fallback(m.tools, []) })),
+    skills: fallback(data.skills, []).map((s) => ({
       ...s,
-      mcp_gated: s.mcp_gated ?? [],
-      index_state: s.index_state ?? (s.in_index ? "described" : "absent"),
+      mcp_gated: fallback(s.mcp_gated, []),
+      index_state: fallback(s.index_state, s.in_index ? "described" : "absent"),
     })),
-    warnings: data.warnings ?? [],
-    static_only: data.static_only ?? true,
-    prompt_max_runes: data.prompt_max_runes ?? 0,
+    warnings: fallback(data.warnings, []),
+    static_only: fallback(data.static_only, true),
+    prompt_max_runes: fallback(data.prompt_max_runes, 0),
     tools: {
       ...tools,
-      builtin: tools.builtin ?? [],
-      custom: tools.custom ?? [],
-      traffic: tools.traffic ?? [],
-      shell: tools.shell ?? [],
-      deferred_names: tools.deferred_names ?? [],
-      excluded: tools.excluded ?? [],
-      total: tools.total ?? 0,
+      builtin: fallback(tools.builtin, []),
+      custom: fallback(tools.custom, []),
+      traffic: fallback(tools.traffic, []),
+      shell: fallback(tools.shell, []),
+      deferred_names: fallback(tools.deferred_names, []),
+      excluded: fallback(tools.excluded, []),
+      total: fallback(tools.total, 0),
     },
   };
 }
@@ -134,7 +138,12 @@ export function usePromptChain({
   // Declared BEFORE the loader: on mount it runs first (seq 1), then load takes
   // seq 2. On a key change it invalidates any in-flight response for the old key
   // before the new load starts.
+  const prevKeyRef = React.useRef<{ agentKey: string; profileId?: string } | null>(null);
   React.useEffect(() => {
+    if (prevKeyRef.current && prevKeyRef.current.agentKey === agentKey && prevKeyRef.current.profileId === profileId) {
+      return;
+    }
+    prevKeyRef.current = { agentKey, profileId };
     reqRef.current++;
     setChain(null);
     setExpanded(new Set());
@@ -171,8 +180,16 @@ export function usePromptChain({
     }
   }, []);
 
+  const lastLoadTriggerRef = React.useRef<string | null>(null);
   React.useEffect(() => {
-    if (active) void load();
+    if (!active) {
+      lastLoadTriggerRef.current = null;
+      return;
+    }
+    const trigger = `${agentKey}\u0000${profileId ?? ""}\u0000${reloadKey ?? 0}`;
+    if (lastLoadTriggerRef.current === trigger) return;
+    lastLoadTriggerRef.current = trigger;
+    void load();
   }, [active, agentKey, profileId, reloadKey, load]);
 
   const item = React.useCallback(
@@ -193,7 +210,13 @@ export function usePromptChain({
     [model],
   );
 
-  const topId = React.useCallback((id: string): string => parentOf(id)?.id ?? id, [parentOf]);
+  const topId = React.useCallback(
+    (id: string): string => {
+      const p = parentOf(id);
+      return p ? p.id : id;
+    },
+    [parentOf],
+  );
 
   const related = React.useCallback(
     (id: string): ChainItem[] => {
@@ -263,7 +286,7 @@ export function usePromptChain({
   // 没有 tabIndex=0 的落点，Tab 键直接跳过整块内容。
   React.useEffect(() => {
     if (focusId && !item(focusId)) setFocusIdState(null);
-  }, [model, focusId, item]);
+  }, [focusId, item]);
 
   const toggle = React.useCallback((id: string) => {
     setExpanded((prev) => {

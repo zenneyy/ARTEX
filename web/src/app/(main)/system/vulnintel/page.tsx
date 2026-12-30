@@ -147,7 +147,7 @@ export default function VulnintelPage() {
       });
       setSearchHits(r.hits ?? []);
     } catch (e) {
-      toast.error("检索失败: " + e);
+      toast.error(`检索失败: ${e}`);
     } finally {
       setSearchLoading(false);
     }
@@ -159,7 +159,7 @@ export default function VulnintelPage() {
       const r = await api.vulnintelRecent({ days: 14, limit: 30 });
       setSearchHits(r.hits ?? []);
     } catch (e) {
-      toast.error("查询近期高危失败: " + e);
+      toast.error(`查询近期高危失败: ${e}`);
     } finally {
       setSearchLoading(false);
     }
@@ -170,7 +170,7 @@ export default function VulnintelPage() {
       const res = await api.vulnintelGetCVE(cveId);
       setSelectedCVE(res);
     } catch (e) {
-      toast.error("加载 CVE 详情失败: " + e);
+      toast.error(`加载 CVE 详情失败: ${e}`);
     }
   };
 
@@ -196,7 +196,7 @@ export default function VulnintelPage() {
       toast.success("配置已保存，下一轮同步生效");
       load(false);
     } catch (e) {
-      toast.error("保存失败: " + e);
+      toast.error(`保存失败: ${e}`);
     } finally {
       setSaving(false);
     }
@@ -209,7 +209,7 @@ export default function VulnintelPage() {
       toast.success("凭据已清除");
       load(false);
     } catch (e) {
-      toast.error("清除失败: " + e);
+      toast.error(`清除失败: ${e}`);
     } finally {
       setSaving(false);
     }
@@ -221,7 +221,7 @@ export default function VulnintelPage() {
       await api.vulnintelSyncNow();
       toast.success("已触发同步，稍后刷新查看水位");
     } catch (e) {
-      toast.error("触发失败: " + e);
+      toast.error(`触发失败: ${e}`);
     } finally {
       setSyncing(false);
     }
@@ -234,7 +234,7 @@ export default function VulnintelPage() {
       await api.vulnintelSyncCancel();
       toast.success("已发出中断请求，正在收尾");
     } catch (e) {
-      toast.error("中断失败: " + e);
+      toast.error(`中断失败: ${e}`);
     } finally {
       setCancelling(false);
     }
@@ -249,7 +249,7 @@ export default function VulnintelPage() {
       if (bad === 0) toast.success("所有数据源连通正常");
       else toast.warning(`${bad} 个数据源不可用，展开看修复建议`);
     } catch (e) {
-      toast.error("检测失败: " + e);
+      toast.error(`检测失败: ${e}`);
     } finally {
       setProbing(false);
     }
@@ -263,7 +263,7 @@ export default function VulnintelPage() {
       toast.success(on ? "已开启同步" : "已关闭同步");
       load();
     } catch (e) {
-      toast.error("设置失败: " + e);
+      toast.error(`设置失败: ${e}`);
     } finally {
       setSaving(false);
     }
@@ -276,7 +276,7 @@ export default function VulnintelPage() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <ShieldAlertIcon className="size-5" />
-          <h1 className="text-lg font-semibold">漏洞情报</h1>
+          <h1 className="font-semibold text-lg">漏洞情报</h1>
           {status && (
             <Badge variant={status.enabled ? "default" : "secondary"}>{status.enabled ? "同步开启" : "同步关闭"}</Badge>
           )}
@@ -289,7 +289,7 @@ export default function VulnintelPage() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" size="sm" onClick={probe} disabled={probing}>
-            <PlugZapIcon className={"mr-1 size-4" + (probing ? " animate-pulse" : "")} />
+            <PlugZapIcon className={`mr-1 size-4${probing ? "animate-pulse" : ""}`} />
             测试连通性
           </Button>
           {status?.sync_running && (
@@ -299,61 +299,61 @@ export default function VulnintelPage() {
             </Button>
           )}
           <Button variant="outline" size="sm" onClick={syncNow} disabled={syncing}>
-            <RefreshCwIcon className={"mr-1 size-4" + (syncing ? " animate-spin" : "")} />
+            <RefreshCwIcon className={`mr-1 size-4${syncing ? "animate-spin" : ""}`} />
             立即同步
           </Button>
           <Button variant="outline" size="sm" onClick={() => load(false)} disabled={loading}>
-            <RefreshCwIcon className={"mr-1 size-4" + (loading ? " animate-spin" : "")} />
+            <RefreshCwIcon className={`mr-1 size-4${loading ? "animate-spin" : ""}`} />
             刷新
           </Button>
         </div>
       </div>
 
-      {error && <p className="text-sm text-destructive">{error}</p>}
+      {error && <p className="text-destructive text-sm">{error}</p>}
 
       {status && (
         <>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="flex items-center gap-2 text-sm font-medium text-muted-foreground">
+                <CardTitle className="flex items-center gap-2 font-medium text-muted-foreground text-sm">
                   <DatabaseIcon className="size-4" /> CVE 记录
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-2xl font-semibold tabular-nums">{status.counts.cves.toLocaleString()}</p>
+                <p className="font-semibold text-2xl tabular-nums">{status.counts.cves.toLocaleString()}</p>
               </CardContent>
             </Card>
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">KEV 在野利用</CardTitle>
+                <CardTitle className="font-medium text-muted-foreground text-sm">KEV 在野利用</CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-2xl font-semibold tabular-nums text-red-500">{status.counts.kev.toLocaleString()}</p>
+                <p className="font-semibold text-2xl text-red-500 tabular-nums">{status.counts.kev.toLocaleString()}</p>
               </CardContent>
             </Card>
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">PoC 仓库</CardTitle>
+                <CardTitle className="font-medium text-muted-foreground text-sm">PoC 仓库</CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-2xl font-semibold tabular-nums">{status.counts.pocs.toLocaleString()}</p>
+                <p className="font-semibold text-2xl tabular-nums">{status.counts.pocs.toLocaleString()}</p>
               </CardContent>
             </Card>
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">GHSA 公告</CardTitle>
+                <CardTitle className="font-medium text-muted-foreground text-sm">GHSA 公告</CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-2xl font-semibold tabular-nums">{(status.counts.ghsa ?? 0).toLocaleString()}</p>
+                <p className="font-semibold text-2xl tabular-nums">{(status.counts.ghsa ?? 0).toLocaleString()}</p>
               </CardContent>
             </Card>
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">EPSS 已评分</CardTitle>
+                <CardTitle className="font-medium text-muted-foreground text-sm">EPSS 已评分</CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-2xl font-semibold tabular-nums">
+                <p className="font-semibold text-2xl tabular-nums">
                   {(status.coverage?.epss?.scored ?? status.counts.epss ?? 0).toLocaleString()}
                 </p>
                 <p className="text-muted-foreground text-xs">
@@ -365,7 +365,7 @@ export default function VulnintelPage() {
 
           <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="text-sm font-medium">同步配置</CardTitle>
+              <CardTitle className="font-medium text-sm">同步配置</CardTitle>
               <CardDescription className="text-xs">
                 凭据只写不读：留空表示保持当前值不变。改完点「保存配置」，下一轮同步生效。
               </CardDescription>
@@ -388,7 +388,7 @@ export default function VulnintelPage() {
                     {cfg?.nvd_key_set && (
                       <button
                         type="button"
-                        className="text-xs text-destructive hover:underline"
+                        className="text-destructive text-xs hover:underline"
                         onClick={() => void clearSecret("nvd")}
                       >
                         清除 Key
@@ -411,7 +411,7 @@ export default function VulnintelPage() {
                     {cfg?.github_token_set && (
                       <button
                         type="button"
-                        className="text-xs text-destructive hover:underline"
+                        className="text-destructive text-xs hover:underline"
                         onClick={() => void clearSecret("github")}
                       >
                         清除 Token
@@ -531,7 +531,7 @@ export default function VulnintelPage() {
 
           <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="text-sm font-medium">同步状态</CardTitle>
+              <CardTitle className="font-medium text-sm">同步状态</CardTitle>
             </CardHeader>
             <CardContent>
               <div className="overflow-x-auto">
@@ -557,7 +557,7 @@ export default function VulnintelPage() {
                       <tr key={s.source} className="border-b align-top last:border-0">
                         <td className="py-2 pr-4">{SOURCE_LABEL[s.source] ?? s.source}</td>
                         <td className="py-2 pr-4 tabular-nums">{fmtTime(s.last_sync_at)}</td>
-                        <td className="py-2 pr-4 text-xs text-muted-foreground">{s.cursor || "—"}</td>
+                        <td className="py-2 pr-4 text-muted-foreground text-xs">{s.cursor || "—"}</td>
                         <td className="py-2 pr-4 tabular-nums">{s.total_synced.toLocaleString()}</td>
                         <td className="py-2 pr-4">
                           {s.last_error ? (
@@ -568,7 +568,7 @@ export default function VulnintelPage() {
                               </Badge>
                               <p className="max-w-xl text-muted-foreground text-xs">{s.last_error}</p>
                               {s.error_hint && (
-                                <p className="max-w-xl text-xs text-amber-600 dark:text-amber-400">
+                                <p className="max-w-xl text-amber-600 text-xs dark:text-amber-400">
                                   建议：{s.error_hint}
                                 </p>
                               )}
@@ -587,7 +587,7 @@ export default function VulnintelPage() {
 
           <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="flex items-center gap-2 text-sm font-medium">
+              <CardTitle className="flex items-center gap-2 font-medium text-sm">
                 <FolderGitIcon className="size-4" /> nuclei 模板库
               </CardTitle>
             </CardHeader>
@@ -615,7 +615,7 @@ export default function VulnintelPage() {
           {probeRows.length > 0 && (
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="flex items-center gap-2 text-sm font-medium">
+                <CardTitle className="flex items-center gap-2 font-medium text-sm">
                   <ActivityIcon className="size-4" /> 连通性自检
                 </CardTitle>
               </CardHeader>
@@ -656,7 +656,7 @@ export default function VulnintelPage() {
           )}
           <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="text-sm font-medium">漏洞与 PoC 本地情报检索（只读）</CardTitle>
+              <CardTitle className="font-medium text-sm">漏洞与 PoC 本地情报检索（只读）</CardTitle>
               <CardDescription className="text-xs">
                 直接检索已同步本地 CVE / KEV / EPSS / GHSA 情报库与 Nuclei 模板关联（KEV &gt; EPSS &gt; CVSS 排序）。
               </CardDescription>
@@ -709,7 +709,7 @@ export default function VulnintelPage() {
                           className="cursor-pointer border-b hover:bg-muted/30"
                           onClick={() => void openCVE(h.cve_id)}
                         >
-                          <td className="p-2 font-mono font-medium text-primary">{h.cve_id}</td>
+                          <td className="p-2 font-medium font-mono text-primary">{h.cve_id}</td>
                           <td className="p-2">{h.severity}</td>
                           <td className="p-2 tabular-nums">{h.cvss_score?.toFixed(1) ?? "—"}</td>
                           <td className="p-2 tabular-nums">
@@ -726,7 +726,7 @@ export default function VulnintelPage() {
               {selectedCVE && (
                 <div className="space-y-2 rounded-md border bg-muted/20 p-3 text-xs">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-sm font-semibold">
+                    <span className="font-mono font-semibold text-sm">
                       {selectedCVE.detail.cve_id} · {selectedCVE.detail.severity}
                       {selectedCVE.detail.cvss_score !== undefined ? ` (${selectedCVE.detail.cvss_score})` : ""}
                     </span>

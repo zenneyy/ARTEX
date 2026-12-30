@@ -49,6 +49,7 @@ import type { AndroidLabConfig, AndroidLiveEvent, AndroidSurfaceSnapshot } from 
 import { copyText } from "@/lib/utils";
 
 interface LogcatItem {
+  id: number;
   line: string;
   status: string;
   ts: number;
@@ -83,6 +84,7 @@ function statusVariant(status: string): "default" | "secondary" | "destructive" 
 }
 
 export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string; active?: boolean }) {
+  const uid = React.useId();
   const [wsConnected, setWsConnected] = React.useState(false);
   const [screenConnected, setScreenConnected] = React.useState(false);
   const [screenError, setScreenError] = React.useState("");
@@ -109,6 +111,7 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
   const wsRef = React.useRef<WebSocket | null>(null);
   const frameSizeRef = React.useRef({ width: 1080, height: 2400 });
   const dragStartRef = React.useRef<{ x: number; y: number } | null>(null);
+  const logcatSeqRef = React.useRef(0);
 
   const numericTaskId = taskId && Number(taskId) > 0 ? Number(taskId) : undefined;
 
@@ -167,7 +170,8 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
           if (Array.isArray(msg.events)) setEvents(msg.events);
           if (msg.surface) {
             setSurface(msg.surface);
-            if (msg.surface.package) setPkgInput((prev) => prev || msg.surface!.package);
+            const surfacePkg = msg.surface.package;
+            if (surfacePkg) setPkgInput((prev) => prev || surfacePkg);
           }
         } else if (msg.type === "mode") {
           setMode(normalizeAndroidControlMode(msg.mode));
@@ -176,7 +180,8 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
           setScreenError(msg.error || "");
         } else if (msg.type === "surface" && msg.surface) {
           setSurface(msg.surface);
-          if (msg.surface.package) setPkgInput((prev) => prev || msg.surface!.package);
+          const surfacePkg = msg.surface.package;
+          if (surfacePkg) setPkgInput((prev) => prev || surfacePkg);
         } else if (msg.type === "event" && msg.event) {
           const ev = msg.event;
           setEvents((prev) => [...prev.slice(-399), ev]);
@@ -185,9 +190,11 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
             window.setTimeout(() => setOverlayTouch(null), 2500);
           }
         } else if (msg.type === "logcat" && msg.line) {
+          const line = msg.line;
+          const itemId = ++logcatSeqRef.current;
           setLogcatLines((prev) => [
             ...prev.slice(-299),
-            { line: msg.line!, status: msg.status || "info", ts: msg.ts || 0 },
+            { id: itemId, line, status: msg.status || "info", ts: msg.ts || 0 },
           ]);
         } else if (msg.type === "error" && msg.error) {
           toast.error(msg.error);
@@ -355,7 +362,7 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
   const phases = React.useMemo(() => {
     const set = new Set(DEFAULT_PHASES);
     for (const ev of events) {
-      if (ev.phase && ev.phase.trim()) set.add(ev.phase.trim());
+      if (ev.phase?.trim()) set.add(ev.phase.trim());
     }
     return Array.from(set);
   }, [events]);
@@ -365,6 +372,16 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
     [events, phaseFilter, onlySignals],
   );
   const fridaEvents = React.useMemo(() => events.filter((e) => e.kind === "frida_event"), [events]);
+
+  let screenStatusText = "离线";
+  if (screenConnected) {
+    screenStatusText = "画面在线";
+  } else if (wsConnected) {
+    screenStatusText = "等待设备画面";
+  }
+
+  const exportedComponents = surface?.exported_components ?? [];
+  const deepLinks = surface?.deep_links ?? [];
 
   return (
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
@@ -383,7 +400,7 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                 </Badge>
               )}
               <Badge variant={screenConnected ? "secondary" : "outline"} className="text-[10px]">
-                {screenConnected ? "画面在线" : wsConnected ? "等待设备画面" : "离线"}
+                {screenStatusText}
               </Badge>
               <Badge variant={mode === "control" ? "destructive" : "outline"} className="text-[10px]">
                 {mode === "control" ? "接管控制" : "实时观摩"}
@@ -679,8 +696,8 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                     ))}
                   </SelectContent>
                 </Select>
-                <label className="flex items-center gap-1.5">
-                  <Switch checked={onlySignals} onCheckedChange={setOnlySignals} />
+                <label htmlFor={`${uid}-only-signals`} className="flex items-center gap-1.5">
+                  <Switch id={`${uid}-only-signals`} checked={onlySignals} onCheckedChange={setOnlySignals} />
                   <span>仅看高信号 / 异常 / 崩溃</span>
                 </label>
               </div>
@@ -731,7 +748,7 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                               size="icon"
                               variant="ghost"
                               className="size-6 shrink-0"
-                              onClick={() => copyCommand(ev.command!)}
+                              onClick={() => void copyCommand(ev.command ?? "")}
                             >
                               <CopyIcon className="size-3" />
                             </Button>
@@ -812,20 +829,19 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                     点击「开启实时 Logcat」捕获应用日志、泄露指示器与原生崩溃堆栈。
                   </p>
                 ) : (
-                  logcatLines.map((item, i) => (
-                    <div
-                      key={i}
-                      className={`break-all py-0.5 ${
-                        item.status === "crash"
-                          ? "text-red-400"
-                          : item.status === "vuln_signal"
-                            ? "text-amber-300"
-                            : "text-zinc-300"
-                      }`}
-                    >
-                      {item.line}
-                    </div>
-                  ))
+                  logcatLines.map((item) => {
+                    let itemTone = "text-zinc-300";
+                    if (item.status === "crash") {
+                      itemTone = "text-red-400";
+                    } else if (item.status === "vuln_signal") {
+                      itemTone = "text-amber-300";
+                    }
+                    return (
+                      <div key={item.id} className={`break-all py-0.5 ${itemTone}`}>
+                        {item.line}
+                      </div>
+                    );
+                  })
                 )}
               </ScrollArea>
             </TabsContent>
@@ -898,12 +914,12 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                       {surface.framework && <Badge variant="secondary">{surface.framework}</Badge>}
                     </div>
 
-                    {(surface.exported_components ?? []).length > 0 && (
+                    {exportedComponents.length > 0 && (
                       <div className="space-y-1.5">
-                        <div className="font-medium">导出组件 ({surface.exported_components!.length})</div>
-                        {surface.exported_components!.map((c, idx) => (
+                        <div className="font-medium">导出组件 ({exportedComponents.length})</div>
+                        {exportedComponents.map((c) => (
                           <div
-                            key={idx}
+                            key={`${c.kind || "component"}-${c.name || ""}-${c.authorities || ""}`}
                             className="flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-1.5"
                           >
                             <div className="font-mono">
@@ -951,12 +967,12 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                       </div>
                     )}
 
-                    {(surface.deep_links ?? []).length > 0 && (
+                    {deepLinks.length > 0 && (
                       <div className="space-y-1.5">
-                        <div className="font-medium">Deep Links ({surface.deep_links!.length})</div>
-                        {surface.deep_links!.map((dl, idx) => (
+                        <div className="font-medium">Deep Links ({deepLinks.length})</div>
+                        {deepLinks.map((dl) => (
                           <div
-                            key={idx}
+                            key={dl}
                             className="flex items-center justify-between gap-2 rounded border px-2.5 py-1.5"
                           >
                             <span className="truncate font-mono">{dl}</span>

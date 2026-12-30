@@ -195,7 +195,7 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
             />
           </div>
           {profilesLoaded && profiles.length === 0 && (
-            <p className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-700 dark:text-amber-300 text-xs">
+            <p className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-700 text-xs dark:text-amber-300">
               提示：尚未配置 LLM 通道，仍可先行批量入队；请前往「系统 → LLM」激活通道后再推进任务。
             </p>
           )}
@@ -222,7 +222,7 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
               placeholder="单任务超时（分钟，0=默认）"
             />
           </div>
-          <label className="flex items-center gap-2 text-xs text-muted-foreground">
+          <label className="flex items-center gap-2 text-muted-foreground text-xs">
             <input type="checkbox" checked={autopilot} onChange={(e) => setAutopilot(e.target.checked)} />
             新建任务立即开启自主推进
           </label>

@@ -119,12 +119,12 @@ function entryToForm(e: KnowledgeEntry): FormState {
     title: e.title,
     description: e.description,
     detail: e.detail,
-    commandsText: (e.commands ?? []).join("\n"),
-    tagsText: (e.tags ?? []).join(", "),
+    commandsText: (Array.isArray(e.commands) ? e.commands : []).join("\n"),
+    tagsText: (Array.isArray(e.tags) ? e.tags : []).join(", "),
     layer: e.layer || "general",
     status: e.status || "draft",
     confidence: e.confidence || "observed",
-    source: e.source ?? "",
+    source: typeof e.source === "string" ? e.source : "",
     productsText: (e.products ?? []).join(", "),
     vulnClassesText: (e.vuln_classes ?? []).join(", "),
     platformsText: (e.platforms ?? []).join(", "),
@@ -188,13 +188,19 @@ function fmtTime(ts?: string) {
   });
 }
 
+function qualityBadgeVariant(score: number): "default" | "secondary" | "outline" {
+  if (score >= 0.7) return "default";
+  if (score >= 0.4) return "secondary";
+  return "outline";
+}
+
 function qualityBadge(score?: number) {
   if (typeof score !== "number") {
     return <span className="text-muted-foreground text-xs">—</span>;
   }
   return (
     <Badge
-      variant={score >= 0.7 ? "default" : score >= 0.4 ? "secondary" : "outline"}
+      variant={qualityBadgeVariant(score)}
       className="font-normal text-[10px] tabular-nums"
       title="启发式质量分（正文/命令/来源/证据强度）"
     >

@@ -1,6 +1,7 @@
 // chain-schematic 几何测试：布局规则 + 自检函数本身。
-import { checkGeometry, layoutSchematic, schematicInputFromModel, SCHEMATIC_G } from "./chain-schematic.ts";
+
 import { buildChainModel } from "./chain-model.ts";
+import { checkGeometry, layoutSchematic, SCHEMATIC_G, schematicInputFromModel } from "./chain-schematic.ts";
 import { strict as assert } from "node:assert";
 import test from "node:test";
 
@@ -128,10 +129,58 @@ test("schematicInputFromModel：模型顺序原样进入主干，代码固定段
       effort_source: "",
     },
     segments: [
-      { key: "body", title: "正文", kind: "body", source: "db", source_label: "DB", editable: false, present: true, available: true, order: 0, chars: 100, text: "" },
-      { key: "skill_index", title: "速查", kind: "skill_index", source: "host", source_label: "宿主", editable: false, present: true, available: true, order: 0, chars: 50, text: "" },
-      { key: "profile_prompt", title: "独立", kind: "profile_prompt", source: "profile", source_label: "配置", editable: false, present: true, available: true, order: 0, chars: 10, text: "" },
-      { key: "spec", title: "规约", kind: "code_tail", source: "code", source_label: "代码", editable: false, present: true, available: true, order: 0, chars: 20, text: "" },
+      {
+        key: "body",
+        title: "正文",
+        kind: "body",
+        source: "db",
+        source_label: "DB",
+        editable: false,
+        present: true,
+        available: true,
+        order: 0,
+        chars: 100,
+        text: "",
+      },
+      {
+        key: "skill_index",
+        title: "速查",
+        kind: "skill_index",
+        source: "host",
+        source_label: "宿主",
+        editable: false,
+        present: true,
+        available: true,
+        order: 0,
+        chars: 50,
+        text: "",
+      },
+      {
+        key: "profile_prompt",
+        title: "独立",
+        kind: "profile_prompt",
+        source: "profile",
+        source_label: "配置",
+        editable: false,
+        present: true,
+        available: true,
+        order: 0,
+        chars: 10,
+        text: "",
+      },
+      {
+        key: "spec",
+        title: "规约",
+        kind: "code_tail",
+        source: "code",
+        source_label: "代码",
+        editable: false,
+        present: true,
+        available: true,
+        order: 0,
+        chars: 20,
+        text: "",
+      },
     ],
     tools: { builtin: [], custom: [], traffic: [], shell: [], deferred_names: [], excluded: [], total: 3 },
     mcp: [],
@@ -148,7 +197,10 @@ test("schematicInputFromModel：模型顺序原样进入主干，代码固定段
     ["seg:body", "seg:skill_index", "seg:profile_prompt", "code", "model"],
   );
   assert.equal(input.trunk.find((t) => t.id === "code").boundaryBefore, true);
-  assert.deepEqual(input.sources.map((s) => s.id), ["skills", "llm"]);
+  assert.deepEqual(
+    input.sources.map((s) => s.id),
+    ["skills", "llm"],
+  );
   assert.deepEqual(input.sidecar, ["tools"]);
   assert.equal(input.hasExcluded, false);
   const g = layoutSchematic(input);

@@ -58,6 +58,34 @@ function formatTS(ts: number): string {
   return new Date(ts * 1000).toLocaleString();
 }
 
+function renderVerifyStatus(chk: SandboxVerifyReport["checks"][number]) {
+  if (chk.skipped) {
+    return (
+      <Badge variant="outline" className="gap-1 font-mono text-[10px]">
+        <SkipForwardIcon className="size-3" />
+        SKIP/OK
+      </Badge>
+    );
+  }
+  if (chk.passed) {
+    return (
+      <Badge
+        variant="secondary"
+        className="gap-1 bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+      >
+        <CheckCircle2Icon className="size-3" />
+        PASS
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="destructive" className="gap-1 font-mono text-[10px]">
+      <XCircleIcon className="size-3" />
+      FAIL
+    </Badge>
+  );
+}
+
 export default function SandboxContainersPage() {
   const [data, setData] = React.useState<SandboxStatusResponse | null>(null);
   const [verifyReport, setVerifyReport] = React.useState<SandboxVerifyReport | null>(null);
@@ -159,8 +187,11 @@ export default function SandboxContainersPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <label className="flex cursor-pointer items-center gap-2 rounded-md border bg-card px-3 py-1.5 text-xs">
-            <Switch checked={autoRefresh} onCheckedChange={setAutoRefresh} />
+          <label
+            htmlFor="sandbox-auto-refresh"
+            className="flex cursor-pointer items-center gap-2 rounded-md border bg-card px-3 py-1.5 text-xs"
+          >
+            <Switch id="sandbox-auto-refresh" checked={autoRefresh} onCheckedChange={setAutoRefresh} />
             <span>Auto-refresh</span>
           </label>
           <Button size="sm" onClick={() => void handleVerify()} disabled={verifying} className="gap-1.5">
@@ -263,7 +294,7 @@ export default function SandboxContainersPage() {
         <TabsContent value="containers" className="space-y-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
             <div className="relative flex-1">
-              <SearchIcon className="-translate-y-1/2 absolute top-1/2 left-3 size-4 text-muted-foreground" />
+              <SearchIcon className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
               <Input
                 className="pl-9"
                 placeholder="Search container name, role, hostname, network, or endpoint..."
@@ -320,7 +351,7 @@ export default function SandboxContainersPage() {
                             <Badge variant={c.scope === "Control" ? "outline" : "secondary"} className="text-[11px]">
                               {c.scope}
                             </Badge>
-                            <span className="font-mono font-medium text-sm">{c.name}</span>
+                            <span className="font-medium font-mono text-sm">{c.name}</span>
                             <span className="font-mono text-muted-foreground text-xs">
                               UID {c.uid}:{c.gid}
                             </span>
@@ -448,33 +479,13 @@ export default function SandboxContainersPage() {
                     <TableBody>
                       {verifyReport.checks.map((chk) => (
                         <TableRow key={chk.id}>
-                          <TableCell>
-                            {chk.skipped ? (
-                              <Badge variant="outline" className="gap-1 font-mono text-[10px]">
-                                <SkipForwardIcon className="size-3" />
-                                SKIP/OK
-                              </Badge>
-                            ) : chk.passed ? (
-                              <Badge
-                                variant="secondary"
-                                className="gap-1 bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
-                              >
-                                <CheckCircle2Icon className="size-3" />
-                                PASS
-                              </Badge>
-                            ) : (
-                              <Badge variant="destructive" className="gap-1 font-mono text-[10px]">
-                                <XCircleIcon className="size-3" />
-                                FAIL
-                              </Badge>
-                            )}
-                          </TableCell>
+                          <TableCell>{renderVerifyStatus(chk)}</TableCell>
                           <TableCell className="font-mono text-xs">{chk.plane}</TableCell>
                           <TableCell className="font-medium text-xs">{chk.name}</TableCell>
                           <TableCell className="max-w-md break-all font-mono text-[11px] text-muted-foreground">
                             {chk.detail}
                           </TableCell>
-                          <TableCell className="text-right font-mono text-xs text-muted-foreground">
+                          <TableCell className="text-right font-mono text-muted-foreground text-xs">
                             {chk.duration_ms}ms
                           </TableCell>
                         </TableRow>
@@ -537,27 +548,38 @@ export default function SandboxContainersPage() {
                   <div className="py-8 text-center text-muted-foreground text-xs">No security events recorded yet.</div>
                 ) : (
                   <div className="max-h-72 space-y-2 overflow-auto pr-1">
-                    {auditEvents.map((ev, idx) => (
-                      <div key={`${ev.ts}-${idx}`} className="rounded border p-2 text-xs">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5">
-                            <Badge variant="outline" className="font-mono text-[10px]">
-                              {ev.category}
-                            </Badge>
-                            <Badge
-                              variant={
-                                ev.severity === "high" || ev.severity === "critical" ? "destructive" : "secondary"
-                              }
-                              className="font-mono text-[10px]"
-                            >
-                              {ev.severity}
-                            </Badge>
+                    {(() => {
+                      const seen = new Map<string, number>();
+                      return auditEvents.map((ev) => {
+                        const base = `${ev.ts}-${ev.category}-${ev.severity}-${ev.detail}`;
+                        const seq = (seen.get(base) ?? 0) + 1;
+                        seen.set(base, seq);
+                        const evKey = seq === 1 ? base : `${base}#${seq}`;
+                        return (
+                          <div key={evKey} className="rounded border p-2 text-xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5">
+                                <Badge variant="outline" className="font-mono text-[10px]">
+                                  {ev.category}
+                                </Badge>
+                                <Badge
+                                  variant={
+                                    ev.severity === "high" || ev.severity === "critical" ? "destructive" : "secondary"
+                                  }
+                                  className="font-mono text-[10px]"
+                                >
+                                  {ev.severity}
+                                </Badge>
+                              </div>
+                              <span className="font-mono text-[10px] text-muted-foreground">{formatTS(ev.ts)}</span>
+                            </div>
+                            <div className="mt-1 break-all font-mono text-[11px] text-muted-foreground">
+                              {ev.detail}
+                            </div>
                           </div>
-                          <span className="font-mono text-[10px] text-muted-foreground">{formatTS(ev.ts)}</span>
-                        </div>
-                        <div className="mt-1 break-all font-mono text-[11px] text-muted-foreground">{ev.detail}</div>
-                      </div>
-                    ))}
+                        );
+                      });
+                    })()}
                   </div>
                 )}
               </CardContent>

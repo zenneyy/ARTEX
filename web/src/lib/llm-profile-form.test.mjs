@@ -8,10 +8,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "../..");
 
 test("LLM profile sheet uses single-screen manual configuration with auto context and vision ping", () => {
-  const sheet = fs.readFileSync(
-    path.join(WEB_ROOT, "src/app/(main)/system/llm/_components/profile-sheet.tsx"),
-    "utf8",
-  );
+  const sheet = fs.readFileSync(path.join(WEB_ROOT, "src/app/(main)/system/llm/_components/profile-sheet.tsx"), "utf8");
   assert.doesNotMatch(sheet, /llmPresets\(/);
   assert.doesNotMatch(sheet, /filteredPresets/);
   assert.doesNotMatch(sheet, /选厂商/);
@@ -25,5 +22,7 @@ test("LLM profile sheet uses single-screen manual configuration with auto contex
   // Thinking card sits in main body before the collapsed Advanced settings section.
   const thinkIdx = sheet.indexOf("thinkingSection");
   const advIdx = sheet.indexOf("const advancedSection");
-  assert.ok(thinkIdx > 0 && advIdx > 0 && sheet.lastIndexOf("{thinkingSection}") < sheet.lastIndexOf("{advancedSection}"));
+  assert.ok(
+    thinkIdx > 0 && advIdx > 0 && sheet.lastIndexOf("{thinkingSection}") < sheet.lastIndexOf("{advancedSection}"),
+  );
 });

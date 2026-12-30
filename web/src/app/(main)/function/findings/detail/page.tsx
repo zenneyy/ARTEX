@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import Image from "next/image";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 
@@ -616,7 +617,18 @@ export default function FindingDetailPage() {
 // FindingShots 漏洞现场截图（v0.4.9 起；v0.4.15 交互重做）：默认折叠，
 // 缩略图走服务端缩略图（原图太大，一次加载几十张会破图），悬停放大、
 // 点击弹层看细节；下载在弹层里单独给按钮。
+const PREVIEW_STATE_LABEL: Record<string, string> = {
+  pending: "预览生成中…",
+  failed: "预览失败",
+  skipped: "未生成预览",
+};
+
 function FindingShots({ taskId, findingId }: { taskId?: string; findingId: string }) {
+  if (!taskId) return null;
+  return <FindingShotsBody taskId={taskId} findingId={findingId} />;
+}
+
+function FindingShotsBody({ taskId, findingId }: { taskId: string; findingId: string }) {
   const [all, setAll] = React.useState<TaskArtifact[]>([]);
   const [expanded, setExpanded] = React.useState(false);
   const [preview, setPreview] = React.useState<TaskArtifact | null>(null);
@@ -626,11 +638,12 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
   const [pickSelected, setPickSelected] = React.useState<number[]>([]);
   const [picking, setPicking] = React.useState(false);
   const load = React.useCallback(() => {
-    if (!taskId) return;
     api
       .taskArtifacts(taskId)
       .then(setAll)
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
   }, [taskId]);
   React.useEffect(() => {
     load();
@@ -649,10 +662,10 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
   const otherOwn = all.filter((a) => String(a.finding_id ?? "") === findingId && a.kind !== "image" && !isDoc(a));
   // 可供挑选的任务级证据（未归属的图片/文档）。
   const candidates = all.filter((a) => !a.finding_id && (a.kind === "image" || isDoc(a)));
-  const thumbUrl = (id: number) => `${api.artifactUrl(taskId!, id)}?thumb=1`;
-  const fullUrl = (id: number) => api.artifactUrl(taskId!, id);
-  const downloadUrl = (id: number) => `${api.artifactUrl(taskId!, id)}?download=1`;
-  const previewUrl = (id: number, page: number) => api.artifactPreviewUrl(taskId!, id, page);
+  const thumbUrl = (id: number) => `${api.artifactUrl(taskId, id)}?thumb=1`;
+  const fullUrl = (id: number) => api.artifactUrl(taskId, id);
+  const downloadUrl = (id: number) => `${api.artifactUrl(taskId, id)}?download=1`;
+  const previewUrl = (id: number, page: number) => api.artifactPreviewUrl(taskId, id, page);
   const docLabel = (a: TaskArtifact) => {
     const ext = (a.name.split(".").pop() || "").toLowerCase();
     if (["doc", "docx", "odt", "rtf"].includes(ext) || a.kind === "document") return "Word";
@@ -720,23 +733,29 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
                       }
                     />
                     <span className="flex aspect-[4/3] items-center justify-center bg-muted/40">
-                      {a.kind === "image" ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
+                      {a.kind === "image" && (
+                        <Image
                           src={thumbUrl(a.id)}
                           alt={a.note || a.name}
+                          width={320}
+                          height={240}
                           loading="lazy"
+                          unoptimized
                           className="h-full w-full object-cover"
                         />
-                      ) : a.preview_state === "ready" ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
+                      )}
+                      {a.kind !== "image" && a.preview_state === "ready" && (
+                        <Image
                           src={previewUrl(a.id, 1)}
                           alt={a.note || a.name}
+                          width={320}
+                          height={240}
                           loading="lazy"
+                          unoptimized
                           className="h-full w-full object-cover object-top"
                         />
-                      ) : (
+                      )}
+                      {a.kind !== "image" && a.preview_state !== "ready" && (
                         <span className="p-2 text-center text-[11px] text-muted-foreground">
                           {a.preview_state === "pending" ? "预览生成中…" : "暂无预览"}
                         </span>
@@ -766,7 +785,6 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
       </DialogContent>
     </Dialog>
   );
-  if (!taskId) return null;
   if (own.length === 0) {
     return (
       <>
@@ -851,7 +869,7 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
                     查看数据
                   </Button>
                   <Button size="sm" variant="ghost" asChild>
-                    <a href={`${api.artifactUrl(taskId!, a.id)}?download=1`}>下载</a>
+                    <a href={`${api.artifactUrl(taskId, a.id)}?download=1`}>下载</a>
                   </Button>
                 </div>
               ))}
@@ -876,11 +894,13 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
                         <span className="line-clamp-2 break-all">{a.name}</span>
                       </span>
                     ) : (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img
+                      <Image
                         src={thumbUrl(a.id)}
                         alt={a.note || a.name}
+                        width={240}
+                        height={240}
                         loading="lazy"
+                        unoptimized
                         onError={() => setBroken((b) => ({ ...b, [a.id]: true }))}
                         className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
                       />
@@ -896,14 +916,7 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
                 {docs.map((a) => {
                   const ready = a.preview_state === "ready" && (a.preview_pages ?? 0) > 0;
-                  const stateText =
-                    a.preview_state === "pending"
-                      ? "预览生成中…"
-                      : a.preview_state === "failed"
-                        ? "预览失败"
-                        : a.preview_state === "skipped"
-                          ? "未生成预览"
-                          : "点击生成预览";
+                  const stateText = PREVIEW_STATE_LABEL[a.preview_state ?? ""] ?? "点击生成预览";
                   return (
                     <button
                       key={a.id}
@@ -913,11 +926,13 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
                       title={a.preview_error || a.note || a.name}
                     >
                       {ready ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
+                        <Image
                           src={previewUrl(a.id, 1)}
                           alt={a.note || a.name}
+                          width={320}
+                          height={240}
                           loading="lazy"
+                          unoptimized
                           className="h-full w-full object-cover object-top transition-transform duration-200 group-hover:scale-105"
                         />
                       ) : (
@@ -984,7 +999,7 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
       />
       {pickerDialog}
       <ArtifactDataViewerDialog
-        taskId={taskId!}
+        taskId={taskId}
         artifact={dataPreview}
         open={!!dataPreview}
         onClose={() => setDataPreview(null)}

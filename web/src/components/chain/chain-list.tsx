@@ -4,7 +4,7 @@ import * as React from "react";
 
 import { ChevronRightIcon } from "lucide-react";
 
-import { GROUP_LABEL, type ChainItem } from "@/lib/chain-model";
+import { type ChainItem, GROUP_LABEL } from "@/lib/chain-model";
 import { cn } from "@/lib/utils";
 
 import { StatusWord } from "./chain-status";
@@ -22,7 +22,7 @@ function Row({ pc, item, level }: { pc: PromptChainController; item: ChainItem; 
   const selected = pc.sel === item.id;
   const focused = (pc.focusId ?? pc.model?.items[0]?.id) === item.id;
   const [ringVisible, setRingVisible] = React.useState(false);
-  const maxChars = Math.max(1, pc.model?.maxChars ?? 1);
+  const maxChars = Math.max(1, pc.model ? pc.model.maxChars : 1);
   const bar = item.chars != null && item.id !== "model" ? Math.max(5, Math.round((item.chars / maxChars) * 100)) : 0;
   const label = [
     item.order ? `第 ${item.order} 位` : "",
@@ -50,7 +50,16 @@ function Row({ pc, item, level }: { pc: PromptChainController; item: ChainItem; 
         // 成员行在分组 treeitem 内部：只处理落在本行上的点击，别让冒泡改成选中分组。
         const own = (e.target as HTMLElement).closest('[role="treeitem"]');
         if (own !== e.currentTarget) return;
-        pc.select(item.id);
+        void pc.select(item.id);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          const own = (e.target as HTMLElement).closest('[role="treeitem"]');
+          if (own !== e.currentTarget) return;
+          e.preventDefault();
+          e.stopPropagation();
+          void pc.select(item.id);
+        }
       }}
       onFocus={(e) => {
         pc.setFocusId(item.id);
@@ -90,14 +99,7 @@ function Row({ pc, item, level }: { pc: PromptChainController; item: ChainItem; 
             {item.order ?? (item.id === "model" ? "=" : "")}
           </span>
         </span>
-        <span
-          className={cn(
-            "truncate text-sm",
-            level === 2 && "pl-3.5",
-            selected && "font-medium",
-          )}
-          title={item.title}
-        >
+        <span className={cn("truncate text-sm", level === 2 && "pl-3.5", selected && "font-medium")} title={item.title}>
           {item.title}
         </span>
         <span className="truncate text-muted-foreground text-xs group-hover:text-foreground group-data-[selected=true]:text-foreground">
@@ -115,12 +117,12 @@ function Row({ pc, item, level }: { pc: PromptChainController; item: ChainItem; 
           )}
         </span>
       </div>
-      {open && (
-        <div role="group">
-          {kids!.map((c) => (
+      {open && kids && (
+        <fieldset className="min-w-0">
+          {kids.map((c) => (
             <Row key={c.id} pc={pc} item={c} level={2} />
           ))}
-        </div>
+        </fieldset>
       )}
     </div>
   );
@@ -156,9 +158,7 @@ export function ChainList({ pc }: { pc: PromptChainController }) {
         e.preventDefault();
         pc.setFocusId(nid);
         requestAnimationFrame(() => {
-          tree
-            .querySelector<HTMLElement>(`[role="treeitem"][data-id="${CSS.escape(nid)}"]`)
-            ?.focus();
+          tree.querySelector<HTMLElement>(`[role="treeitem"][data-id="${CSS.escape(nid)}"]`)?.focus();
         });
       };
       const kids = it.children?.length ? it.children : undefined;
@@ -179,7 +179,7 @@ export function ChainList({ pc }: { pc: PromptChainController }) {
         } else focus(pc.parentOf(id)?.id);
       } else if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
-        pc.select(id);
+        void pc.select(id);
       }
     },
     [pc],
@@ -194,12 +194,12 @@ export function ChainList({ pc }: { pc: PromptChainController }) {
 
   const section = (key: string, label: string, items: ChainItem[], showChars?: boolean) =>
     items.length > 0 ? (
-      <div key={key} role="group" aria-label={label}>
+      <fieldset key={key} aria-label={label} className="min-w-0">
         <GroupHeader label={label} showChars={showChars} />
         {items.map((it) => (
           <Row key={it.id} pc={pc} item={it} level={1} />
         ))}
-      </div>
+      </fieldset>
     ) : null;
 
   return (
@@ -207,11 +207,8 @@ export function ChainList({ pc }: { pc: PromptChainController }) {
       {section("source", GROUP_LABEL.source, byGroup("source"))}
       {section("system", GROUP_LABEL.system, sysA, true)}
       {sysB.length > 0 && (
-        <div role="group" aria-label="system 提示词 · 以下由代码固定">
-          <div
-            aria-hidden="true"
-            className="flex h-4 items-center gap-2 pr-3 pl-[54px] text-muted-foreground text-xs"
-          >
+        <fieldset aria-label="system 提示词 · 以下由代码固定" className="min-w-0">
+          <div aria-hidden="true" className="flex h-4 items-center gap-2 pr-3 pl-[54px] text-muted-foreground text-xs">
             <span className="h-px flex-1 bg-border" />
             <span className="whitespace-nowrap">以下由代码固定，配置改不了</span>
             <span className="h-px flex-1 bg-border" />
@@ -219,14 +216,14 @@ export function ChainList({ pc }: { pc: PromptChainController }) {
           {sysB.map((it) => (
             <Row key={it.id} pc={pc} item={it} level={1} />
           ))}
-        </div>
+        </fieldset>
       )}
       {section("sidecar", GROUP_LABEL.sidecar, byGroup("sidecar"))}
-      <div role="group" aria-label={GROUP_LABEL.result}>
+      <fieldset aria-label={GROUP_LABEL.result} className="min-w-0">
         {byGroup("result").map((it) => (
           <Row key={it.id} pc={pc} item={it} level={1} />
         ))}
-      </div>
+      </fieldset>
       {section("excluded", GROUP_LABEL.excluded, byGroup("excluded"))}
     </div>
   );

@@ -125,9 +125,13 @@ const HttpLines = React.memo(function HttpLines({
   bodyFormat: BodyFormat;
   wrapLines: boolean;
 }) {
+  const seen = new Map<string, number>();
   return (
     <>
       {lines.map((line, index) => {
+        const prefix = line.slice(0, 48);
+        const occ = (seen.get(prefix) ?? 0) + 1;
+        seen.set(prefix, occ);
         let rendered: React.ReactNode;
         if (index === 0) rendered = <StartLine line={line} />;
         else if (separator < 0 || index < separator) rendered = <HeaderLine line={line} />;
@@ -135,7 +139,7 @@ const HttpLines = React.memo(function HttpLines({
         else rendered = <HighlightedBody body={line} format={bodyFormat} />;
         return (
           <div
-            key={`${index}-${line.slice(0, 32)}`}
+            key={`${prefix}#${occ}`}
             data-line={index + 1}
             className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
           >

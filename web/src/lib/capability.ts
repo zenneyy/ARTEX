@@ -518,6 +518,13 @@ function normalizeGuardMode(raw?: string | null): GuardMode {
   return "auto";
 }
 
+function resolveGuardMode(mode?: GuardMode | string | null, enabled?: boolean): GuardMode {
+  if (mode) return normalizeGuardMode(mode);
+  if (enabled === true) return "on";
+  if (enabled === false) return "off";
+  return "auto";
+}
+
 function clampInt(v: number | undefined, minV: number, maxV: number, def: number): number {
   if (typeof v !== "number" || !Number.isFinite(v)) return def;
   const r = Math.round(v);
@@ -560,20 +567,8 @@ export function normalizeProtectionGuardConfig(
   const def = defaultProtectionGuardConfig(level, stealth);
   if (!input) return def;
   const pb = schema?.protection_bounds;
-  const pMode = input.provider_guard_mode
-    ? normalizeGuardMode(input.provider_guard_mode)
-    : input.provider_guard_enabled === true
-      ? "on"
-      : input.provider_guard_enabled === false
-        ? "off"
-        : "auto";
-  const tMode = input.target_ban_guard_mode
-    ? normalizeGuardMode(input.target_ban_guard_mode)
-    : input.target_ban_guard_enabled === true
-      ? "on"
-      : input.target_ban_guard_enabled === false
-        ? "off"
-        : "auto";
+  const pMode = resolveGuardMode(input.provider_guard_mode, input.provider_guard_enabled);
+  const tMode = resolveGuardMode(input.target_ban_guard_mode, input.target_ban_guard_enabled);
 
   const stallMin = pb?.unlimited_stall_cutoff_min ?? 0;
   const stallMax = pb?.unlimited_stall_cutoff_max ?? 1000;

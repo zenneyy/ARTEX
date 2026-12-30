@@ -1397,7 +1397,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { goals: structuredClone(D.taskGoalsByTask[seg[1]] ?? []) };
   }
   if (seg[0] === "tasks" && seg[2] === "goals" && seg.length === 3 && m === "POST") {
-    const list = (D.taskGoalsByTask[seg[1]] ??= []);
+    const list = D.taskGoalsByTask[seg[1]] ?? [];
+    D.taskGoalsByTask[seg[1]] = list;
     const goal = {
       id: `g-mock-${Date.now()}`,
       text: String(b.text ?? "").trim(),
@@ -1427,7 +1428,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { constraints: structuredClone(D.taskConstraintsByTask[seg[1]] ?? []) };
   }
   if (seg[0] === "tasks" && seg[2] === "constraints" && seg.length === 3 && m === "POST") {
-    const list = (D.taskConstraintsByTask[seg[1]] ??= []);
+    const list = D.taskConstraintsByTask[seg[1]] ?? [];
+    D.taskConstraintsByTask[seg[1]] = list;
     const constraint = {
       id: `c-mock-${Date.now()}`,
       kind: (b.kind === "deny" ? "deny" : "allow") as "allow" | "deny",
@@ -1685,9 +1687,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         severity: f.severity,
         summary: f.summary ?? "",
       }));
-    const retest_states = pool
-      .filter((f) => mockRetestStates.has(mockFindingNumericID(f.id)))
-      .map((f) => mockRetestStates.get(mockFindingNumericID(f.id))!);
+    const retest_states = pool.flatMap((f) => {
+      const state = mockRetestStates.get(mockFindingNumericID(f.id));
+      return state ? [state] : [];
+    });
     void taskID;
     return { candidates, retest_states };
   }
@@ -2616,6 +2619,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       const overrideEffort = ov && ov !== "" ? ov : "";
       if (overrideEffort) overrides.push({ profile_id: Number(p.id), effort: overrideEffort });
       const effort = overrideEffort || profileEffort;
+      let source: "override" | "profile" | "unset" = "unset";
+      if (overrideEffort) source = "override";
+      else if (profileEffort) source = "profile";
       return {
         profile_id: Number(p.id),
         name: p.name,
@@ -2625,7 +2631,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         has_key: true,
         profile_effort: profileEffort,
         effort,
-        source: overrideEffort ? "override" : profileEffort ? "profile" : "unset",
+        source,
       };
     });
     return { agent_key: seg[1], overrides, profiles };
@@ -2818,8 +2824,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (status && !["pending", "allowed", "denied", "timeout"].includes(status)) throw new Error("无效审批状态");
     if (decisionSource && !["model", "rule", "unknown"].includes(decisionSource)) throw new Error("无效判定来源");
     const filtered = mockInterceptHistory.filter((row) => {
-      const source =
-        row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[模型]") ? "model" : "unknown");
+      let inferredSource = "unknown";
+      if (row.rule_id) inferredSource = "rule";
+      else if (row.reason?.startsWith("[模型]")) inferredSource = "model";
+      const source = row.decision_source || inferredSource;
       return (
         (seg[1] !== "task" || row.task_id === decodeURIComponent(seg[2])) &&
         (!status || row.status === status) &&

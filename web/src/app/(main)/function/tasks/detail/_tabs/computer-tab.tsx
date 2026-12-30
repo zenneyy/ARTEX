@@ -57,7 +57,9 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
         const resolved = (b.effective_proxy_url || b.proxy_url || "").trim();
         if (resolved) setBurpProxyUrl((prev) => prev || resolved);
       })
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
     return () => {
       alive = false;
     };
@@ -123,7 +125,9 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
               }
               bmp.close();
             })
-            .catch(() => {});
+            .catch(() => {
+              /* ignore */
+            });
         } else {
           const imgUrl = URL.createObjectURL(blob);
           const img = new Image();
@@ -282,7 +286,9 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
     const canvas = canvasRef.current;
     if (!canvas) return;
     const pt = scaleComputerCoords(e.clientX, e.clientY, canvas.getBoundingClientRect(), frameSizeRef.current);
-    const btn = e.button === 2 ? "right" : e.button === 1 ? "middle" : "left";
+    let btn: "left" | "middle" | "right" = "left";
+    if (e.button === 2) btn = "right";
+    else if (e.button === 1) btn = "middle";
     sendWS({ cmd, x: pt.x, y: pt.y, button: btn, buttons: e.buttons ?? 0, click_count: e.detail || 1 });
   };
 
@@ -395,7 +401,10 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
                   </Button>
                 </div>
                 <Badge variant={connected && state?.screencast_active ? "default" : "outline"} className="text-[11px]">
-                  {connected ? (state?.screencast_active ? "Live CDP" : "Connected") : "Idle (0 FPS)"}
+                  {(() => {
+                    if (!connected) return "Idle (0 FPS)";
+                    return state?.screencast_active ? "Live CDP" : "Connected";
+                  })()}
                 </Badge>
                 {mode === "take_control" && (state?.auto_release_remaining_sec ?? 0) > 0 && (
                   <Badge variant="secondary" className="text-[11px]">
@@ -403,7 +412,7 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
                   </Badge>
                 )}
                 {state?.proxy_chained && (
-                  <Badge variant="outline" className="gap-1 border-amber-500/40 text-amber-600 text-[11px]">
+                  <Badge variant="outline" className="gap-1 border-amber-500/40 text-[11px] text-amber-600">
                     <LinkIcon className="size-3" />
                     MITM → {state.upstream_proxy}
                   </Badge>
@@ -686,12 +695,20 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
               <ScrollArea className="h-24 rounded-md border p-2">
                 {state?.recent_auth && state.recent_auth.length > 0 ? (
                   <div className="space-y-1.5 text-[11px]">
-                    {[...state.recent_auth].reverse().map((a, idx) => (
-                      <div key={`${a.ts}-${idx}`} className="flex items-center justify-between gap-2 font-mono">
-                        <span className="truncate font-semibold">{a.header}</span>
-                        <span className="truncate text-muted-foreground">{a.masked_preview}</span>
-                      </div>
-                    ))}
+                    {(() => {
+                      const counts = new Map<string, number>();
+                      return [...state.recent_auth].reverse().map((a) => {
+                        const base = `${a.ts}-${a.header}-${a.masked_preview}`;
+                        const n = (counts.get(base) ?? 0) + 1;
+                        counts.set(base, n);
+                        return (
+                          <div key={`${base}#${n}`} className="flex items-center justify-between gap-2 font-mono">
+                            <span className="truncate font-semibold">{a.header}</span>
+                            <span className="truncate text-muted-foreground">{a.masked_preview}</span>
+                          </div>
+                        );
+                      });
+                    })()}
                   </div>
                 ) : (
                   <div className="text-[11px] text-muted-foreground">
@@ -706,20 +723,30 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
               <ScrollArea className="h-44 rounded-md border p-2">
                 {state?.recent_endpoints && state.recent_endpoints.length > 0 ? (
                   <div className="space-y-2 text-[11px]">
-                    {[...state.recent_endpoints].reverse().map((ep, idx) => (
-                      <div key={`${ep.ts}-${idx}`} className="space-y-0.5 border-b pb-1.5 last:border-b-0">
-                        <div className="flex items-center gap-1.5 font-mono">
-                          <Badge variant="secondary" className="h-4 px-1 text-[10px]">
-                            {ep.method}
-                          </Badge>
-                          <span className="truncate">{ep.url}</span>
-                        </div>
-                        <div className="flex flex-wrap gap-1 text-[10px] text-muted-foreground">
-                          <span>{ep.source}</span>
-                          {ep.params && ep.params.length > 0 && <span>· 参数: {ep.params.slice(0, 5).join(", ")}</span>}
-                        </div>
-                      </div>
-                    ))}
+                    {(() => {
+                      const counts = new Map<string, number>();
+                      return [...state.recent_endpoints].reverse().map((ep) => {
+                        const base = `${ep.ts}-${ep.method}-${ep.url}`;
+                        const n = (counts.get(base) ?? 0) + 1;
+                        counts.set(base, n);
+                        return (
+                          <div key={`${base}#${n}`} className="space-y-0.5 border-b pb-1.5 last:border-b-0">
+                            <div className="flex items-center gap-1.5 font-mono">
+                              <Badge variant="secondary" className="h-4 px-1 text-[10px]">
+                                {ep.method}
+                              </Badge>
+                              <span className="truncate">{ep.url}</span>
+                            </div>
+                            <div className="flex flex-wrap gap-1 text-[10px] text-muted-foreground">
+                              <span>{ep.source}</span>
+                              {ep.params && ep.params.length > 0 && (
+                                <span>· 参数: {ep.params.slice(0, 5).join(", ")}</span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      });
+                    })()}
                   </div>
                 ) : (
                   <div className="text-[11px] text-muted-foreground">范围内网络请求与表单将在浏览时实时显示</div>
@@ -732,13 +759,21 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
               <ScrollArea className="h-32 rounded-md border p-2">
                 {state?.recent_actions && state.recent_actions.length > 0 ? (
                   <div className="space-y-1 text-[11px]">
-                    {[...state.recent_actions].reverse().map((act, idx) => (
-                      <div key={`${act.ts}-${idx}`} className="truncate font-mono">
-                        <span className="text-muted-foreground">[{act.ts}]</span>{" "}
-                        <span className="font-semibold">{act.actor}</span>: {act.action}
-                        {act.detail ? ` (${act.detail})` : ""}
-                      </div>
-                    ))}
+                    {(() => {
+                      const counts = new Map<string, number>();
+                      return [...state.recent_actions].reverse().map((act) => {
+                        const base = `${act.ts}-${act.actor}-${act.action}-${act.detail ?? ""}`;
+                        const n = (counts.get(base) ?? 0) + 1;
+                        counts.set(base, n);
+                        return (
+                          <div key={`${base}#${n}`} className="truncate font-mono">
+                            <span className="text-muted-foreground">[{act.ts}]</span>{" "}
+                            <span className="font-semibold">{act.actor}</span>: {act.action}
+                            {act.detail ? ` (${act.detail})` : ""}
+                          </div>
+                        );
+                      });
+                    })()}
                   </div>
                 ) : (
                   <div className="text-[11px] text-muted-foreground">等待操作事件…</div>

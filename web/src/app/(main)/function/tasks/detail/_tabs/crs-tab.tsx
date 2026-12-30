@@ -40,6 +40,16 @@ function splitCSV(text: string): string[] {
     .filter(Boolean);
 }
 
+function withUniqueKeys<T>(items: T[], getBaseKey: (item: T) => string): Array<{ item: T; key: string }> {
+  const counts = new Map<string, number>();
+  return items.map((item) => {
+    const base = getBaseKey(item);
+    const n = (counts.get(base) ?? 0) + 1;
+    counts.set(base, n);
+    return { item, key: n === 1 ? base : `${base}#${n}` };
+  });
+}
+
 export function CRSTab({ taskId }: { taskId: string }) {
   const [data, setData] = React.useState<TaskCRSOverview | null>(null);
   const [burp, setBurp] = React.useState<CRSBurpStatus | null>(null);
@@ -215,8 +225,8 @@ export function CRSTab({ taskId }: { taskId: string }) {
 
   const handleStartFuzz = async (kind: "grammar" | "api", seed?: string) => {
     const cleanSeed = (seed ?? "").trim();
-    const actionKey =
-      kind === "grammar" ? (cleanSeed ? "seed-fuzz" : "start-fuzz") : cleanSeed ? "seed-api-fuzz" : "start-api-fuzz";
+    let actionKey = kind === "grammar" ? "start-fuzz" : "start-api-fuzz";
+    if (cleanSeed) actionKey = kind === "grammar" ? "seed-fuzz" : "seed-api-fuzz";
     setBusyAction(actionKey);
     try {
       if (cleanSeed) {
@@ -308,14 +318,14 @@ export function CRSTab({ taskId }: { taskId: string }) {
   const auditEvents = data?.bounty_audit ?? [];
   const stagnationPct = Math.round((bb?.stagnation?.stagnation_score ?? 0) * 100);
   const oodaState = (data?.ooda?.current_state ?? "").toUpperCase();
-  const activeStageIndex =
-    oodaState.includes("WEAPON") || readyChains.length > 0
-      ? 3
-      : oodaState.includes("DECIDE") || oodaState.includes("PIVOT") || recommendedSpecialists.length > 0
-        ? 2
-        : oodaState.includes("ORIENT") || totalPrimitives > 0
-          ? 1
-          : 0;
+  let activeStageIndex = 0;
+  if (oodaState.includes("WEAPON") || readyChains.length > 0) {
+    activeStageIndex = 3;
+  } else if (oodaState.includes("DECIDE") || oodaState.includes("PIVOT") || recommendedSpecialists.length > 0) {
+    activeStageIndex = 2;
+  } else if (oodaState.includes("ORIENT") || totalPrimitives > 0) {
+    activeStageIndex = 1;
+  }
   const oodaStages = [
     { key: "observe", label: "Stage 1 · Observe", desc: "资产/原语/流量采集" },
     { key: "orient", label: "Stage 2 · Orient", desc: "图谱与失败记忆研判" },
@@ -391,28 +401,23 @@ export function CRSTab({ taskId }: { taskId: string }) {
             {oodaStages.map((stage, idx) => {
               const reached = idx <= activeStageIndex;
               const current = idx === activeStageIndex;
+              let stageCardClass = "bg-muted/20 text-muted-foreground";
+              if (current) stageCardClass = "border-primary bg-primary/10";
+              else if (reached) stageCardClass = "border-emerald-500/30 bg-emerald-500/5";
               return (
-                <div
-                  key={stage.key}
-                  className={`rounded-md border px-3 py-2 text-xs ${
-                    current
-                      ? "border-primary bg-primary/10"
-                      : reached
-                        ? "border-emerald-500/30 bg-emerald-500/5"
-                        : "bg-muted/20 text-muted-foreground"
-                  }`}
-                >
+                <div key={stage.key} className={`rounded-md border px-3 py-2 text-xs ${stageCardClass}`}>
                   <div className="flex items-center justify-between gap-2 font-medium">
                     <span>{stage.label}</span>
-                    {current ? (
+                    {current && (
                       <Badge variant="default" className="text-[10px]">
                         当前
                       </Badge>
-                    ) : reached ? (
+                    )}
+                    {!current && reached && (
                       <Badge variant="secondary" className="text-[10px]">
                         就绪
                       </Badge>
-                    ) : null}
+                    )}
                   </div>
                   <div className="mt-0.5 text-[11px] text-muted-foreground">{stage.desc}</div>
                 </div>
@@ -450,11 +455,13 @@ export function CRSTab({ taskId }: { taskId: string }) {
               </div>
               {recommendedSpecialists.length > 0 && (
                 <div className="mt-2 flex flex-wrap gap-1.5">
-                  {recommendedSpecialists.map((sp, i) => (
-                    <Badge key={`${sp.role}-${i}`} variant="secondary" title={sp.reason}>
-                      P{sp.priority} · {sp.role} ({sp.target_vector})
-                    </Badge>
-                  ))}
+                  {withUniqueKeys(recommendedSpecialists, (sp) => `${sp.role}-${sp.target_vector}`).map(
+                    ({ item: sp, key }) => (
+                      <Badge key={key} variant="secondary" title={sp.reason}>
+                        P{sp.priority} · {sp.role} ({sp.target_vector})
+                      </Badge>
+                    ),
+                  )}
                 </div>
               )}
               {Object.keys(primitivesByClass).length > 0 && (
@@ -612,8 +619,8 @@ export function CRSTab({ taskId }: { taskId: string }) {
               <div className="space-y-1.5">
                 <div className="font-medium">当前适应性指令 ({adaptationDirectives.length})</div>
                 <ul className="list-disc space-y-1 pl-4 text-muted-foreground">
-                  {adaptationDirectives.map((dir, i) => (
-                    <li key={`${i}-${dir}`}>{dir}</li>
+                  {withUniqueKeys(adaptationDirectives, (dir) => dir).map(({ item: dir, key }) => (
+                    <li key={key}>{dir}</li>
                   ))}
                 </ul>
               </div>
@@ -623,24 +630,23 @@ export function CRSTab({ taskId }: { taskId: string }) {
               <div className="space-y-1.5">
                 <div className="font-medium">已验证有效绕过 ({winningBypasses.length})</div>
                 <div className="grid gap-2 sm:grid-cols-2">
-                  {winningBypasses.map((wb, i) => (
-                    <div
-                      key={`${wb.host}-${i}`}
-                      className="rounded-md border border-emerald-500/30 bg-emerald-500/5 p-2.5"
-                    >
-                      <div className="flex items-center justify-between gap-2 font-mono font-medium">
-                        <span className="truncate">{wb.host}</span>
-                        <Badge variant="secondary" className="text-[10px]">
-                          命中 {wb.hits} · {Math.round(wb.confidence * 100)}%
-                        </Badge>
+                  {withUniqueKeys(winningBypasses, (wb) => `${wb.host}-${wb.technique ?? ""}`).map(
+                    ({ item: wb, key }) => (
+                      <div key={key} className="rounded-md border border-emerald-500/30 bg-emerald-500/5 p-2.5">
+                        <div className="flex items-center justify-between gap-2 font-medium font-mono">
+                          <span className="truncate">{wb.host}</span>
+                          <Badge variant="secondary" className="text-[10px]">
+                            命中 {wb.hits} · {Math.round(wb.confidence * 100)}%
+                          </Badge>
+                        </div>
+                        <div className="mt-1 text-muted-foreground">
+                          {[wb.waf_vendor, wb.technique, wb.encoding, wb.header_trick, wb.proxy_node]
+                            .filter(Boolean)
+                            .join(" · ") || "已验证绕过策略"}
+                        </div>
                       </div>
-                      <div className="mt-1 text-muted-foreground">
-                        {[wb.waf_vendor, wb.technique, wb.encoding, wb.header_trick, wb.proxy_node]
-                          .filter(Boolean)
-                          .join(" · ") || "已验证绕过策略"}
-                      </div>
-                    </div>
-                  ))}
+                    ),
+                  )}
                 </div>
               </div>
             )}
@@ -649,29 +655,31 @@ export function CRSTab({ taskId }: { taskId: string }) {
               <div className="space-y-1.5">
                 <div className="font-medium">最近失败分类 ({recentFailures.length})</div>
                 <div className="space-y-1.5">
-                  {recentFailures.map((rf, i) => (
-                    <div key={`${rf.class}-${i}`} className="rounded-md border p-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Badge variant="destructive" className="text-[10px]">
-                          {rf.class}
-                        </Badge>
-                        {rf.waf_vendor && (
-                          <Badge variant="outline" className="text-[10px]">
-                            WAF: {rf.waf_vendor}
+                  {withUniqueKeys(recentFailures, (rf) => `${rf.class}-${rf.waf_vendor ?? ""}`).map(
+                    ({ item: rf, key }) => (
+                      <div key={key} className="rounded-md border p-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge variant="destructive" className="text-[10px]">
+                            {rf.class}
                           </Badge>
+                          {rf.waf_vendor && (
+                            <Badge variant="outline" className="text-[10px]">
+                              WAF: {rf.waf_vendor}
+                            </Badge>
+                          )}
+                          {rf.retry_after_sec ? (
+                            <span className="text-muted-foreground">退避 {rf.retry_after_sec}s</span>
+                          ) : null}
+                        </div>
+                        {rf.directive && <p className="mt-1 text-muted-foreground">{rf.directive}</p>}
+                        {rf.pivots && rf.pivots.length > 0 && (
+                          <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                            建议转向: {rf.pivots.join(", ")}
+                          </p>
                         )}
-                        {rf.retry_after_sec ? (
-                          <span className="text-muted-foreground">退避 {rf.retry_after_sec}s</span>
-                        ) : null}
                       </div>
-                      {rf.directive && <p className="mt-1 text-muted-foreground">{rf.directive}</p>}
-                      {rf.pivots && rf.pivots.length > 0 && (
-                        <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
-                          建议转向: {rf.pivots.join(", ")}
-                        </p>
-                      )}
-                    </div>
-                  ))}
+                    ),
+                  )}
                 </div>
               </div>
             )}
@@ -689,8 +697,11 @@ export function CRSTab({ taskId }: { taskId: string }) {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {hostIntelligence.map((hi, i) => (
-                      <TableRow key={`${hi.host}-${hi.failure_class}-${i}`}>
+                    {withUniqueKeys(
+                      hostIntelligence,
+                      (hi) => `${hi.host}-${hi.failure_class}-${hi.endpoint_pattern ?? ""}`,
+                    ).map(({ item: hi, key }) => (
+                      <TableRow key={key}>
                         <TableCell className="font-mono text-xs">
                           {hi.host}
                           {hi.endpoint_pattern ? ` (${hi.endpoint_pattern})` : ""}
@@ -700,11 +711,11 @@ export function CRSTab({ taskId }: { taskId: string }) {
                             {hi.failure_class}
                           </Badge>
                         </TableCell>
-                        <TableCell className="tabular-nums text-xs">
+                        <TableCell className="text-xs tabular-nums">
                           {hi.attempts} / {hi.consecutive_blocks}
                         </TableCell>
                         <TableCell
-                          className="max-w-xs truncate text-xs text-muted-foreground"
+                          className="max-w-xs truncate text-muted-foreground text-xs"
                           title={hi.last_directive || hi.last_error_sample}
                         >
                           {hi.last_directive || hi.last_error_sample || "—"}
@@ -764,8 +775,8 @@ export function CRSTab({ taskId }: { taskId: string }) {
               </div>
               {missingRequirements.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
-                  {missingRequirements.map((req, idx) => (
-                    <Badge key={`${req}-${idx}`} variant="outline" className="font-mono text-[10px]">
+                  {withUniqueKeys(missingRequirements, (req) => req).map(({ item: req, key }) => (
+                    <Badge key={key} variant="outline" className="font-mono text-[10px]">
                       缺口: {req}
                     </Badge>
                   ))}
@@ -789,15 +800,13 @@ export function CRSTab({ taskId }: { taskId: string }) {
                       )}
                       {ic.unsatisfied_requirements && ic.unsatisfied_requirements.length > 0 && (
                         <div className="mt-1 flex flex-wrap gap-1">
-                          {ic.unsatisfied_requirements.map((mr, i) => (
-                            <Badge
-                              key={`${mr.type}-${mr.key}-${i}`}
-                              variant="secondary"
-                              className="font-mono text-[10px]"
-                            >
-                              缺: {mr.type}:{mr.key}
-                            </Badge>
-                          ))}
+                          {withUniqueKeys(ic.unsatisfied_requirements, (mr) => `${mr.type}-${mr.key}`).map(
+                            ({ item: mr, key }) => (
+                              <Badge key={key} variant="secondary" className="font-mono text-[10px]">
+                                缺: {mr.type}:{mr.key}
+                              </Badge>
+                            ),
+                          )}
                         </div>
                       )}
                     </div>
@@ -809,7 +818,7 @@ export function CRSTab({ taskId }: { taskId: string }) {
 
           {crossDomainRecipes.length > 0 && (
             <div className="space-y-2">
-              <div className="font-medium text-xs text-muted-foreground">
+              <div className="font-medium text-muted-foreground text-xs">
                 跨域协同攻击链蓝图 ({crossDomainRecipes.length})
               </div>
               <div className="grid gap-2 md:grid-cols-3">
@@ -824,8 +833,8 @@ export function CRSTab({ taskId }: { taskId: string }) {
                       ))}
                     </div>
                     <ol className="mt-1.5 list-inside list-decimal space-y-0.5 text-[11px] text-muted-foreground">
-                      {rec.stages.map((st, idx) => (
-                        <li key={idx} className="truncate" title={st}>
+                      {withUniqueKeys(rec.stages, (st) => st).map(({ item: st, key }) => (
+                        <li key={key} className="truncate" title={st}>
                           {st}
                         </li>
                       ))}
@@ -1041,7 +1050,7 @@ export function CRSTab({ taskId }: { taskId: string }) {
             Burp Suite Pro 联动与授权作用域同步
             <Link
               href="/system/settings"
-              className="ml-auto inline-flex items-center gap-1 font-normal text-xs text-muted-foreground underline hover:text-foreground"
+              className="ml-auto inline-flex items-center gap-1 font-normal text-muted-foreground text-xs underline hover:text-foreground"
             >
               全局 Burp/Vault 设置 <ExternalLinkIcon className="size-3" />
             </Link>
@@ -1232,11 +1241,11 @@ export function CRSTab({ taskId }: { taskId: string }) {
                 )}
               </div>
               <div className="max-h-64 space-y-1 overflow-y-auto font-mono text-[11px]">
-                {(showAllAudit ? auditEvents : auditEvents.slice(-10)).map((ev, idx) => (
-                  <div
-                    key={`${ev.timestamp}-${ev.target}-${ev.allowed ? "allow" : "deny"}-${idx}`}
-                    className="flex items-center justify-between gap-2"
-                  >
+                {withUniqueKeys(
+                  showAllAudit ? auditEvents : auditEvents.slice(-10),
+                  (ev) => `${ev.timestamp}-${ev.target}-${ev.allowed ? "allow" : "deny"}`,
+                ).map(({ item: ev, key }) => (
+                  <div key={key} className="flex items-center justify-between gap-2">
                     <span className="truncate">{ev.target}</span>
                     <Badge variant={ev.allowed ? "secondary" : "destructive"} className="shrink-0 text-[10px]">
                       {ev.allowed ? "ALLOW" : "DENY"}

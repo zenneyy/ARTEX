@@ -2,9 +2,8 @@
 
 import { CircleDashedIcon, CircleIcon, CircleXIcon, TriangleAlertIcon } from "lucide-react";
 
-import { cn } from "@/lib/utils";
-
 import type { ItemState } from "@/lib/chain-model";
+import { cn } from "@/lib/utils";
 
 // 五种状态：生效不配图标；未生效空心圆；运行时虚线圆；需注意三角；错误圆叉。
 const ICON = {
@@ -29,12 +28,12 @@ export function StatusWord({
 }) {
   if (!word) return null;
   const Icon = ICON[state];
-  const tone =
-    state === "attention"
-      ? "text-amber-700 dark:text-amber-400"
-      : state === "error"
-        ? "text-red-700 dark:text-red-400"
-        : "text-muted-foreground";
+  let tone = "text-muted-foreground";
+  if (state === "attention") {
+    tone = "text-amber-700 dark:text-amber-400";
+  } else if (state === "error") {
+    tone = "text-red-700 dark:text-red-400";
+  }
   const neutral = state !== "attention" && state !== "error";
   return (
     <span

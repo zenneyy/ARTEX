@@ -72,7 +72,9 @@ function AgentGridCard({ agent, onOpen, onDeleted }: { agent: Agent; onOpen: () 
             </Badge>
           )}
         </div>
-        <p className="line-clamp-2 min-h-8 text-muted-foreground text-xs">{agent.description || "（无描述）"}</p>
+        <p className="line-clamp-2 min-h-8 text-muted-foreground text-xs">
+          {(agent.description?.length ?? 0) > 0 ? agent.description : "（无描述）"}
+        </p>
         <div className="flex flex-wrap gap-1.5 text-[10px] text-muted-foreground">
           <span className="rounded border px-1.5 py-0.5">MCP {agent.mcp_count ?? 0}</span>
           <span className="rounded border px-1.5 py-0.5">Skill {agent.skill_count ?? 0}</span>
@@ -83,7 +85,7 @@ function AgentGridCard({ agent, onOpen, onDeleted }: { agent: Agent; onOpen: () 
         asChild
         variant="ghost"
         size="icon-sm"
-        className={`absolute top-2 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 ${agent.builtin ? "right-2" : "right-10"}`}
+        className={`absolute top-2 text-muted-foreground opacity-0 transition-opacity focus-visible:opacity-100 group-hover:opacity-100 ${agent.builtin ? "right-2" : "right-10"}`}
       >
         <Link
           href={`/system/agents/chain?key=${encodeURIComponent(agent.key)}`}

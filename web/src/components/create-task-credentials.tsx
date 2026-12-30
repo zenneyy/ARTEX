@@ -137,6 +137,7 @@ export function CreateTaskCredentialsSection({
   verifyOnCreate: boolean;
   onVerifyOnCreateChange: (v: boolean) => void;
 }) {
+  const uid = React.useId();
   const [open, setOpen] = React.useState(false);
 
   const enabledCount = slots.filter((s) => s.enabled).length;
@@ -195,7 +196,7 @@ export function CreateTaskCredentialsSection({
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="rounded-md border p-3">
       <CollapsibleTrigger asChild>
-        <button type="button" className="flex w-full items-center justify-between text-left text-sm font-medium">
+        <button type="button" className="flex w-full items-center justify-between text-left font-medium text-sm">
           <span className="flex items-center gap-2">
             <KeyRoundIcon className="size-4 text-primary" />
             <span>目标测试账号（双账号 A/B，可选，支持创建前验证登录）</span>
@@ -211,16 +212,20 @@ export function CreateTaskCredentialsSection({
 
       <CollapsibleContent className="mt-3 space-y-3">
         <p className="text-muted-foreground text-xs">
-          创建任务时可直接录入两个测试账号（例如 user_a / user_b），点击「验证登录」即可在创建前测试是否登录成功（自动处理表单隐藏字段/CSRF 与重定向 Cookie）。
+          创建任务时可直接录入两个测试账号（例如 user_a /
+          user_b），点击「验证登录」即可在创建前测试是否登录成功（自动处理表单隐藏字段/CSRF 与重定向 Cookie）。
         </p>
 
         {slots.map((slot, idx) => {
           const isTokenMode = slot.authMode === "cookie" || slot.authMode === "bearer";
+          const slotId = `${uid}-slot-${slot.role}`;
+          const firstSlot = slots[0] as DraftCredentialSlot | undefined;
           return (
             <div key={slot.role} className="space-y-2.5 rounded-md border bg-muted/20 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="flex cursor-pointer items-center gap-2 text-xs font-medium">
+                <label htmlFor={slotId} className="flex cursor-pointer items-center gap-2 font-medium text-xs">
                   <Checkbox
+                    id={slotId}
                     checked={slot.enabled}
                     onCheckedChange={(v) => patchSlot(idx, { enabled: !!v })}
                   />
@@ -228,7 +233,7 @@ export function CreateTaskCredentialsSection({
                 </label>
 
                 <div className="flex items-center gap-2">
-                  {idx === 1 && slots[0]?.loginURL.trim() && (
+                  {idx === 1 && firstSlot?.loginURL.trim() && (
                     <Button
                       type="button"
                       variant="outline"
@@ -375,8 +380,9 @@ export function CreateTaskCredentialsSection({
         })}
 
         {enabledCount > 0 && (
-          <label className="flex items-center gap-2 text-xs">
+          <label htmlFor={`${uid}-verify-on-create`} className="flex items-center gap-2 text-xs">
             <Checkbox
+              id={`${uid}-verify-on-create`}
               checked={verifyOnCreate}
               onCheckedChange={(v) => onVerifyOnCreateChange(!!v)}
             />

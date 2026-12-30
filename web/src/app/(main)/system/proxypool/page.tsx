@@ -48,12 +48,22 @@ import type {
   ProxyPoolSubscription,
 } from "@/lib/types";
 
-const STRATEGY_LABEL: Record<string, string> = {
-  round_robin: "轮询(按权重)",
-  sticky_host: "按目标粘性(同目标固定出口)",
-  sticky_host_random: "按目标粘性(首次随机)",
-  random: "随机",
-};
+function poolBadgeText(enabled: boolean, count: number, usable: number): string {
+  if (!enabled) return `已停用 · ${count} 条已保存`;
+  if (count === 0) return "空池(直连/全局代理)";
+  return `${usable}/${count} 可用`;
+}
+
+function mihomoBadgeText(mihomo: MihomoStatus): string {
+  if (mihomo.running) return `:${mihomo.port}`;
+  return mihomo.installed ? "已安装" : "未安装";
+}
+
+function poolModeDescription(enabled: boolean, capturing: boolean): string {
+  if (!enabled) return "代理池已停用：Agent 流量回退全局出口代理或直连。";
+  if (capturing) return "代理池已启用：Agent 流量经记录代理按策略轮换出口，并全量留痕。";
+  return "代理池已启用：流量捕获关闭时直接注入 Bash/WebFetch 的 HTTP_PROXY；每个 worker 启动时固定一个出口（无流量留痕）。";
+}
 
 type CheckRow = {
   index: number;
@@ -119,6 +129,12 @@ export default function ProxyPoolPage() {
   const [togglingState, setTogglingState] = React.useState(false);
   const [bulkBusy, setBulkBusy] = React.useState(false);
   const loadSeqRef = React.useRef(0);
+  const rowKeysRef = React.useRef<string[]>([]);
+  const nextRowSeqRef = React.useRef(0);
+  const allocRowKey = React.useCallback(() => {
+    nextRowSeqRef.current += 1;
+    return `proxy-row-${nextRowSeqRef.current}`;
+  }, []);
 
   const load = React.useCallback(() => {
     const seq = ++loadSeqRef.current;
@@ -127,7 +143,9 @@ export default function ProxyPoolPage() {
       .proxyPoolGet()
       .then((r) => {
         if (loadSeqRef.current !== seq) return;
-        setEntries(r.entries ?? []);
+        const nextEntries = r.entries ?? [];
+        rowKeysRef.current = nextEntries.map(() => allocRowKey());
+        setEntries(nextEntries);
         setStrategy(r.strategy || "round_robin");
         setStrict(!!r.strict);
         setEnabled(r.enabled !== false);
@@ -140,7 +158,7 @@ export default function ProxyPoolPage() {
         setSelected(new Set());
       })
       .catch((e) => {
-        if (loadSeqRef.current === seq) toast.error("加载失败: " + e);
+        if (loadSeqRef.current === seq) toast.error(`加载失败: ${e}`);
       })
       .finally(() => {
         if (loadSeqRef.current === seq) setLoading(false);
@@ -153,7 +171,7 @@ export default function ProxyPoolPage() {
       .catch(() => {
         /* 老版本后端没有 mihomo 接口时静默降级 */
       });
-  }, []);
+  }, [allocRowKey]);
 
   React.useEffect(load, [load]);
 
@@ -192,7 +210,7 @@ export default function ProxyPoolPage() {
       setSubResult(null);
       load();
     } catch (e) {
-      toast.error("订阅导入失败: " + String(e));
+      toast.error(`订阅导入失败: ${String(e)}`);
     } finally {
       setSubLoading(false);
     }
@@ -208,7 +226,7 @@ export default function ProxyPoolPage() {
       await bulkImportText(subResult.text, subResult.note);
       load();
     } catch (e) {
-      toast.error("导入直连节点失败: " + String(e));
+      toast.error(`导入直连节点失败: ${String(e)}`);
     }
   };
 
@@ -220,7 +238,7 @@ export default function ProxyPoolPage() {
       const st = await api.proxyPoolMihomoStatus();
       setMihomo(st.status);
     } catch (e) {
-      toast.error("安装 mihomo 失败: " + String(e), { duration: 10000 });
+      toast.error(`安装 mihomo 失败: ${String(e)}`, { duration: 10000 });
     } finally {
       setMihomoBusy(false);
     }
@@ -244,7 +262,7 @@ export default function ProxyPoolPage() {
       const st = await api.proxyPoolMihomoStatus();
       setMihomo(st.status);
     } catch (e) {
-      toast.error("安装 mihomo 失败: " + String(e), { duration: 10000 });
+      toast.error(`安装 mihomo 失败: ${String(e)}`, { duration: 10000 });
     } finally {
       setMihomoBusy(false);
     }
@@ -270,7 +288,7 @@ export default function ProxyPoolPage() {
       );
       load();
     } catch (e) {
-      toast.error("mihomo 启动失败: " + String(e), { duration: 10000 });
+      toast.error(`mihomo 启动失败: ${String(e)}`, { duration: 10000 });
     } finally {
       setMihomoBusy(false);
     }
@@ -285,7 +303,7 @@ export default function ProxyPoolPage() {
       setMihomo(st.status);
       load();
     } catch (e) {
-      toast.error("停止 mihomo 失败: " + String(e));
+      toast.error(`停止 mihomo 失败: ${String(e)}`);
     } finally {
       setMihomoBusy(false);
     }
@@ -304,7 +322,7 @@ export default function ProxyPoolPage() {
       }
       if (use) load();
     } catch (e) {
-      toast.error("检测本机代理失败: " + String(e));
+      toast.error(`检测本机代理失败: ${String(e)}`);
     } finally {
       setLocalBusy(false);
     }
@@ -329,7 +347,7 @@ export default function ProxyPoolPage() {
       toast.success("代理池已保存并热应用");
       load();
     } catch (e) {
-      toast.error("保存失败: " + e);
+      toast.error(`保存失败: ${e}`);
     } finally {
       setSaving(false);
     }
@@ -348,7 +366,7 @@ export default function ProxyPoolPage() {
       load();
     } catch (e) {
       setStrict(!v);
-      toast.error("切换失败: " + e);
+      toast.error(`切换失败: ${e}`);
     } finally {
       setTogglingState(false);
     }
@@ -365,7 +383,7 @@ export default function ProxyPoolPage() {
       load();
     } catch (e) {
       setEnabled(!v);
-      toast.error("切换失败: " + e);
+      toast.error(`切换失败: ${e}`);
     } finally {
       setTogglingState(false);
     }
@@ -405,7 +423,7 @@ export default function ProxyPoolPage() {
       }
       load();
     } catch (e) {
-      toast.error("验证失败: " + e);
+      toast.error(`验证失败: ${e}`);
     } finally {
       setChecking(false);
     }
@@ -436,7 +454,7 @@ export default function ProxyPoolPage() {
       }
       load();
     } catch (e) {
-      toast.error("导入失败: " + e);
+      toast.error(`导入失败: ${e}`);
     } finally {
       setBulkBusy(false);
     }
@@ -478,6 +496,7 @@ export default function ProxyPoolPage() {
       toast.info("先勾选要删除的条目");
       return;
     }
+    rowKeysRef.current = rowKeysRef.current.filter((_, i) => !selected.has(i));
     setEntries((prev) => prev.filter((_, i) => !selected.has(i)));
     toast.success(`已移除 ${selected.size} 个条目，点「保存并热应用」生效`);
     setSelected(new Set());
@@ -490,27 +509,28 @@ export default function ProxyPoolPage() {
       toast.info("没有失效条目（先「一键检测」拿到验证结果，或等熔断状态）");
       return;
     }
+    rowKeysRef.current = rowKeysRef.current.filter((_, i) => !doomed.has(i));
     setEntries((prev) => prev.filter((_, i) => !doomed.has(i)));
     toast.success(`已移除 ${doomed.size} 个失效条目，点「保存并热应用」生效`);
     setSelected(new Set());
     setCheckRows([]);
   };
 
+  while (rowKeysRef.current.length < entries.length) {
+    rowKeysRef.current.push(allocRowKey());
+  }
+
   return (
     <div className="flex h-full flex-col gap-4 overflow-y-auto p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h1 className="text-lg font-semibold">代理池</h1>
+          <h1 className="font-semibold text-lg">代理池</h1>
           <div className="flex items-center gap-1.5">
             <Switch checked={enabled} onCheckedChange={toggleEnabled} disabled={loading} aria-label="启用代理池" />
-            <span className="text-xs text-muted-foreground">{enabled ? "已启用" : "已停用"}</span>
+            <span className="text-muted-foreground text-xs">{enabled ? "已启用" : "已停用"}</span>
           </div>
           <Badge variant={enabled && entries.length > 0 ? "default" : "secondary"}>
-            {!enabled
-              ? `已停用 · ${entries.length} 条已保存`
-              : entries.length === 0
-                ? "空池(直连/全局代理)"
-                : `${usable}/${entries.length} 可用`}
+            {poolBadgeText(enabled, entries.length, usable)}
           </Badge>
           {deadURLs.size > 0 && <Badge variant="destructive">{deadURLs.size} 个不可用</Badge>}
           {mihomo && (
@@ -518,7 +538,7 @@ export default function ProxyPoolPage() {
               variant={mihomo.running ? "default" : "secondary"}
               title={mihomo.last_error || mihomo.binary || "mihomo 未安装"}
             >
-              mihomo {mihomo.running ? `:${mihomo.port}` : mihomo.installed ? "已安装" : "未安装"}
+              mihomo {mihomoBadgeText(mihomo)}
             </Badge>
           )}
         </div>
@@ -750,7 +770,7 @@ export default function ProxyPoolPage() {
                 </div>
                 <div className="flex items-center gap-2">
                   <Switch id="bulk-verify" checked={bulkVerify} onCheckedChange={setBulkVerify} />
-                  <Label htmlFor="bulk-verify" className="text-xs font-normal">
+                  <Label htmlFor="bulk-verify" className="font-normal text-xs">
                     导入前验证连通（不通的不导入）
                   </Label>
                 </div>
@@ -779,7 +799,7 @@ export default function ProxyPoolPage() {
           </Dialog>
 
           <Button variant="outline" size="sm" onClick={load} disabled={loading}>
-            <RefreshCwIcon className={"mr-1 size-4" + (loading ? " animate-spin" : "")} />
+            <RefreshCwIcon className={`mr-1 size-4${loading ? "animate-spin" : ""}`} />
             刷新
           </Button>
           <Button size="sm" onClick={save} disabled={saving}>
@@ -789,15 +809,9 @@ export default function ProxyPoolPage() {
         </div>
       </div>
 
-      <p className="text-xs text-muted-foreground">
-        {!enabled
-          ? "代理池已停用：Agent 流量回退全局出口代理或直连。"
-          : capturing
-            ? "代理池已启用：Agent 流量经记录代理按策略轮换出口，并全量留痕。"
-            : "代理池已启用：流量捕获关闭时直接注入 Bash/WebFetch 的 HTTP_PROXY；每个 worker 启动时固定一个出口（无流量留痕）。"}
-      </p>
+      <p className="text-muted-foreground text-xs">{poolModeDescription(enabled, capturing)}</p>
       {enabled && entries.length > 0 && usable === 0 && (
-        <p className="text-sm text-destructive">
+        <p className="text-destructive text-sm">
           {strict
             ? "当前 0 个可用出口：严格出口已开启，目标请求会直接失败（不会回退直连）。请重新验证或更换代理。"
             : "当前 0 个可用出口：任务会回退直连/全局代理（真实 IP 会暴露）。请重新验证或更换代理后再启用。"}
@@ -806,7 +820,7 @@ export default function ProxyPoolPage() {
 
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-sm font-medium">轮换策略</CardTitle>
+          <CardTitle className="font-medium text-sm">轮换策略</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-wrap items-center gap-3">
           <Select value={strategy} onValueChange={setStrategy}>
@@ -820,7 +834,7 @@ export default function ProxyPoolPage() {
               <SelectItem value="random">随机</SelectItem>
             </SelectContent>
           </Select>
-          <p className="text-xs text-muted-foreground">
+          <p className="text-muted-foreground text-xs">
             连败 5 次自动熔断 10 分钟;池非空时优先于「全局出口代理」。 「首次随机」=
             同一目标第一次随机选一个出口并固定，该出口挂掉后自动换。
           </p>
@@ -838,7 +852,7 @@ export default function ProxyPoolPage() {
 
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-sm font-medium">健康检查与验证</CardTitle>
+          <CardTitle className="font-medium text-sm">健康检查与验证</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="flex flex-wrap items-end gap-3">
@@ -868,7 +882,7 @@ export default function ProxyPoolPage() {
               />
             </div>
             <Button variant="outline" size="sm" onClick={() => runCheck()} disabled={checking}>
-              <FlaskConicalIcon className={"mr-1 size-4" + (checking ? " animate-pulse" : "")} />
+              <FlaskConicalIcon className={`mr-1 size-4${checking ? "animate-pulse" : ""}`} />
               验证全部
             </Button>
             {deadURLs.size > 0 && (
@@ -879,7 +893,7 @@ export default function ProxyPoolPage() {
             )}
           </div>
           {lastCheck && (
-            <p className="text-xs text-muted-foreground">
+            <p className="text-muted-foreground text-xs">
               最近检查：{new Date(lastCheck.at).toLocaleString()} · {lastCheck.ok_count}/{lastCheck.count} 可用
               {lastCheck.auto ? "（自动巡检）" : ""} · 探测 {lastCheck.target}
             </p>
@@ -924,8 +938,8 @@ export default function ProxyPoolPage() {
       </Card>
 
       <Card>
-        <CardHeader className="pb-2 flex-row flex items-center justify-between space-y-0">
-          <CardTitle className="text-sm font-medium">上游代理</CardTitle>
+        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+          <CardTitle className="font-medium text-sm">上游代理</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
             <Link href="/system/proxypool/clash">
               <Button variant="secondary" size="sm">
@@ -936,7 +950,10 @@ export default function ProxyPoolPage() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setEntries((p) => [...p, { url: "", name: "", enabled: true, weight: 1 }])}
+              onClick={() => {
+                rowKeysRef.current.push(allocRowKey());
+                setEntries((p) => [...p, { url: "", name: "", enabled: true, weight: 1 }]);
+              }}
             >
               <PlusIcon className="mr-1 size-4" />
               添加
@@ -980,7 +997,7 @@ export default function ProxyPoolPage() {
               >
                 清空
               </Button>
-              <span className="tabular-nums text-muted-foreground">已选 {selected.size}</span>
+              <span className="text-muted-foreground tabular-nums">已选 {selected.size}</span>
               <span className="mx-1 h-4 w-px bg-border" />
               <Button
                 variant="outline"
@@ -989,7 +1006,7 @@ export default function ProxyPoolPage() {
                 disabled={selected.size === 0 || checking}
                 onClick={() => void runCheck(selectedURLs)}
               >
-                <FlaskConicalIcon className={"mr-1 size-3.5" + (checking ? " animate-pulse" : "")} />
+                <FlaskConicalIcon className={`mr-1 size-3.5${checking ? "animate-pulse" : ""}`} />
                 检测选中
               </Button>
               <Button
@@ -1015,19 +1032,20 @@ export default function ProxyPoolPage() {
             </div>
           )}
           {entries.length === 0 && (
-            <p className="py-3 text-sm text-muted-foreground">
+            <p className="py-3 text-muted-foreground text-sm">
               暂无条目。用「批量导入」一次贴入整份代理列表，或点「添加」逐条录入 （http/https/socks5，支持 user:pass）。
             </p>
           )}
           {entries.map((e, i) => {
             const live = failuresByURL[e.url];
             const dead = deadURLs.has(e.url);
+            const rowKey = rowKeysRef.current[i];
             return (
               <div
-                key={i}
+                key={rowKey}
                 className={
                   "flex flex-wrap items-center gap-2 rounded-md px-1 py-0.5" +
-                  (selected.has(i) ? " bg-primary/5 ring-1 ring-primary/20" : "")
+                  (selected.has(i) ? "bg-primary/5 ring-1 ring-primary/20" : "")
                 }
               >
                 <input
@@ -1050,7 +1068,7 @@ export default function ProxyPoolPage() {
                   onChange={(ev) => update(i, { name: ev.target.value })}
                 />
                 <div className="flex items-center gap-1">
-                  <span className="text-xs text-muted-foreground">权重</span>
+                  <span className="text-muted-foreground text-xs">权重</span>
                   <Input
                     className="w-16"
                     type="number"
@@ -1076,6 +1094,7 @@ export default function ProxyPoolPage() {
                   variant="ghost"
                   size="icon"
                   onClick={() => {
+                    rowKeysRef.current = rowKeysRef.current.filter((_, j) => j !== i);
                     setEntries((p) => p.filter((_, j) => j !== i));
                     setSelected(new Set());
                     setCheckRows([]);

@@ -355,7 +355,7 @@ export function AssetDslSearch({
             {suggestions.map((s, i) => (
               <button
                 type="button"
-                key={i}
+                key={`${s.kind}-${s.label}-${s.desc}`}
                 className={cn(
                   "flex w-full cursor-pointer items-center gap-3 px-3 py-1.5 text-left",
                   i === selIdx ? "bg-accent" : "hover:bg-accent/50",
@@ -375,7 +375,11 @@ export function AssetDslSearch({
       </div>
       {query.trim() && !open && (
         <p className="pl-1 text-[11px] text-muted-foreground">
-          {loading ? "搜索中…" : error ? <span className="text-destructive">{error}</span> : `找到 ${count ?? 0} 条`}
+          {(() => {
+            if (loading) return "搜索中…";
+            if (error) return <span className="text-destructive">{error}</span>;
+            return `找到 ${count ?? 0} 条`;
+          })()}
         </p>
       )}
     </div>

@@ -240,12 +240,12 @@ function JudgeCard() {
   }, []);
 
   React.useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   // 开启后(含初次加载把开关读为 true 时)拉取审批用量统计。
   React.useEffect(() => {
-    if (cfg.enabled) loadUsage();
+    if (cfg.enabled) void loadUsage();
   }, [cfg.enabled, loadUsage]);
 
   function patch(p: Partial<JudgeConfig>) {
@@ -400,7 +400,7 @@ function JudgeCard() {
                 </Field>
                 <Field label="模型判定超时（秒）">
                   <Input type="number" min={1} value={timeoutText} onChange={(e) => setTimeoutText(e.target.value)} />
-                  <p className="text-muted-foreground mt-1 text-xs">
+                  <p className="mt-1 text-muted-foreground text-xs">
                     思考型模型（强制 adaptive thinking 的那些）的判定耗时随命令长度而变：
                     短命令几秒，长命令（几百上千字符的 shell 脚本）明显更久；正文为空时还会
                     升预算重试。给短了会把「模型其实能判定」误判成超时失败——默认 180 秒。
@@ -517,8 +517,8 @@ export default function InterceptPage() {
   }, []);
 
   React.useEffect(() => {
-    load();
-    loadScope();
+    void load();
+    void loadScope();
   }, [load, loadScope]);
 
   React.useEffect(() => {
@@ -557,7 +557,7 @@ export default function InterceptPage() {
     setForm({
       name: rule.name,
       enabled: rule.enabled,
-      priorityText: String(rule.priority ?? 0),
+      priorityText: String(rule.priority),
       match_target: rule.match_target,
       match_type: rule.match_type,
       tool_scope: rule.tool_scope ?? [],
@@ -565,7 +565,7 @@ export default function InterceptPage() {
       action: rule.action,
       message: rule.message,
       timeout_enabled: rule.timeout_enabled,
-      timeoutText: String(rule.timeout_seconds ?? 180),
+      timeoutText: String(rule.timeout_seconds),
       timeout_action: rule.timeout_action,
     });
     setRegexErr("");
@@ -687,6 +687,95 @@ export default function InterceptPage() {
 
   const toolGroups = React.useMemo(() => groupTools(allTools), [allTools]);
 
+  let rulesTableContent: React.ReactNode;
+  if (loading) {
+    rulesTableContent = <p className="p-6 text-muted-foreground text-sm">加载中…</p>;
+  } else if (rules.length === 0) {
+    rulesTableContent = (
+      <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
+        <ShieldAlertIcon className="h-8 w-8 text-muted-foreground/40" />
+        <p className="text-muted-foreground text-sm">暂无规则</p>
+        <Button size="sm" variant="outline" onClick={openNew}>
+          <PlusIcon className="h-4 w-4" />
+          新建第一条规则
+        </Button>
+      </div>
+    );
+  } else {
+    rulesTableContent = (
+      <Table>
+        <TableHeader>
+          <TableRow className="hover:bg-transparent">
+            <TableHead className="w-[72px]">优先级</TableHead>
+            <TableHead>名称</TableHead>
+            <TableHead className="w-[90px]">目标</TableHead>
+            <TableHead className="w-[80px]">类型</TableHead>
+            <TableHead>模式</TableHead>
+            <TableHead className="w-[72px]">策略</TableHead>
+            <TableHead className="w-[64px] text-center">启用</TableHead>
+            <TableHead className="w-[80px]" />
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rules.map((rule) => (
+            <TableRow key={rule.id} className={!rule.enabled ? "opacity-40" : ""}>
+              <TableCell>
+                <span className="font-mono text-xs tabular-nums">{rule.priority}</span>
+              </TableCell>
+              <TableCell className="font-medium text-sm">{rule.name}</TableCell>
+              <TableCell>
+                <span className="text-muted-foreground text-xs">
+                  {rule.match_target === "tool_name" ? "工具名" : "输入内容"}
+                </span>
+              </TableCell>
+              <TableCell>
+                <span className="text-muted-foreground text-xs">{rule.match_type === "regex" ? "正则" : "字符串"}</span>
+              </TableCell>
+              <TableCell className="max-w-[220px]">
+                <code className="block truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{rule.pattern}</code>
+              </TableCell>
+              <TableCell>
+                <ActionBadge action={rule.action} />
+                {/*
+                  超时策略要显式展示，因为它现在**真的生效**了。
+
+                  2026-10-22 之前，规则的 timeout_enabled/seconds/action
+                  是死字段：界面显示「超时 60s / 超时后 deny」，实际生效的
+                  却是全局的「180s / 失败转人工」——用户看到的和实际做的
+                  不一致。现在规则自己的声明优先于全局，所以必须让用户
+                  看得到「这条规则自己是怎么算的」。
+                */}
+                <div className="mt-1 whitespace-nowrap text-[10px] text-muted-foreground">
+                  {rule.timeout_enabled
+                    ? `超时 ${rule.timeout_seconds}s → ${rule.timeout_action === "allow" ? "放行" : "拒绝"}`
+                    : "超时用全局配置"}
+                </div>
+              </TableCell>
+              <TableCell className="text-center">
+                <Switch checked={rule.enabled} onCheckedChange={() => handleToggle(rule)} />
+              </TableCell>
+              <TableCell>
+                <div className="flex items-center justify-end gap-0.5">
+                  <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => openEdit(rule)}>
+                    <PencilIcon className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="h-7 w-7 text-destructive hover:text-destructive"
+                    onClick={() => handleDelete(rule.id)}
+                  >
+                    <Trash2Icon className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    );
+  }
+
   // ---- render ----
 
   return (
@@ -752,95 +841,7 @@ export default function InterceptPage() {
           </div>
 
           <Card>
-            <CardContent className="p-0">
-              {loading ? (
-                <p className="p-6 text-muted-foreground text-sm">加载中…</p>
-              ) : rules.length === 0 ? (
-                <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
-                  <ShieldAlertIcon className="h-8 w-8 text-muted-foreground/40" />
-                  <p className="text-muted-foreground text-sm">暂无规则</p>
-                  <Button size="sm" variant="outline" onClick={openNew}>
-                    <PlusIcon className="h-4 w-4" />
-                    新建第一条规则
-                  </Button>
-                </div>
-              ) : (
-                <Table>
-                  <TableHeader>
-                    <TableRow className="hover:bg-transparent">
-                      <TableHead className="w-[72px]">优先级</TableHead>
-                      <TableHead>名称</TableHead>
-                      <TableHead className="w-[90px]">目标</TableHead>
-                      <TableHead className="w-[80px]">类型</TableHead>
-                      <TableHead>模式</TableHead>
-                      <TableHead className="w-[72px]">策略</TableHead>
-                      <TableHead className="w-[64px] text-center">启用</TableHead>
-                      <TableHead className="w-[80px]" />
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {rules.map((rule) => (
-                      <TableRow key={rule.id} className={!rule.enabled ? "opacity-40" : ""}>
-                        <TableCell>
-                          <span className="font-mono text-xs tabular-nums">{rule.priority}</span>
-                        </TableCell>
-                        <TableCell className="font-medium text-sm">{rule.name}</TableCell>
-                        <TableCell>
-                          <span className="text-muted-foreground text-xs">
-                            {rule.match_target === "tool_name" ? "工具名" : "输入内容"}
-                          </span>
-                        </TableCell>
-                        <TableCell>
-                          <span className="text-muted-foreground text-xs">
-                            {rule.match_type === "regex" ? "正则" : "字符串"}
-                          </span>
-                        </TableCell>
-                        <TableCell className="max-w-[220px]">
-                          <code className="block truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
-                            {rule.pattern}
-                          </code>
-                        </TableCell>
-                        <TableCell>
-                          <ActionBadge action={rule.action} />
-                          {/*
-                        超时策略要显式展示，因为它现在**真的生效**了。
-
-                        2026-10-22 之前，规则的 timeout_enabled/seconds/action
-                        是死字段：界面显示「超时 60s / 超时后 deny」，实际生效的
-                        却是全局的「180s / 失败转人工」——用户看到的和实际做的
-                        不一致。现在规则自己的声明优先于全局，所以必须让用户
-                        看得到「这条规则自己是怎么算的」。
-                      */}
-                          <div className="mt-1 whitespace-nowrap text-[10px] text-muted-foreground">
-                            {rule.timeout_enabled
-                              ? `超时 ${rule.timeout_seconds}s → ${rule.timeout_action === "allow" ? "放行" : "拒绝"}`
-                              : "超时用全局配置"}
-                          </div>
-                        </TableCell>
-                        <TableCell className="text-center">
-                          <Switch checked={rule.enabled} onCheckedChange={() => handleToggle(rule)} />
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex items-center justify-end gap-0.5">
-                            <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => openEdit(rule)}>
-                              <PencilIcon className="h-3.5 w-3.5" />
-                            </Button>
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              className="h-7 w-7 text-destructive hover:text-destructive"
-                              onClick={() => handleDelete(rule.id)}
-                            >
-                              <Trash2Icon className="h-3.5 w-3.5" />
-                            </Button>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              )}
-            </CardContent>
+            <CardContent className="p-0">{rulesTableContent}</CardContent>
           </Card>
         </TabsContent>
 

@@ -504,6 +504,10 @@ function DraftChat({
   );
 }
 
+function isPresent<T>(value: T): value is NonNullable<T> {
+  return value !== null && value !== undefined;
+}
+
 // ChatView is the right pane for one conversation — mirrors the task detail's
 // main-agent console: header with agent + live badge + token/duration meta, a
 // scroll-stick transcript (chat mode), and the composer.
@@ -629,13 +633,8 @@ function ChatView({
     hasMoreRef.current = page.hasMore;
     setHasMore(page.hasMore);
   }, []);
-  const focusHistory = useApprovalHistory(
-    approvalFocus.state?.source,
-    historyLoaded,
-    messages,
-    loadFocusPage,
-    mergeFocusPage,
-  );
+  const focusState = isPresent(approvalFocus.state) ? approvalFocus.state : undefined;
+  const focusHistory = useApprovalHistory(focusState?.source, historyLoaded, messages, loadFocusPage, mergeFocusPage);
 
   // ---- transcript auto-scroll (open → bottom; stick to bottom unless scrolled up) ----
   const contentRef = React.useRef<HTMLDivElement | null>(null);
@@ -675,7 +674,7 @@ function ChatView({
     const vp = viewport();
     if (!vp) return;
     const onScroll = () => {
-      if (approvalFocus.state && !focusHistory.ready) return;
+      if (isPresent(approvalFocus.state) && !focusHistory.ready) return;
       atBottomRef.current = vp.scrollTop + vp.clientHeight >= vp.scrollHeight - 60;
       if (vp.scrollTop <= 80) void loadEarlier(); // near top → pull an older page
     };
@@ -694,7 +693,7 @@ function ChatView({
   // new activity → stick to bottom only if the user is already pinned there
   // biome-ignore lint/correctness/useExhaustiveDependencies: message and running changes intentionally retrigger bottom anchoring.
   React.useLayoutEffect(() => {
-    if (approvalFocus.state || !atBottomRef.current) return;
+    if (isPresent(approvalFocus.state) || !atBottomRef.current) return;
     const vp = viewport();
     if (vp) vp.scrollTop = vp.scrollHeight;
   }, [messages, running, viewport, approvalFocus.state]);
@@ -835,7 +834,7 @@ function ChatView({
                 live={running}
                 chat
                 fetchDetail={fetchDetail}
-                focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
+                focusedSeq={focusHistory.ready ? focusState?.source?.seq : undefined}
               />
             </>
           )}
@@ -1553,7 +1552,7 @@ export default function ChatPage() {
 
         {/* right: chat view */}
         <div className="flex min-w-0 flex-col overflow-hidden rounded-lg border bg-card">
-          {selected ? (
+          {selected && (
             <ChatView
               key={selected.id}
               conv={selected}
@@ -1563,11 +1562,13 @@ export default function ChatPage() {
               onTitleMaybeChanged={reloadConvs}
               onConvUpdated={reloadConvs}
             />
-          ) : sourceRequested ? (
+          )}
+          {!selected && sourceRequested && (
             <div role="status" className="p-6 text-muted-foreground text-sm">
               {convsLoaded ? "对话已被删除" : "正在加载对应对话…"}
             </div>
-          ) : (
+          )}
+          {!selected && !sourceRequested && (
             <DraftChat
               agents={chatAgents}
               profiles={profiles}

@@ -6,7 +6,7 @@ import "@xyflow/react/dist/style.css";
 
 import type { Edge, TaskNode } from "@/lib/types";
 
-import { ExplorationGraphInner, XYFlowContext } from "./exploration-graph";
+import { ExplorationGraphInner, XYFlowContext } from "./exploration-graph-canvas";
 
 export default function ExplorationGraphFlow({
   nodes,

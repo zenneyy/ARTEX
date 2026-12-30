@@ -282,7 +282,7 @@ export default function WebShellsPage() {
         description="已获取 WebShell 的统一台账：管理员手工登记与执行；必须绑定任务并确认授权。请求模板加密存保险库，每次执行写审计；探活以「随机标记回显」为准，200 但无标记按失联计。"
         actions={
           <>
-            <span className="hidden items-center gap-2 text-xs text-muted-foreground sm:flex">
+            <span className="hidden items-center gap-2 text-muted-foreground text-xs sm:flex">
               <span className="inline-flex items-center gap-1">
                 <HeartPulseIcon className="size-3.5 text-emerald-600" /> 存活 {stats?.alive ?? "—"}
               </span>
@@ -356,7 +356,7 @@ export default function WebShellsPage() {
             <TableBody>
               {rows.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={7} className="py-10 text-center text-sm text-muted-foreground">
+                  <TableCell colSpan={7} className="py-10 text-center text-muted-foreground text-sm">
                     {loading ? "加载中…" : "暂无登记。"}
                   </TableCell>
                 </TableRow>
@@ -600,7 +600,7 @@ export default function WebShellsPage() {
           <DialogHeader>
             <DialogTitle>执行命令 · WebShell#{exec?.id}</DialogTitle>
             <DialogDescription>
-              <span className="font-mono text-xs break-all">{exec?.url}</span>
+              <span className="break-all font-mono text-xs">{exec?.url}</span>
               <br />
               任务 #{exec?.task_id} · {exec?.method} · 命令与输出会写审计；不要贴进报告。
             </DialogDescription>
@@ -776,7 +776,7 @@ export default function WebShellsPage() {
                 ))}
                 {(audit ?? []).length === 0 && (
                   <TableRow>
-                    <TableCell colSpan={3} className="py-8 text-center text-sm text-muted-foreground">
+                    <TableCell colSpan={3} className="py-8 text-center text-muted-foreground text-sm">
                       暂无记录
                     </TableCell>
                   </TableRow>

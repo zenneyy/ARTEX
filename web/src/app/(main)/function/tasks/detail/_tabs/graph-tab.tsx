@@ -15,8 +15,12 @@ export function GraphTab({ taskId }: { taskId: string }) {
   // 才不会被 20s 轮询打断而顿挫)。只取影响渲染的字段。
   const sigRef = React.useRef("");
 
+  const prevTaskIdRef = React.useRef(taskId);
   React.useEffect(() => {
-    sigRef.current = ""; // 换任务:强制下一次刷新
+    if (prevTaskIdRef.current !== taskId) {
+      prevTaskIdRef.current = taskId;
+      sigRef.current = ""; // 换任务:强制下一次刷新
+    }
   }, [taskId]);
 
   const loadGraph = React.useCallback(async () => {

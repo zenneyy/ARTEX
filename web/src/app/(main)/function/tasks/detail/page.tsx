@@ -241,6 +241,19 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   );
 }
 
+function pickStealthField<T>(overrideVal: T | undefined, presetVal: T | undefined, fallback: string): string {
+  if (overrideVal !== undefined) return String(overrideVal);
+  if (presetVal !== undefined) return String(presetVal);
+  return fallback;
+}
+
+function resolveCapabilityLevel(capChoice: string, sliderLvl: number): number {
+  if (capChoice === "inherit") return 0;
+  if (capChoice === "finite_max") return CAPABILITY_LEVEL_FINITE_MAX;
+  if (capChoice === "unlimited") return CAPABILITY_LEVEL_UNLIMITED;
+  return normalizeTaskCapabilityLevel(sliderLvl);
+}
+
 function TaskCapabilityControl({ task, onUpdated }: { task: Task; onUpdated: () => void }) {
   const [open, setOpen] = React.useState(false);
   const deriveChoice = (lvl?: number): "inherit" | "slider" | "finite_max" | "unlimited" => {
@@ -270,36 +283,15 @@ function TaskCapabilityControl({ task, onUpdated }: { task: Task; onUpdated: () 
 
   const hydrateStealthFromTask = React.useCallback((mode: TaskStealthOverride, ov?: CapabilityOverrides | null) => {
     const preset = mode === "balanced" || mode === "strict" ? DEFAULT_STEALTH_PRESETS[mode] : null;
-    setStealthMaxConcurrent(
-      ov?.stealth_max_concurrent !== undefined
-        ? String(ov.stealth_max_concurrent)
-        : preset
-          ? String(preset.max_concurrent)
-          : "",
-    );
-    setStealthMaxRps(
-      ov?.stealth_max_rps !== undefined ? String(ov.stealth_max_rps) : preset ? String(preset.max_rps) : "",
-    );
-    setStealthJitterPct(
-      ov?.stealth_jitter_pct !== undefined ? String(ov.stealth_jitter_pct) : preset ? String(preset.jitter_pct) : "",
-    );
-    setStealthBackoffMinMs(
-      ov?.stealth_backoff_min_ms !== undefined
-        ? String(ov.stealth_backoff_min_ms)
-        : preset
-          ? String(preset.backoff_min_ms)
-          : "",
-    );
-    setStealthBackoffMaxMs(
-      ov?.stealth_backoff_max_ms !== undefined
-        ? String(ov.stealth_backoff_max_ms)
-        : preset
-          ? String(preset.backoff_max_ms)
-          : "",
-    );
-    setStealthSuppressBrute(
-      ov?.stealth_suppress_brute !== undefined ? ov.stealth_suppress_brute : preset ? preset.suppress_brute : false,
-    );
+    setStealthMaxConcurrent(pickStealthField(ov?.stealth_max_concurrent, preset?.max_concurrent, ""));
+    setStealthMaxRps(pickStealthField(ov?.stealth_max_rps, preset?.max_rps, ""));
+    setStealthJitterPct(pickStealthField(ov?.stealth_jitter_pct, preset?.jitter_pct, ""));
+    setStealthBackoffMinMs(pickStealthField(ov?.stealth_backoff_min_ms, preset?.backoff_min_ms, ""));
+    setStealthBackoffMaxMs(pickStealthField(ov?.stealth_backoff_max_ms, preset?.backoff_max_ms, ""));
+    let suppressBrute = false;
+    if (ov?.stealth_suppress_brute !== undefined) suppressBrute = ov.stealth_suppress_brute;
+    else if (preset) suppressBrute = preset.suppress_brute;
+    setStealthSuppressBrute(suppressBrute);
   }, []);
 
   const handleOpenChange = (next: boolean) => {
@@ -320,14 +312,7 @@ function TaskCapabilityControl({ task, onUpdated }: { task: Task; onUpdated: () 
   const save = async () => {
     setSaving(true);
     try {
-      const nextLevel =
-        capChoice === "inherit"
-          ? 0
-          : capChoice === "finite_max"
-            ? CAPABILITY_LEVEL_FINITE_MAX
-            : capChoice === "unlimited"
-              ? CAPABILITY_LEVEL_UNLIMITED
-              : normalizeTaskCapabilityLevel(sliderLvl);
+      const nextLevel = resolveCapabilityLevel(capChoice, sliderLvl);
       const nextOverrides: CapabilityOverrides = { ...(task.capability_overrides ?? {}) };
       if (stealth !== "inherit" && stealth !== "off") {
         if (stealthMaxConcurrent.trim() !== "")
@@ -497,8 +482,12 @@ function TaskCapabilityControl({ task, onUpdated }: { task: Task; onUpdated: () 
                 onChange={(e) => setStealthBackoffMaxMs(e.target.value)}
                 placeholder="最大退避 ms"
               />
-              <label className="flex items-center gap-1.5 text-[11px]">
-                <Checkbox checked={stealthSuppressBrute} onCheckedChange={(c) => setStealthSuppressBrute(!!c)} />
+              <label htmlFor="stealth-suppress-brute" className="flex items-center gap-1.5 text-[11px]">
+                <Checkbox
+                  id="stealth-suppress-brute"
+                  checked={stealthSuppressBrute}
+                  onCheckedChange={(c) => setStealthSuppressBrute(!!c)}
+                />
                 抑制爆破
               </label>
             </div>
@@ -566,13 +555,17 @@ function TaskDetailInner() {
         .then((rows) => {
           setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
         })
-        .catch(() => {}),
+        .catch(() => {
+          /* ignore */
+        }),
       api
         .taskComputerState(id)
         .then((st) => {
           setPendingChallenge(st.pending_challenge ?? null);
         })
-        .catch(() => {}),
+        .catch(() => {
+          /* ignore */
+        }),
     ]);
   }, [id, taskMissing, taskIsTerminal]);
 
@@ -634,7 +627,9 @@ function TaskDetailInner() {
       const r = await api.setTaskAutopilot(task.id, next, next);
       setAutopilot(next);
       if (r.resumed) setPaused(false);
-      toast.success(next ? (r.resumed ? "已开启自主推进并恢复任务" : "已开启自主推进") : "已关闭自主推进");
+      let autopilotMsg = "已关闭自主推进";
+      if (next) autopilotMsg = r.resumed ? "已开启自主推进并恢复任务" : "已开启自主推进";
+      toast.success(autopilotMsg);
     } catch (e) {
       toast.error(`操作失败：${(e as Error).message}`);
     } finally {
@@ -774,7 +769,7 @@ function TaskDetailInner() {
                 className="hidden sm:inline-flex"
                 title={`Program Profile：${label}（点击前往概览配置）`}
               >
-                <Badge variant="outline" className="max-w-44 truncate text-xs font-medium hover:bg-muted">
+                <Badge variant="outline" className="max-w-44 truncate font-medium text-xs hover:bg-muted">
                   {label}
                 </Badge>
               </button>
@@ -894,7 +889,7 @@ function TaskDetailInner() {
         {pendingChallenge && (
           <Alert className="border-amber-500/60 bg-amber-500/10 py-2 text-amber-950 dark:text-amber-100">
             <CircleAlertIcon className="size-4 text-amber-500" />
-            <AlertTitle className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold">
+            <AlertTitle className="flex flex-wrap items-center justify-between gap-2 font-semibold text-xs">
               <span>
                 人工验证阻塞（{pendingChallenge.worker_role || "worker"}）：检测到{" "}
                 {pendingChallenge.challenge_type || "CAPTCHA/验证页"}
@@ -947,7 +942,7 @@ function TaskDetailInner() {
               <TabsTrigger key={t.value} value={t.value}>
                 {t.label}
                 {t.value === "computer" && pendingChallenge && (
-                  <span className="ml-1.5 inline-flex size-2 rounded-full bg-amber-500 animate-pulse" />
+                  <span className="ml-1.5 inline-flex size-2 animate-pulse rounded-full bg-amber-500" />
                 )}
                 {t.value === "intercept" && interceptPendingCount > 0 && (
                   <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 font-semibold text-[10px] text-white leading-none">

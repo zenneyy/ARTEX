@@ -24,12 +24,7 @@ export function getMockEffortOverride(agentKey: string, profileId: number): stri
   return effortOverrides.get(`${agentKey}:${profileId}`);
 }
 
-export function setMockProfilePrompt(
-  profileId: number,
-  prompt: string,
-  mode: string,
-  inherit: boolean,
-) {
+export function setMockProfilePrompt(profileId: number, prompt: string, mode: string, inherit: boolean) {
   profileDefaults.set(profileId, { prompt, mode, inherit });
 }
 
@@ -64,28 +59,20 @@ export function allMockPromptOverrides() {
   return out.sort((a, b) => a.profile_id - b.profile_id || a.agent_key.localeCompare(b.agent_key));
 }
 
-const seg = (
-  key: string,
-  title: string,
-  kind: string,
-  over: Partial<PromptChainSegment> = {},
-): PromptChainSegment => ({
+const SOURCE_LABEL_BY_KIND: Record<string, string> = {
+  body: "DB 模板",
+  profile_prompt: "LLM 配置",
+  skill_index: "宿主注入",
+  host: "宿主注入",
+  code_tail: "代码固定",
+};
+
+const seg = (key: string, title: string, kind: string, over: Partial<PromptChainSegment> = {}): PromptChainSegment => ({
   key,
   title,
   kind,
   source: kind === "code_tail" ? "code" : kind,
-  source_label:
-    kind === "body"
-      ? "DB 模板"
-      : kind === "profile_prompt"
-        ? "LLM 配置"
-        : kind === "skill_index"
-          ? "宿主注入"
-          : kind === "host"
-            ? "宿主注入"
-            : kind === "code_tail"
-              ? "代码固定"
-              : "运行时",
+  source_label: SOURCE_LABEL_BY_KIND[kind] ?? "运行时",
   editable: kind === "body" || kind === "profile_prompt",
   present: true,
   available: true,
@@ -141,7 +128,9 @@ export function mockPromptChain(agentKey: string, profileId?: string | number): 
   const bound = preview ? 0 : (MOCK_AGENT_BINDINGS[agentKey] ?? 0);
   const pid = preview || bound || MOCK_ACTIVE_PROFILE;
   const prof = MOCK_PROFILES.find((p) => p.id === pid) ?? MOCK_PROFILES[0];
-  const source = preview ? "preview_override" : bound ? "agent_binding" : "global_profile";
+  let source: "preview_override" | "agent_binding" | "global_profile" = "global_profile";
+  if (preview) source = "preview_override";
+  else if (bound) source = "agent_binding";
   const def = profileDefault(prof.id);
   const ov = promptOverrides.get(`${agentKey}:${prof.id}`);
 
@@ -167,9 +156,7 @@ export function mockPromptChain(agentKey: string, profileId?: string | number): 
       scope = "profile_default";
     } else if (def.prompt.trim()) {
       scope = "profile_default_inactive";
-      reason = !applies
-        ? "全局激活配置设置了独立提示词，但未开启「继承时也生效」"
-        : "独立提示词未生效";
+      reason = !applies ? "全局激活配置设置了独立提示词，但未开启「继承时也生效」" : "独立提示词未生效";
     } else {
       scope = "none";
       reason = "该 LLM 配置未设置独立提示词";
@@ -185,18 +172,16 @@ export function mockPromptChain(agentKey: string, profileId?: string | number): 
       reason: present ? undefined : "该工具集未启用",
     });
 
-  const promptLabel =
-    scope === "agent_override"
-      ? "本 Agent 覆盖"
-      : scope === "agent_disabled"
-        ? "本 Agent 已关闭"
-        : scope === "profile_default"
-          ? preview
-            ? "LLM 配置 · 预览指定"
-            : bound
-              ? "LLM 配置 · 显式绑定"
-              : "LLM 配置 · 继承生效"
-          : "LLM 配置 · 未生效";
+  let promptLabel = "LLM 配置 · 未生效";
+  if (scope === "agent_override") {
+    promptLabel = "本 Agent 覆盖";
+  } else if (scope === "agent_disabled") {
+    promptLabel = "本 Agent 已关闭";
+  } else if (scope === "profile_default") {
+    if (preview) promptLabel = "LLM 配置 · 预览指定";
+    else if (bound) promptLabel = "LLM 配置 · 显式绑定";
+    else promptLabel = "LLM 配置 · 继承生效";
+  }
 
   const segments: PromptChainSegment[] = [
     seg("body", "提示词正文", "body", {
@@ -236,12 +221,19 @@ export function mockPromptChain(agentKey: string, profileId?: string | number): 
   // 空串是「已删除覆盖」的哨兵，应回落到配置自身，而不是当成覆盖值。
   const override = getMockEffortOverride(agentKey, pid);
   const overrideEffort = override && override !== "" ? override : "";
-  const effort = overrideEffort || prof.effort;
-  const effortSource = overrideEffort ? "override" : prof.effort ? "profile" : "unset";
+  let effort = prof.effort;
+  let effortSource: "override" | "profile" | "unset" = prof.effort ? "profile" : "unset";
+  if (overrideEffort) {
+    effort = overrideEffort;
+    effortSource = "override";
+  }
   // 与 server/prompt_chain.go 同口径：只累计 present 且 available 的段，token 估算 (chars+1)/2。
-  const presentChars = segments
-    .filter((s) => s.present && s.available)
-    .reduce((n, s) => n + s.chars, 0);
+  const presentChars = segments.filter((s) => s.present && s.available).reduce((n, s) => n + s.chars, 0);
+
+  let llmSourceLabel = "全局激活配置 · 未生效";
+  if (preview) llmSourceLabel = "预览指定配置";
+  else if (bound) llmSourceLabel = "Agent 显式绑定";
+  else if (def.inherit) llmSourceLabel = "全局激活配置 · 继承生效";
 
   return {
     agent_key: agentKey,
@@ -252,13 +244,7 @@ export function mockPromptChain(agentKey: string, profileId?: string | number): 
       model: prof.model,
       format: prof.format,
       source,
-      source_label: preview
-        ? "预览指定配置"
-        : bound
-          ? "Agent 显式绑定"
-          : def.inherit
-            ? "全局激活配置 · 继承生效"
-            : "全局激活配置 · 未生效",
+      source_label: llmSourceLabel,
       prompt_scope: scope,
       prompt_mode: effective.mode,
       prompt_chars: Array.from(effective.text).length,
@@ -341,7 +327,13 @@ export function mockPromptChain(agentKey: string, profileId?: string | number): 
       },
     ],
     skills: [
-      { name: "web-recon", description: "站点侦察", in_index: true, mcp_gated: ["playwright"], index_state: "described" },
+      {
+        name: "web-recon",
+        description: "站点侦察",
+        in_index: true,
+        mcp_gated: ["playwright"],
+        index_state: "described",
+      },
       { name: "web-exploit", description: "Web 漏洞验证", in_index: true, mcp_gated: [], index_state: "described" },
       { name: "mini-program", description: "小程序逆向", in_index: true, mcp_gated: [], index_state: "described" },
       { name: "traffic-replay", description: "流量重放", in_index: false, mcp_gated: [], index_state: "absent" },

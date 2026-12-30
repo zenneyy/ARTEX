@@ -51,31 +51,33 @@ type ParamRow = {
   parentKey?: string; // set when this is a sub-field of an array param's items
 };
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function toRows(schema: Record<string, any>): ParamRow[] {
-  const props = (schema?.properties ?? {}) as Record<string, Record<string, unknown>>;
-  const required = new Set<string>((schema?.required as string[]) ?? []);
+function toRows(schema: Record<string, unknown>): ParamRow[] {
+  const props = (
+    typeof schema.properties === "object" && schema.properties !== null ? schema.properties : {}
+  ) as Record<string, Record<string, unknown>>;
+  const required = new Set<string>(Array.isArray(schema.required) ? (schema.required as string[]) : []);
   const rows: ParamRow[] = [];
   for (const [name, p] of Object.entries(props)) {
     const type = String(p?.type ?? "");
-    const hasDefault = p != null && "default" in p && (p as Record<string, unknown>).default != null;
+    const hasDefault = p != null && "default" in p && p.default != null;
     rows.push({
       name,
       type,
       required: required.has(name),
       description: String(p?.description ?? ""),
-      defaultStr: hasDefault ? String((p as Record<string, unknown>).default) : "",
+      defaultStr: hasDefault ? String(p.default) : "",
       scalar: ["string", "integer", "number", "boolean"].includes(type),
     });
     // Expand items.properties for array params so sub-fields are editable.
     if (type === "array") {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const itemProps = (p as any)?.items?.properties as Record<string, Record<string, unknown>> | undefined;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const itemRequired = new Set<string>(((p as any)?.items?.required as string[]) ?? []);
+      const items = p.items as
+        | { properties?: Record<string, Record<string, unknown>>; required?: string[] }
+        | undefined;
+      const itemProps = items?.properties;
+      const itemRequired = new Set<string>(items?.required ?? []);
       if (itemProps) {
         for (const [subName, subP] of Object.entries(itemProps)) {
-          const subType = String((subP as Record<string, unknown>)?.type ?? "");
+          const subType = String(subP?.type ?? "");
           const subHasDefault = subP != null && "default" in subP && subP.default != null;
           rows.push({
             name: subName,
@@ -107,16 +109,16 @@ function coerceDefault(type: string, raw: string): unknown {
 }
 
 // applyRows writes edited rows back into a deep-copied schema (structure untouched).
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function applyRows(schema: Record<string, any>, rows: ParamRow[]): Record<string, any> {
-  const next = cloneJson(schema ?? {});
+function applyRows(schema: Record<string, unknown>, rows: ParamRow[]): Record<string, unknown> {
+  const next = cloneJson(schema);
   const props = (next.properties ?? {}) as Record<string, Record<string, unknown>>;
   for (const r of rows) {
     if (r.parentKey) {
       // Sub-field of an array param's items.properties
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const parent = props[r.parentKey] as any;
-      const subP = parent?.items?.properties?.[r.name] as Record<string, unknown> | undefined;
+      const parent = props[r.parentKey] as
+        | { items?: { properties?: Record<string, Record<string, unknown>> } }
+        | undefined;
+      const subP = parent?.items?.properties?.[r.name];
       if (!subP) continue;
       subP.description = r.description;
       if (r.scalar) {
@@ -206,17 +208,21 @@ function ToolEditor({
           <div className="grid gap-1.5">
             <Label className="text-muted-foreground text-xs">绑定 Agent（决定该工具给哪些 Agent）</Label>
             <div className="flex flex-wrap gap-3">
-              {agents.map((ag) => (
-                <label key={ag.key} className="flex items-center gap-2 text-sm">
-                  <Checkbox
-                    checked={bound.includes(ag.key)}
-                    disabled={trafficGated}
-                    onCheckedChange={() => toggleAgent(ag.key)}
-                  />
-                  {ag.name}
-                  <span className="font-mono text-muted-foreground text-xs">{ag.key}</span>
-                </label>
-              ))}
+              {agents.map((ag) => {
+                const agId = `tool-agent-${tool.key}-${ag.key}`;
+                return (
+                  <label key={ag.key} htmlFor={agId} className="flex items-center gap-2 text-sm">
+                    <Checkbox
+                      id={agId}
+                      checked={bound.includes(ag.key)}
+                      disabled={trafficGated}
+                      onCheckedChange={() => toggleAgent(ag.key)}
+                    />
+                    {ag.name}
+                    <span className="font-mono text-muted-foreground text-xs">{ag.key}</span>
+                  </label>
+                );
+              })}
               {agents.length === 0 && <span className="text-muted-foreground text-xs">（无 Agent）</span>}
             </div>
           </div>
@@ -369,11 +375,15 @@ export default function ToolsPage() {
     api
       .agents()
       .then(setAgents)
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
     api
       .settings()
       .then((s) => setCaptureOn(!!s.traffic_capture))
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
   }, [reload]);
 
   const [query, setQuery] = React.useState("");
@@ -683,7 +693,7 @@ function CustomToolDialog({
     };
     try {
       if (isNew) await api.createCustomTool({ key: key.trim(), ...payload });
-      else await api.updateCustomTool(tool!.key, payload);
+      else if (tool) await api.updateCustomTool(tool.key, payload);
       toast.success(isNew ? "已创建自定义工具" : "已保存");
       onSaved();
     } catch (e) {
@@ -860,8 +870,9 @@ function CustomToolDialog({
                     onChange={(e) => setEx({ ...ex, proxy: e.target.value })}
                   />
                 </div>
-                <label className="mt-4 flex items-center gap-2 text-sm">
+                <label htmlFor="custom-tool-rec-proxy" className="mt-4 flex items-center gap-2 text-sm">
                   <Checkbox
+                    id="custom-tool-rec-proxy"
                     checked={ex.use_recording_proxy}
                     onCheckedChange={(v) => setEx({ ...ex, use_recording_proxy: !!v })}
                   />
@@ -908,23 +919,27 @@ function CustomToolDialog({
           <div className="grid gap-1.5">
             <Label className="text-muted-foreground text-xs">绑定 Agent</Label>
             <div className="flex flex-wrap gap-3">
-              {agents.map((a) => (
-                <label key={a.key} className="flex items-center gap-2 text-sm">
-                  <Checkbox checked={bound.includes(a.key)} onCheckedChange={() => toggleAgent(a.key)} />
-                  {a.name}
-                  <span className="font-mono text-muted-foreground text-xs">{a.key}</span>
-                </label>
-              ))}
+              {agents.map((a) => {
+                const aId = `custom-tool-agent-${a.key}`;
+                return (
+                  <label key={a.key} htmlFor={aId} className="flex items-center gap-2 text-sm">
+                    <Checkbox id={aId} checked={bound.includes(a.key)} onCheckedChange={() => toggleAgent(a.key)} />
+                    {a.name}
+                    <span className="font-mono text-muted-foreground text-xs">{a.key}</span>
+                  </label>
+                );
+              })}
             </div>
           </div>
 
           <div className="flex items-center gap-6">
-            <label className="flex items-center gap-2 text-sm">
-              <Switch checked={enabled} onCheckedChange={setEnabled} /> 启用
+            <label htmlFor="custom-tool-enabled" className="flex items-center gap-2 text-sm">
+              <Switch id="custom-tool-enabled" checked={enabled} onCheckedChange={setEnabled} /> 启用
             </label>
             {kind !== "shell" && (
-              <label className="flex items-center gap-2 text-sm">
-                <Switch checked={deferred} onCheckedChange={setDeferred} /> deferred（大量不常用工具才开）
+              <label htmlFor="custom-tool-deferred" className="flex items-center gap-2 text-sm">
+                <Switch id="custom-tool-deferred" checked={deferred} onCheckedChange={setDeferred} />{" "}
+                deferred（大量不常用工具才开）
               </label>
             )}
           </div>
@@ -947,7 +962,7 @@ function CustomToolDialog({
               {testResult && (
                 <pre
                   className={
-                    "max-h-64 overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2 font-mono text-xs " +
+                    "max-h-64 overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2 font-mono text-xs" +
                     (testResult.is_error ? "text-destructive" : "")
                   }
                 >

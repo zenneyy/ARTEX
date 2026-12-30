@@ -418,6 +418,21 @@ function intentToSession(n: TaskNode): Session {
   };
 }
 
+function isPresent<T>(value: T): value is NonNullable<T> {
+  return value !== null && value !== undefined;
+}
+
+function fmtTokenCount(value: unknown): string {
+  return (typeof value === "number" ? value : 0).toLocaleString();
+}
+
+function sessionItemIcon(deleted: boolean | undefined, s: Session): React.ReactNode {
+  if (deleted) return <Trash2Icon className="size-3.5 text-destructive" />;
+  if (s.role === "worker") return statusIcon(s.status);
+  if (s.live) return <Loader2Icon className="size-3.5 animate-spin text-blue-500" />;
+  return <span className="size-3.5 shrink-0" />;
+}
+
 function SessionItem({
   s,
   active,
@@ -439,13 +454,7 @@ function SessionItem({
   controlling?: boolean;
   deleted?: boolean;
 }) {
-  const icon = deleted ? (
-    <Trash2Icon className="size-3.5 text-destructive" />
-  ) : s.role === "worker" ? (
-    statusIcon(s.status)
-  ) : s.live ? (
-    <Loader2Icon className="size-3.5 animate-spin text-blue-500" />
-  ) : null;
+  const icon = sessionItemIcon(deleted, s);
 
   const cancellable =
     s.role === "worker" &&
@@ -465,7 +474,7 @@ function SessionItem({
         onClick={onClick}
         className="flex min-w-0 flex-1 items-center gap-1 px-2 py-1.5 text-left text-sm"
       >
-        {icon ?? <span className="size-3.5 shrink-0" />}
+        {icon}
         {s.intent_id && (
           <span className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
             #{s.intent_id}
@@ -562,9 +571,11 @@ function WorkerAssetBadge({ assets }: { assets: IntentAsset[] }) {
 
 export function SessionsTab({ taskId }: { taskId: string }) {
   const approvalFocus = useApprovalFocus({ taskId });
+  const focusState = isPresent(approvalFocus.state) ? approvalFocus.state : undefined;
+  const hasApprovalFocus = isPresent(approvalFocus.state);
   const [selectedSessionId, setActiveId] = React.useState(MAIN_ID);
   const focusSession = React.useMemo<Session | undefined>(() => {
-    const source = approvalFocus.state?.source;
+    const source = focusState?.source;
     if (!source) return undefined;
     if (source.session.startsWith("main:")) {
       const seg = Number(source.session.slice(5));
@@ -584,7 +595,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       };
     }
     return undefined;
-  }, [approvalFocus.state?.source]);
+  }, [focusState?.source]);
   // Keep a located archived/older session selectable after leaving focus mode.
   const [locatedSession, setLocatedSession] = React.useState<{ taskId: string; session: Session }>();
   React.useEffect(() => {
@@ -881,8 +892,12 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   usePollingInterval(loadTokenStats, 5000, { immediate: true });
   usePollingInterval(loadTaskCost, 30000, { immediate: true });
 
+  const prevChatTaskIdRef = React.useRef(taskId);
   React.useEffect(() => {
-    setMainChatRunning(null);
+    if (prevChatTaskIdRef.current !== taskId) {
+      prevChatTaskIdRef.current = taskId;
+      setMainChatRunning(null);
+    }
   }, [taskId]);
 
   const loadChatStatus = React.useCallback(async () => {
@@ -1093,12 +1108,16 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   usePollingInterval(loadIntentAssets, 5000, { immediate: true });
 
   // ── worker (intent) session list — paged, poll first page lightly ───────────────
+  const prevIntentsTaskIdRef = React.useRef(taskId);
   React.useEffect(() => {
-    firstIntentsRef.current = [];
-    setIntents([]);
-    setOlderIntents([]);
-    setFirstIntentsHasMore(false);
-    setOlderIntentsHasMore(false);
+    if (prevIntentsTaskIdRef.current !== taskId) {
+      prevIntentsTaskIdRef.current = taskId;
+      firstIntentsRef.current = [];
+      setIntents([]);
+      setOlderIntents([]);
+      setFirstIntentsHasMore(false);
+      setOlderIntentsHasMore(false);
+    }
   }, [taskId]);
 
   const loadIntentsFirstPage = React.useCallback(async () => {
@@ -1267,7 +1286,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     const last = items[items.length - 1];
     if (last && (last.kind === "result" || (last.kind === "text" && last.is_error))) return null;
     return seg;
-  }, [sending, mainChatRunning, mainSegs, store, currentSeg]);
+  }, [sending, mainChatRunning, mainSegs, store, currentSeg, taskId]);
 
   // Every main-agent segment is an independent, interactive session (like the top-level
   // chat conversations) — you can talk in any of them, newest-first.
@@ -1302,13 +1321,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   };
 
   const active = sessions.find((s) => s.id === activeId) ?? MAIN_SESSION;
-  const side = useSideQuestions(
-    active.role === "mainagent"
-      ? `/api/tasks/${taskId}/chat`
-      : active.role === "worker" && !active.inherited && active.intent_id
-        ? `/api/tasks/${taskId}/intents/${active.intent_id}`
-        : null,
-  );
+  let sideQuestionEndpoint: string | null = null;
+  if (active.role === "mainagent") {
+    sideQuestionEndpoint = `/api/tasks/${taskId}/chat`;
+  } else if (active.role === "worker" && !active.inherited && active.intent_id) {
+    sideQuestionEndpoint = `/api/tasks/${taskId}/intents/${active.intent_id}`;
+  }
+  const side = useSideQuestions(sideQuestionEndpoint);
   const isMain = active.role === "mainagent";
   const isPlanner = active.role === "planner";
   const isSystem = active.role === "system";
@@ -1347,7 +1366,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // focusKey 来自后端（source.session），格式是 `main:N` / `plan` / `intent:ID`
   // ——**没有任务前缀**。它要作为 store key 用，所以必须转成 task-scoped；
   // 发给后端时用原始的 focusWireKey（后端只认无前缀格式）。
-  const focusWireKey = approvalFocus.state?.source?.session;
+  const focusWireKey = focusState?.source?.session;
   const focusKey = focusWireKey ? taskScopedKey(taskId, focusWireKey) : undefined;
   const loadFocusPage = React.useCallback(
     (before: number) => api.activityHistory(taskId, focusWireKey ?? "main", before, PAGE),
@@ -1364,15 +1383,15 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     [focusKey, patchStore],
   );
   const focusHistory = useApprovalHistory(
-    approvalFocus.state?.source,
+    focusState?.source,
     !!focusKey && !!store[focusKey]?.loaded,
     focusKey ? (store[focusKey]?.items ?? []) : [],
     loadFocusPage,
     mergeFocusPage,
   );
   React.useEffect(() => {
-    if (approvalFocus.state) atBottomRef.current = false;
-  }, [approvalFocus.state]);
+    if (hasApprovalFocus) atBottomRef.current = false;
+  }, [hasApprovalFocus]);
 
   // Main agent is the human↔orchestrator CONSOLE: only the conversation (user msgs +
   // the main agent's own replies/steps). Planner session shows planner steps; a
@@ -1486,29 +1505,29 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     const vp = viewport();
     if (!vp) return;
     const onScroll = () => {
-      if (approvalFocus.state && !focusHistory.ready) return;
+      if (hasApprovalFocus && !focusHistory.ready) return;
       atBottomRef.current = vp.scrollTop + vp.clientHeight >= vp.scrollHeight - 60;
       if (vp.scrollTop <= 80) loadEarlier(activeKeyRef.current, viewport); // near top → older page
     };
     vp.addEventListener("scroll", onScroll, { passive: true });
     return () => vp.removeEventListener("scroll", onScroll);
-  }, [viewport, activeId, loadEarlier, approvalFocus.state, focusHistory.ready]);
+  }, [viewport, activeId, loadEarlier, hasApprovalFocus, focusHistory.ready]);
   // open/switch a session → jump to the latest (bottom)
   // biome-ignore lint/correctness/useExhaustiveDependencies: activeId intentionally scrolls a newly selected session.
   React.useLayoutEffect(() => {
     const vp = viewport();
-    if (vp && !approvalFocus.state) {
+    if (vp && !hasApprovalFocus) {
       vp.scrollTop = vp.scrollHeight;
       atBottomRef.current = true;
     }
-  }, [activeId, viewport, approvalFocus.state]);
+  }, [activeId, viewport, hasApprovalFocus]);
   // new activity → stick to bottom only if the user is already pinned there
   // biome-ignore lint/correctness/useExhaustiveDependencies: activity growth intentionally drives live-edge scrolling.
   React.useLayoutEffect(() => {
-    if (approvalFocus.state || !atBottomRef.current) return;
+    if (hasApprovalFocus || !atBottomRef.current) return;
     const vp = viewport();
     if (vp) vp.scrollTop = vp.scrollHeight;
-  }, [activity, viewport, approvalFocus.state]);
+  }, [activity, viewport, hasApprovalFocus]);
   // Lazy detail loads (AnswerBlock / ToolBlock / Markdown) grow the content AFTER the
   // activity array settles, WITHOUT changing its reference — so the layout effects
   // above never re-fire and a freshly opened session would leave its last message
@@ -1522,13 +1541,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     const el = contentRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
-      if (approvalFocus.state || !atBottomRef.current) return;
+      if (hasApprovalFocus || !atBottomRef.current) return;
       const vp = viewport();
       if (vp) vp.scrollTop = vp.scrollHeight;
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [activeId, viewport, approvalFocus.state]);
+  }, [activeId, viewport, hasApprovalFocus]);
 
   function stop() {
     if (stopping) return;
@@ -1932,10 +1951,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                       </span>
                     </TooltipTrigger>
                     <TooltipContent>
-                      输入 {(activeTokens.input_tokens ?? 0).toLocaleString()} · 输出{" "}
-                      {(activeTokens.output_tokens ?? 0).toLocaleString()} · 缓存读取{" "}
-                      {(activeTokens.cache_read_tokens ?? 0).toLocaleString()} · 缓存写入{" "}
-                      {(activeTokens.cache_write_tokens ?? 0).toLocaleString()}
+                      输入 {fmtTokenCount(activeTokens.input_tokens)} · 输出 {fmtTokenCount(activeTokens.output_tokens)}{" "}
+                      · 缓存读取 {fmtTokenCount(activeTokens.cache_read_tokens)} · 缓存写入{" "}
+                      {fmtTokenCount(activeTokens.cache_write_tokens)}
                     </TooltipContent>
                   </Tooltip>
                 )}
@@ -1988,12 +2006,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                     加载更早历史…
                   </div>
                 )}
-                {showLoader ? (
+                {showLoader && (
                   <div className="flex items-center gap-2 pl-9 text-muted-foreground text-xs">
                     <Loader2Icon className="size-3.5 animate-spin" />
                     加载活动流…
                   </div>
-                ) : activeState?.error ? (
+                )}
+                {!showLoader && activeState?.error && (
                   <div className="flex items-center gap-2 pl-9 text-red-500 text-xs">
                     <CircleXIcon className="size-3.5" />
                     加载失败：{activeState.error}
@@ -2006,22 +2025,24 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                       重试
                     </Button>
                   </div>
-                ) : activity.length ? (
+                )}
+                {!showLoader && !activeState?.error && activity.length > 0 && (
                   <Transcript
                     activity={activity}
                     live={active.live}
                     taskId={taskId}
                     chat={isMain}
-                    focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
+                    focusedSeq={focusHistory.ready ? focusState?.source?.seq : undefined}
                   />
-                ) : (
+                )}
+                {!showLoader && !activeState?.error && activity.length === 0 && (
                   <div className="pl-9 text-muted-foreground text-xs">
                     {isMain ? "还没有对话。在下方给主 Agent 发消息，引导探索方向或介入流程。" : "暂无活动记录。"}
                   </div>
                 )}
               </div>
             </ScrollArea>
-            {isMain ? (
+            {isMain && (
               <div className="border-t p-3">
                 {attachments.length > 0 && (
                   <div className="mb-2 flex flex-wrap gap-1.5">
@@ -2115,104 +2136,112 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                   </InputGroupAddon>
                 </InputGroup>
               </div>
-            ) : active.role === "worker" &&
+            )}
+            {!isMain &&
+              active.role === "worker" &&
               !active.inherited &&
-              (active.status === "running" || active.status === "paused") ? (
-              <div className="border-t p-3">
-                <InputGroup className="min-h-9 has-disabled:opacity-100">
-                  <MentionTextarea
-                    inputGroup
-                    rows={1}
-                    aria-label={`给 Worker #${active.intent_id} 发消息`}
-                    placeholder={`给 Worker #${active.intent_id} 发消息，@ 引用记录，调整执行方向…`}
-                    value={workerMessage}
-                    onValueChange={(value) => {
-                      setWorkerMessage(value);
-                      setWorkerMessageRequestId("");
-                    }}
-                    onKeyDown={(event) => {
-                      if (!shouldSubmitOnKey(event, sendMode)) return;
-                      event.preventDefault();
-                      sendWorkerChat();
-                    }}
-                    disabled={workerMessageSending}
-                    aria-invalid={workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS}
-                    className="max-h-36 min-h-9 overflow-y-auto"
-                  />
-                  <InputGroupAddon align="block-end">
-                    <span
-                      className={cn(
-                        "px-1 text-[10px] text-muted-foreground tabular-nums",
-                        workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS && "text-destructive",
-                      )}
-                    >
-                      {workerMessageCharCount(workerMessage)}/{MAX_WORKER_MESSAGE_CHARS}
-                    </span>
-                    {active.status === "running" && isBtwCommand(workerMessage) && (
-                      <InputGroupButton size="icon-xs" onClick={sendWorkerChat} aria-label="发送旁路问题">
-                        <ArrowUpIcon />
-                      </InputGroupButton>
-                    )}
-                    {active.status === "running" ? (
-                      <InputGroupButton
-                        className="ml-auto"
-                        size="icon-xs"
-                        variant="destructive"
-                        onClick={() => void controlWorker(active, "pause")}
-                        disabled={controllingIntent === active.intent_id}
-                        title="暂停当前 Worker"
-                        aria-label="暂停当前 Worker"
-                      >
-                        {controllingIntent === active.intent_id ? (
-                          <Loader2Icon className="animate-spin" />
-                        ) : (
-                          <SquareIcon />
+              (active.status === "running" || active.status === "paused") && (
+                <div className="border-t p-3">
+                  <InputGroup className="min-h-9 has-disabled:opacity-100">
+                    <MentionTextarea
+                      inputGroup
+                      rows={1}
+                      aria-label={`给 Worker #${active.intent_id} 发消息`}
+                      placeholder={`给 Worker #${active.intent_id} 发消息，@ 引用记录，调整执行方向…`}
+                      value={workerMessage}
+                      onValueChange={(value) => {
+                        setWorkerMessage(value);
+                        setWorkerMessageRequestId("");
+                      }}
+                      onKeyDown={(event) => {
+                        if (!shouldSubmitOnKey(event, sendMode)) return;
+                        event.preventDefault();
+                        sendWorkerChat();
+                      }}
+                      disabled={workerMessageSending}
+                      aria-invalid={workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS}
+                      className="max-h-36 min-h-9 overflow-y-auto"
+                    />
+                    <InputGroupAddon align="block-end">
+                      <span
+                        className={cn(
+                          "px-1 text-[10px] text-muted-foreground tabular-nums",
+                          workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS && "text-destructive",
                         )}
-                      </InputGroupButton>
-                    ) : (
-                      <>
+                      >
+                        {workerMessageCharCount(workerMessage)}/{MAX_WORKER_MESSAGE_CHARS}
+                      </span>
+                      {active.status === "running" && isBtwCommand(workerMessage) && (
+                        <InputGroupButton size="icon-xs" onClick={sendWorkerChat} aria-label="发送旁路问题">
+                          <ArrowUpIcon />
+                        </InputGroupButton>
+                      )}
+                      {active.status === "running" ? (
                         <InputGroupButton
                           className="ml-auto"
-                          size="xs"
-                          variant="ghost"
-                          onClick={() => void controlWorker(active, "resume")}
-                          disabled={controllingIntent === active.intent_id || workerMessageSending}
-                          title="不发消息，直接继续执行"
-                          aria-label="直接继续执行"
+                          size="icon-xs"
+                          variant="destructive"
+                          onClick={() => void controlWorker(active, "pause")}
+                          disabled={controllingIntent === active.intent_id}
+                          title="暂停当前 Worker"
+                          aria-label="暂停当前 Worker"
                         >
                           {controllingIntent === active.intent_id ? (
                             <Loader2Icon className="animate-spin" />
                           ) : (
-                            "直接继续"
+                            <SquareIcon />
                           )}
                         </InputGroupButton>
-                        <InputGroupButton
-                          size="icon-xs"
-                          variant="default"
-                          onClick={sendWorkerChat}
-                          disabled={
-                            workerMessageSending ||
-                            !workerMessage.trim() ||
-                            workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS
-                          }
-                          title="发送消息"
-                          aria-label="发送消息"
-                        >
-                          {workerMessageSending ? <Spinner /> : <ArrowUpIcon />}
-                        </InputGroupButton>
-                      </>
-                    )}
-                  </InputGroupAddon>
-                </InputGroup>
-              </div>
-            ) : (
-              <div className="flex items-center border-t px-4 py-2">
-                <TodoPopover
-                  seq={latestTodoSeq}
-                  fetchDetail={(seq) => api.activityDetail(seq, taskId).then((r) => r.detail ?? "")}
-                />
-              </div>
-            )}
+                      ) : (
+                        <>
+                          <InputGroupButton
+                            className="ml-auto"
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => void controlWorker(active, "resume")}
+                            disabled={controllingIntent === active.intent_id || workerMessageSending}
+                            title="不发消息，直接继续执行"
+                            aria-label="直接继续执行"
+                          >
+                            {controllingIntent === active.intent_id ? (
+                              <Loader2Icon className="animate-spin" />
+                            ) : (
+                              "直接继续"
+                            )}
+                          </InputGroupButton>
+                          <InputGroupButton
+                            size="icon-xs"
+                            variant="default"
+                            onClick={sendWorkerChat}
+                            disabled={
+                              workerMessageSending ||
+                              !workerMessage.trim() ||
+                              workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS
+                            }
+                            title="发送消息"
+                            aria-label="发送消息"
+                          >
+                            {workerMessageSending ? <Spinner /> : <ArrowUpIcon />}
+                          </InputGroupButton>
+                        </>
+                      )}
+                    </InputGroupAddon>
+                  </InputGroup>
+                </div>
+              )}
+            {!isMain &&
+              !(
+                active.role === "worker" &&
+                !active.inherited &&
+                (active.status === "running" || active.status === "paused")
+              ) && (
+                <div className="flex items-center border-t px-4 py-2">
+                  <TodoPopover
+                    seq={latestTodoSeq}
+                    fetchDetail={(seq) => api.activityDetail(seq, taskId).then((r) => r.detail ?? "")}
+                  />
+                </div>
+              )}
           </div>
         </SideQuestionWorkspace>
         <AlertDialog

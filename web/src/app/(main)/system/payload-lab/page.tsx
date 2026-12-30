@@ -31,6 +31,24 @@ import type { PayloadBuildResult, PayloadBuildRow, PayloadTemplate, Task } from 
 type EncoderKind = "base64" | "hex" | "url" | "xor";
 type EncoderStage = { id: string; kind: EncoderKind; key: string };
 
+type ScanFinding = { level: string; rule: string; message: string; line?: number };
+
+function findingBadgeVariant(level: string): "destructive" | "secondary" | "outline" {
+  if (level === "high") return "destructive";
+  if (level === "warn") return "secondary";
+  return "outline";
+}
+
+function keyFindings(findings: ScanFinding[]): { key: string; finding: ScanFinding }[] {
+  const seen = new Map<string, number>();
+  return findings.map((finding) => {
+    const base = `${finding.rule}-${finding.level}-${finding.line ?? 0}-${finding.message}`;
+    const seq = (seen.get(base) ?? 0) + 1;
+    seen.set(base, seq);
+    return { key: seq === 1 ? base : `${base}#${seq}`, finding };
+  });
+}
+
 function randomHexKey(bytes = 8): string {
   const buf = new Uint8Array(bytes);
   if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
@@ -375,12 +393,9 @@ export default function PayloadLabPage() {
             )}
             {result && result.scan.findings.length > 0 && (
               <div className="space-y-1 rounded border bg-muted/20 p-2 text-xs">
-                {result.scan.findings.map((f, i) => (
-                  <div key={i} className="flex gap-2">
-                    <Badge
-                      variant={f.level === "high" ? "destructive" : f.level === "warn" ? "secondary" : "outline"}
-                      className="h-5 shrink-0"
-                    >
+                {keyFindings(result.scan.findings).map(({ key, finding: f }) => (
+                  <div key={key} className="flex gap-2">
+                    <Badge variant={findingBadgeVariant(f.level)} className="h-5 shrink-0">
                       {f.level}
                     </Badge>
                     <span className="min-w-0 break-words">
@@ -428,8 +443,8 @@ export default function PayloadLabPage() {
                   <Badge variant={customScan.clean ? "default" : "destructive"}>
                     {customScan.clean ? "自检通过（0 项问题）" : `发现 ${customScan.findings.length} 项问题`}
                   </Badge>
-                  {customScan.findings.map((f, i) => (
-                    <div key={i} className="flex gap-2">
+                  {keyFindings(customScan.findings).map(({ key, finding: f }) => (
+                    <div key={key} className="flex gap-2">
                       <Badge variant={f.level === "high" ? "destructive" : "secondary"} className="h-5 shrink-0">
                         {f.level}
                       </Badge>
@@ -451,7 +466,7 @@ export default function PayloadLabPage() {
           <CardTitle className="text-base">构建历史</CardTitle>
         </CardHeader>
         <CardContent>
-          <Table className="table-fixed w-full">
+          <Table className="w-full table-fixed">
             <TableHeader>
               <TableRow>
                 <TableHead className="w-12">ID</TableHead>
@@ -466,7 +481,7 @@ export default function PayloadLabPage() {
             <TableBody>
               {builds.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={7} className="text-muted-foreground py-8 text-center text-sm">
+                  <TableCell colSpan={7} className="py-8 text-center text-muted-foreground text-sm">
                     {loading ? "加载中…" : "还没有构建记录"}
                   </TableCell>
                 </TableRow>

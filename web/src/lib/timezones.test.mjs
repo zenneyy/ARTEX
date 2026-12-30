@@ -1,6 +1,3 @@
-import test from "node:test";
-import assert from "node:assert/strict";
-
 import {
   buildTimezoneCatalog,
   formatClockInTimezone,
@@ -8,6 +5,8 @@ import {
   isPeakWindowActiveClient,
   parseFixedUTCOffsetMinutes,
 } from "./timezones.ts";
+import assert from "node:assert/strict";
+import test from "node:test";
 
 test("timezone catalog includes UTC, all 38 fixed UTC offsets, and all world regions", () => {
   const catalog = buildTimezoneCatalog(new Date("2026-01-15T12:00:00Z"));

@@ -274,7 +274,9 @@ export function FindingsTable({
                     <span className="text-muted-foreground">—</span>
                   )}
                 </TableCell>
-                <TableCell className="hidden text-muted-foreground text-xs tabular-nums md:table-cell">{fmtTime(f.ts)}</TableCell>
+                <TableCell className="hidden text-muted-foreground text-xs tabular-nums md:table-cell">
+                  {fmtTime(f.ts)}
+                </TableCell>
                 <TableCell className="hidden md:table-cell" onClick={(e) => e.stopPropagation()}>
                   <div className="flex items-center gap-1">
                     {retest ? (

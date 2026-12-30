@@ -494,16 +494,26 @@ function SyncResult({ result }: { result: Awaited<ReturnType<typeof api.ssSync>>
       )}
       {result.warnings && result.warnings.length > 0 && (
         <ul className="list-inside list-disc text-amber-600 dark:text-amber-500">
-          {result.warnings.map((wm, idx) => (
-            <li key={`${idx}-${wm}`}>{wm}</li>
-          ))}
+          {(() => {
+            const counts = new Map<string, number>();
+            return result.warnings.map((wm) => {
+              const n = (counts.get(wm) ?? 0) + 1;
+              counts.set(wm, n);
+              return <li key={`${wm}#${n}`}>{wm}</li>;
+            });
+          })()}
         </ul>
       )}
       {result.errors && result.errors.length > 0 && (
         <ul className="list-inside list-disc text-destructive">
-          {result.errors.slice(0, 20).map((em, idx) => (
-            <li key={`${idx}-${em}`}>{em}</li>
-          ))}
+          {(() => {
+            const counts = new Map<string, number>();
+            return result.errors.slice(0, 20).map((em) => {
+              const n = (counts.get(em) ?? 0) + 1;
+              counts.set(em, n);
+              return <li key={`${em}#${n}`}>{em}</li>;
+            });
+          })()}
           {result.errors.length > 20 && <li>…共 {result.errors.length} 条错误</li>}
         </ul>
       )}
@@ -530,7 +540,9 @@ function SyncScheduleCard() {
         setCfg(d);
         setTargetsText((d.targets ?? []).join(", "));
       })
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
   }, []);
 
   async function saveSchedule() {
@@ -570,7 +582,7 @@ function SyncScheduleCard() {
               checked={cfg.enabled}
               onCheckedChange={(v) => setCfg((c) => ({ ...c, enabled: v }))}
             />
-            <Label htmlFor="ss-sched-enabled" className="cursor-pointer text-sm font-normal">
+            <Label htmlFor="ss-sched-enabled" className="cursor-pointer font-normal text-sm">
               {cfg.enabled ? "已开启定时同步" : "未开启"}
             </Label>
           </div>
@@ -620,7 +632,7 @@ function SyncScheduleCard() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground text-xs">
           <span>
             {cfg.last_run_at ? `上次执行：${cfg.last_run_at} · ${cfg.last_status || "ok"}` : "尚未执行过定时同步"}
           </span>

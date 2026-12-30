@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import type { Activity, InterceptExecution } from "@/lib/types";
@@ -111,18 +112,18 @@ export function ApprovalExecutionFocus({
   const { state } = focus;
   if (!state) return null;
   const error = state.error || history.error;
+  let statusText = `正在加载审批 #${state.id} 对应的工具调用…`;
+  if (error) {
+    statusText = `无法定位：${error}`;
+  } else if (history.ready) {
+    statusText = `已展开审批 #${state.id} 对应的工具调用`;
+  }
   return (
     <div
       role="status"
       className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs"
     >
-      <span className={error ? "text-destructive" : "text-muted-foreground"}>
-        {error
-          ? `无法定位：${error}`
-          : history.ready
-            ? `已展开审批 #${state.id} 对应的工具调用`
-            : `正在加载审批 #${state.id} 所在的对话位置…`}
-      </span>
+      <span className={error ? "text-destructive" : "text-muted-foreground"}>{statusText}</span>
       <div className="flex gap-2">
         {error ? (
           <Button size="sm" variant="outline" onClick={focus.retry}>

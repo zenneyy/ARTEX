@@ -1,12 +1,11 @@
 "use client";
 
-import * as React from "react";
-
-import { ArrowLeftIcon, TriangleAlertIcon } from "lucide-react";
 import Link from "next/link";
 
+import { ArrowLeftIcon, TriangleAlertIcon } from "lucide-react";
+
 import { Button } from "@/components/ui/button";
-import { GROUP_LABEL, type ChainItem } from "@/lib/chain-model";
+import { type ChainItem, type ChainModel, GROUP_LABEL } from "@/lib/chain-model";
 import type { AgentPromptChain as AgentPromptChainData } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -43,37 +42,44 @@ function linkFor(chain: AgentPromptChainData, item: ChainItem): { label: string;
   return { label: "Agent 配置", href: agentHref(chain) };
 }
 
+const SKELETON_KEYS = ["sk-1", "sk-2", "sk-3", "sk-4", "sk-5"];
+
 export function ChainInspector({ pc }: { pc: PromptChainController }) {
   const { model, chain } = pc;
   if (!model || !chain) {
     return (
       <div className="grid gap-2 pt-1">
-        {Array.from({ length: 5 }).map((_, i) => (
-          <div key={i} className="h-9 animate-pulse rounded-md border bg-muted/40" />
+        {SKELETON_KEYS.map((id) => (
+          <div key={id} className="h-9 animate-pulse rounded-md border bg-muted/40" />
         ))}
       </div>
     );
   }
   const item = pc.item(pc.sel);
-  return item ? <DetailView pc={pc} item={item} chain={chain} /> : <Overview pc={pc} chain={chain} />;
+  return item ? (
+    <DetailView pc={pc} model={model} item={item} chain={chain} />
+  ) : (
+    <Overview pc={pc} model={model} chain={chain} />
+  );
 }
 
-function Overview({ pc, chain }: { pc: PromptChainController; chain: AgentPromptChainData }) {
-  const model = pc.model!;
+function Overview({ pc, model, chain }: { pc: PromptChainController; model: ChainModel; chain: AgentPromptChainData }) {
   const n = model.attention.length;
   return (
     <div className="grid content-start gap-3.5 pt-1">
       <h2 className="font-semibold text-base">{n > 0 ? `${n} 项需要注意` : "一切正常"}</h2>
       <p className="-mt-2 text-muted-foreground text-xs leading-relaxed">
-        {n > 0 ? "其余各段状态正常。点带「查看」的条目定位到对应的对象。" : "没有发现异常。点清单或关系图里的任意对象查看详情。"}
+        {n > 0
+          ? "其余各段状态正常。点带「查看」的条目定位到对应的对象。"
+          : "没有发现异常。点清单或关系图里的任意对象查看详情。"}
       </p>
       {n > 0 && (
         <div className="grid gap-0.5">
-          {model.attention.map((a, i) => {
+          {model.attention.map((a) => {
             const target = a.itemId ? pc.item(a.itemId) : undefined;
             return (
               <button
-                key={i}
+                key={`${a.itemId ?? "none"}-${a.text}`}
                 type="button"
                 className={cn(
                   "flex w-full items-start gap-2 rounded-md px-2 py-1 text-left",
@@ -98,8 +104,8 @@ function Overview({ pc, chain }: { pc: PromptChainController; chain: AgentPrompt
         <div>
           <div className="mb-1.5 text-muted-foreground text-xs">说明 {model.notes.length} 条 · 不计入需注意</div>
           <div className="grid gap-1">
-            {model.notes.map((t, i) => (
-              <p key={i} className="px-2 text-muted-foreground text-xs leading-relaxed">
+            {model.notes.map((t) => (
+              <p key={t} className="px-2 text-muted-foreground text-xs leading-relaxed">
                 {t}
               </p>
             ))}
@@ -110,7 +116,12 @@ function Overview({ pc, chain }: { pc: PromptChainController; chain: AgentPrompt
         <div className="mb-1 text-muted-foreground text-xs">解析摘要</div>
         <Kv
           rows={[
-            ["模型", <span className="font-mono text-xs">{model.summary.model}</span>],
+            [
+              "模型",
+              <span key="model" className="font-mono text-xs">
+                {model.summary.model}
+              </span>,
+            ],
             ["配置来源", `${model.summary.profile} · ${model.summary.sourceLabel}`],
             ["独立提示词", model.summary.prompt],
             ["思考强度", `${model.summary.effort}（${model.summary.effortSource}）`],
@@ -140,25 +151,27 @@ function Overview({ pc, chain }: { pc: PromptChainController; chain: AgentPrompt
   );
 }
 
+function describePosition(item: ChainItem, totalOrdered: number, parent?: ChainItem): string {
+  if (item.order) return `第 ${item.order} 位 / 共 ${totalOrdered} 位`;
+  if (parent) return `属于「${parent.title}」`;
+  if (item.id === "model") return "装配结果";
+  return GROUP_LABEL[item.group].split(" · ")[0];
+}
+
 function DetailView({
   pc,
+  model,
   item,
   chain,
 }: {
   pc: PromptChainController;
+  model: ChainModel;
   item: ChainItem;
   chain: AgentPromptChainData;
 }) {
-  const model = pc.model!;
   const parent = pc.parentOf(item.id);
   const totalOrdered = model.items.filter((i) => i.order != null).length;
-  const pos = item.order
-    ? `第 ${item.order} 位 / 共 ${totalOrdered} 位`
-    : parent
-      ? `属于「${parent.title}」`
-      : item.id === "model"
-        ? "装配结果"
-        : GROUP_LABEL[item.group].split(" · ")[0];
+  const pos = describePosition(item, totalOrdered, parent);
   const link = linkFor(chain, item);
   const related = pc.related(item.id);
   // 「正文」对象只展示正文；独立提示词只在专属对象与「LLM 配置」对象上编辑。
@@ -201,14 +214,9 @@ function DetailView({
         </div>
       )}
       {configurable && (
-        <ConfigActions
-          chain={chain}
-          target={item.target}
-          onReload={pc.reload}
-          onDirtyChange={pc.setDirty}
-        />
+        <ConfigActions chain={chain} target={item.target} onReload={pc.reload} onDirtyChange={pc.setDirty} />
       )}
-      <Body pc={pc} item={item} chain={chain} />
+      <Body pc={pc} model={model} item={item} chain={chain} />
       {related.length > 0 && (
         <div>
           <div className="mb-1.5 text-muted-foreground text-xs">相关</div>
@@ -239,15 +247,7 @@ function DetailView({
   );
 }
 
-function GroupBody({
-  pc,
-  item,
-  intro,
-}: {
-  pc: PromptChainController;
-  item: ChainItem;
-  intro: string;
-}) {
+function GroupBody({ pc, item, intro }: { pc: PromptChainController; item: ChainItem; intro: string }) {
   return (
     <div className="grid gap-3">
       <p className="text-muted-foreground text-xs leading-relaxed">{intro}</p>
@@ -256,8 +256,17 @@ function GroupBody({
   );
 }
 
-function Body({ pc, item, chain }: { pc: PromptChainController; item: ChainItem; chain: AgentPromptChainData }) {
-  const model = pc.model!;
+function Body({
+  pc,
+  model,
+  item,
+  chain,
+}: {
+  pc: PromptChainController;
+  model: ChainModel;
+  item: ChainItem;
+  chain: AgentPromptChainData;
+}) {
   const t = item.target;
   if (t.kind === "segment") {
     return <SegmentDetail seg={chain.segments.find((s) => s.key === t.key)} onCopyText={pc.copyText} />;
@@ -270,13 +279,7 @@ function Body({ pc, item, chain }: { pc: PromptChainController; item: ChainItem;
     case "skill":
       return <SkillDetail skill={chain.skills.find((s) => s.name === t.name)} />;
     case "skills":
-      return (
-        <GroupBody
-          pc={pc}
-          item={item}
-          intro="宿主绑定；速查块只列名称与描述，正文在模型需要时按名加载。"
-        />
-      );
+      return <GroupBody pc={pc} item={item} intro="宿主绑定；速查块只列名称与描述，正文在模型需要时按名加载。" />;
     case "code":
       return (
         <GroupBody
@@ -286,20 +289,18 @@ function Body({ pc, item, chain }: { pc: PromptChainController; item: ChainItem;
         />
       );
     case "runtime":
-      return (
-        <GroupBody
-          pc={pc}
-          item={item}
-          intro="运行时按任务当时事实注入；静态视图只显示位置与门控，不展开正文。"
-        />
-      );
+      return <GroupBody pc={pc} item={item} intro="运行时按任务当时事实注入；静态视图只显示位置与门控，不展开正文。" />;
     case "tools":
       return <ToolsDetail chain={chain} />;
     case "mcp":
       return <MCPDetail mcp={chain.mcp.find((m) => m.id === t.id)} />;
     case "mcp-group":
       return (
-        <GroupBody pc={pc} item={item} intro="这些服务器随请求一起下发；点开一台查看健康与工具缓存。只读缓存，不连接。" />
+        <GroupBody
+          pc={pc}
+          item={item}
+          intro="这些服务器随请求一起下发；点开一台查看健康与工具缓存。只读缓存，不连接。"
+        />
       );
     case "excluded":
       return <GroupBody pc={pc} item={item} intro="排除项常驻展示，不藏进提示层里。" />;
@@ -307,12 +308,7 @@ function Body({ pc, item, chain }: { pc: PromptChainController; item: ChainItem;
       return <ExcludedToolDetail tool={chain.tools.excluded.find((x) => x.key === t.key)} />;
     case "model":
       return (
-        <ModelDetail
-          chain={chain}
-          items={model.items}
-          onSelect={pc.reveal}
-          onCopyStatic={() => void pc.copyStatic()}
-        />
+        <ModelDetail chain={chain} items={model.items} onSelect={pc.reveal} onCopyStatic={() => void pc.copyStatic()} />
       );
     default:
       return null;

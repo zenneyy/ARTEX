@@ -360,13 +360,17 @@ export default function PatchWatchPage() {
                     <Plus className="mr-1 size-4" /> 添加
                   </Button>
                 </div>
-                <div className="flex flex-wrap items-center gap-6 md:col-span-6 pt-1 text-xs">
-                  <label className="flex items-center gap-2">
-                    <Switch checked={autoExecuteNew} onCheckedChange={setAutoExecuteNew} />
+                <div className="flex flex-wrap items-center gap-6 pt-1 text-xs md:col-span-6">
+                  <label htmlFor="pw-auto-execute" className="flex items-center gap-2">
+                    <Switch id="pw-auto-execute" checked={autoExecuteNew} onCheckedChange={setAutoExecuteNew} />
                     <span>自动闭环执行 (AutoExecute：活跃任务直推 / 终态派继承子任务)</span>
                   </label>
-                  <label className="flex items-center gap-2">
-                    <Switch checked={disableFallbackNew} onCheckedChange={setDisableFallbackNew} />
+                  <label htmlFor="pw-disable-fallback" className="flex items-center gap-2">
+                    <Switch
+                      id="pw-disable-fallback"
+                      checked={disableFallbackNew}
+                      onCheckedChange={setDisableFallbackNew}
+                    />
                     <span>禁用意图 GitHub 回退 Token</span>
                   </label>
                 </div>
@@ -393,8 +397,9 @@ export default function PatchWatchPage() {
                   VulnIntel Token: {pwSettings?.vulnintel_github_token_set ? "可用" : "无"}
                 </Badge>
               </div>
-              <label className="flex items-center gap-2">
+              <label htmlFor="pw-use-vulnintel-fallback" className="flex items-center gap-2">
                 <Switch
+                  id="pw-use-vulnintel-fallback"
                   checked={pwSettings?.use_vulnintel_github_fallback ?? true}
                   disabled={savingSettings}
                   onCheckedChange={(v) => void onSaveSettings({ fallback: v })}
@@ -554,7 +559,7 @@ export default function PatchWatchPage() {
                 {selectedDetail?.event?.child_task_id && selectedDetail.event.child_task_id > 0 && (
                   <Link
                     href={`/function/tasks/detail?id=${selectedDetail.event.child_task_id}`}
-                    className="text-xs font-mono text-primary underline"
+                    className="font-mono text-primary text-xs underline"
                   >
                     跳转执行子任务 #{selectedDetail.event.child_task_id} →
                   </Link>
@@ -603,7 +608,7 @@ export default function PatchWatchPage() {
                         <div className="flex flex-wrap items-center gap-2">
                           <Badge>{f.finding_kind}</Badge>
                           <Badge variant="outline">{f.sink_class}</Badge>
-                          <span className="font-mono font-medium">
+                          <span className="font-medium font-mono">
                             {f.file_path} :: {f.symbol_name}
                           </span>
                         </div>
@@ -730,7 +735,7 @@ export default function PatchWatchPage() {
                     onChange={(e) => setUpNewFile(e.target.value)}
                   />
                 </div>
-                <div className="md:col-span-4 flex justify-end">
+                <div className="flex justify-end md:col-span-4">
                   <Button type="submit" disabled={upResolving}>
                     <GitCompare className="mr-1.5 size-4" />{" "}
                     {upResolving ? "正在解析上游差异..." : "执行 Tier 1/2/3 上游解析"}
@@ -775,20 +780,28 @@ export default function PatchWatchPage() {
                 value={diffText}
                 onChange={(e) => setDiffText(e.target.value)}
               />
-              {adhocFindings.map((f, idx) => (
-                <div key={idx} className="rounded-md border p-3 text-xs">
-                  <div className="flex items-center gap-2 font-medium">
-                    <Badge>{f.finding_kind}</Badge>
-                    <Badge variant="outline">{f.sink_class}</Badge>
-                    <span>
-                      {f.file_path} :: {f.symbol_name}
-                    </span>
-                  </div>
-                  <pre className="mt-2 overflow-x-auto text-[11px]">
-                    {JSON.stringify({ draft_a: f.draft_a_json, draft_b: f.draft_b_json }, null, 2)}
-                  </pre>
-                </div>
-              ))}
+              {(() => {
+                const counts = new Map<string, number>();
+                return adhocFindings.map((f) => {
+                  const base = `${f.finding_kind}-${f.sink_class}-${f.file_path}-${f.symbol_name}`;
+                  const n = (counts.get(base) ?? 0) + 1;
+                  counts.set(base, n);
+                  return (
+                    <div key={`${base}#${n}`} className="rounded-md border p-3 text-xs">
+                      <div className="flex items-center gap-2 font-medium">
+                        <Badge>{f.finding_kind}</Badge>
+                        <Badge variant="outline">{f.sink_class}</Badge>
+                        <span>
+                          {f.file_path} :: {f.symbol_name}
+                        </span>
+                      </div>
+                      <pre className="mt-2 overflow-x-auto text-[11px]">
+                        {JSON.stringify({ draft_a: f.draft_a_json, draft_b: f.draft_b_json }, null, 2)}
+                      </pre>
+                    </div>
+                  );
+                });
+              })()}
             </CardContent>
           </Card>
         </TabsContent>

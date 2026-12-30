@@ -19,26 +19,15 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectLabel,
-  SelectSeparator,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
-import type { LLMPoolMember, LLMPoolStatus, LLMPreset, LLMProfile, LLMRetryOverride } from "@/lib/types";
+import type { LLMPoolMember, LLMPoolStatus, LLMPreset, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { ProfileSheet } from "./_components/profile-sheet";
@@ -62,6 +51,18 @@ const VISION_SOURCE_LABELS: Record<string, string> = {
   name: "模型名推断",
   default: "默认",
 };
+
+function thinkingLabel(thinkingType: string): string {
+  if (thinkingType === "enabled") return "开启";
+  if (thinkingType === "disabled") return "关闭";
+  return thinkingType;
+}
+
+function activateLabel(isDefault: boolean, isActivating: boolean): string {
+  if (isDefault) return "已激活";
+  if (isActivating) return "切换中…";
+  return "设为激活";
+}
 
 function cooldownText(secs: number) {
   if (secs <= 0) return "";
@@ -351,15 +352,15 @@ export default function LLMPage() {
   }, [load]);
 
   const openFromPreset = (preset: LLMPreset) => {
-    const firstModel = preset.models?.[0];
+    const firstModel: LLMPreset["models"][number] | undefined = preset.models[0];
     setPresetsOpen(false);
     openEditor({
       id: "",
       name: preset.name,
       format: preset.format,
       base_url: preset.base_url,
-      model: firstModel?.id ?? "",
-      context_window_k: firstModel?.context_k ?? 0,
+      model: firstModel ? firstModel.id : "",
+      context_window_k: firstModel ? firstModel.context_k : 0,
       max_tokens: firstModel?.max_tokens ?? preset.max_tokens ?? 0,
       max_tokens_field: firstModel?.max_tokens_field ?? preset.max_tokens_field ?? "",
       thinking_type: firstModel?.thinking_type ?? preset.thinking_type ?? "",
@@ -514,7 +515,6 @@ export default function LLMPage() {
             {profiles.map((p) => {
               const h = healthOf(p, health.get(p.id));
               return (
-                // biome-ignore lint/a11y/useSemanticElements: 卡片内含自己的操作按钮，用原生 <button> 会造成按钮嵌套（非法 HTML）
                 <Card
                   key={p.id}
                   role="button"
@@ -574,16 +574,7 @@ export default function LLMPage() {
                       </span>
                       {(p.context_window_k ?? 0) > 0 && <span>{p.context_window_k}K 上下文</span>}
                       {p.proxy && <span className="truncate">代理 {p.proxy}</span>}
-                      {p.thinking_type && (
-                        <span>
-                          思考{" "}
-                          {p.thinking_type === "enabled"
-                            ? "开启"
-                            : p.thinking_type === "disabled"
-                              ? "关闭"
-                              : p.thinking_type}
-                        </span>
-                      )}
+                      {p.thinking_type && <span>思考 {thinkingLabel(p.thinking_type)}</span>}
                       {p.reasoning_effort && (
                         <span>强度 {p.reasoning_effort === "off" ? "关" : p.reasoning_effort}</span>
                       )}
@@ -604,7 +595,7 @@ export default function LLMPage() {
                           void activate(p.id, p.name);
                         }}
                       >
-                        {p.is_default ? "已激活" : activatingId === p.id ? "切换中…" : "设为激活"}
+                        {activateLabel(!!p.is_default, activatingId === p.id)}
                       </Button>
                       <Button
                         size="sm"

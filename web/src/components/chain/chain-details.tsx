@@ -29,8 +29,8 @@ const copyCls = "text-xs focus-visible:ring-2 focus-visible:ring-foreground";
 export function Kv({ rows }: { rows: [string, React.ReactNode][] }) {
   return (
     <dl className="mb-3.5 grid grid-cols-[88px_minmax(0,1fr)] gap-x-3 gap-y-1.5">
-      {rows.map(([k, v], i) => (
-        <React.Fragment key={`${k}-${i}`}>
+      {rows.map(([k, v]) => (
+        <React.Fragment key={k}>
           <dt className="text-muted-foreground text-xs leading-5">{k}</dt>
           <dd className="m-0 break-words text-sm leading-5">{v}</dd>
         </React.Fragment>
@@ -40,13 +40,7 @@ export function Kv({ rows }: { rows: [string, React.ReactNode][] }) {
 }
 
 /** 分组详情共用的成员列表：成员状态与顺序都来自模型，不各自解释接口数据。 */
-export function MemberList({
-  item,
-  onSelect,
-}: {
-  item: ChainItem;
-  onSelect: (id: string) => void;
-}) {
+export function MemberList({ item, onSelect }: { item: ChainItem; onSelect: (id: string) => void }) {
   const kids = item.children ?? [];
   if (kids.length === 0) return null;
   return (
@@ -141,13 +135,7 @@ export function SegmentDetail({
   );
 }
 
-export function DeferredDetail({
-  chain,
-  onSelect,
-}: {
-  chain: AgentPromptChainData;
-  onSelect: (id: string) => void;
-}) {
+export function DeferredDetail({ chain, onSelect }: { chain: AgentPromptChainData; onSelect: (id: string) => void }) {
   const seg = chain.segments.find((s) => s.kind === "deferred_tools");
   return (
     <div className="grid gap-3">
@@ -180,6 +168,16 @@ export function DeferredDetail({
   );
 }
 
+function effortSourceText(source: string | undefined, overrideLabel: string): string {
+  if (source === "override") return overrideLabel;
+  if (source === "profile") return "配置自身";
+  return "未设置";
+}
+
+function nonEmptyOr(value: string | undefined, fallbackText: string): string {
+  return value && value.length > 0 ? value : fallbackText;
+}
+
 export function LLMDetail({
   chain,
   onCopyText,
@@ -191,14 +189,13 @@ export function LLMDetail({
   const profile = chain.segments.find((s) => s.kind === "profile_prompt");
   const profileText = (profile?.text ?? "").replace(/^[\r\n]+|[\r\n]+$/g, "");
   const proof = `${chain.agent_key} → #${llm.profile_id ?? "?"} · ${llm.source_label} · ${llm.prompt_scope ?? "none"} · ${modeLabel(llm.prompt_mode)} · inherit ${llm.prompt_apply_inherited ? "on" : "off"} · ${fmt(llm.prompt_chars)}c`;
-  const effortSource =
-    llm.effort_source === "override" ? "覆盖（本 Agent）" : llm.effort_source === "profile" ? "配置自身" : "未设置";
+  const effortSource = effortSourceText(llm.effort_source, "覆盖（本 Agent）");
   return (
     <div className="grid gap-3">
       <Kv
         rows={[
           ["配置", `${llm.name || "未解析"}${llm.profile_id ? ` · #${llm.profile_id}` : ""}`],
-          ["模型", <span className="font-mono text-xs">{`${llm.format} · ${llm.model || "—"}`}</span>],
+          ["模型", <span key="model" className="font-mono text-xs">{`${llm.format} · ${llm.model || "—"}`}</span>],
           ["来源", llm.source_label],
           [
             "独立提示词",
@@ -210,7 +207,7 @@ export function LLMDetail({
             "配置默认",
             `${modeLabel(llm.default_prompt_mode ?? "")} · ${fmt(llm.default_prompt_chars ?? 0)} 字符 · 继承开关${llm.prompt_apply_inherited ? "开" : "关"}`,
           ],
-          ["思考强度", `${llm.effort || "未设置"}（${effortSource}）`],
+          ["思考强度", `${nonEmptyOr(llm.effort, "未设置")}（${effortSource}）`],
         ]}
       />
       <p className="text-muted-foreground text-xs leading-relaxed">
@@ -288,9 +285,7 @@ export function ToolsDetail({ chain }: { chain: AgentPromptChainData }) {
       <ToolGroup name="Shell" items={chain.tools.shell} />
       {chain.tools.deferred_names.length > 0 && (
         <div>
-          <div className="mb-1.5 text-muted-foreground text-xs">
-            延迟 schema（{chain.tools.deferred_names.length}）
-          </div>
+          <div className="mb-1.5 text-muted-foreground text-xs">延迟 schema（{chain.tools.deferred_names.length}）</div>
           <p className="font-mono text-muted-foreground text-xs leading-relaxed">
             {chain.tools.deferred_names.join("、")}
           </p>
@@ -337,9 +332,14 @@ function ToolGroup({ name, items }: { name: string; items: PromptChainTool[] }) 
   );
 }
 
+const MCP_HEALTH_LABEL: Record<string, string> = {
+  ok: "健康",
+  failed: "上次失败",
+};
+
 export function MCPDetail({ mcp }: { mcp?: PromptChainMCP }) {
   if (!mcp) return <p className="text-muted-foreground text-sm">（MCP 不存在）</p>;
-  const health = mcp.health === "ok" ? "健康" : mcp.health === "failed" ? "上次失败" : "未检查";
+  const health = MCP_HEALTH_LABEL[mcp.health] ?? "未检查";
   return (
     <div className="grid gap-3">
       <Kv
@@ -384,7 +384,7 @@ export function ModelDetail({
     const t = it.target;
     if (t.kind === "segment") {
       const seg = chain.segments.find((s) => s.key === t.key);
-      if (!seg || !seg.available) return "〔运行时才有，未采集〕";
+      if (!seg?.available) return "〔运行时才有，未采集〕";
       const line = seg.text.replace(/^\s+/, "").split("\n")[0]?.trim();
       return line || `（${fmt(seg.chars)} 字符）`;
     }
@@ -431,8 +431,8 @@ export function ModelDetail({
       </Button>
       {chain.warnings.length > 0 && (
         <ul className="list-disc pl-5 text-muted-foreground text-xs">
-          {chain.warnings.map((w, i) => (
-            <li key={i}>{w}</li>
+          {chain.warnings.map((w) => (
+            <li key={w}>{w}</li>
           ))}
         </ul>
       )}
@@ -445,7 +445,12 @@ export function ExcludedToolDetail({ tool }: { tool?: { key: string; reason: str
   return (
     <Kv
       rows={[
-        ["工具", <span className="font-mono text-xs">{tool.key}</span>],
+        [
+          "工具",
+          <span key="tool" className="font-mono text-xs">
+            {tool.key}
+          </span>,
+        ],
         ["状态", "未进入本次请求"],
         ["原因", tool.reason],
       ]}
@@ -456,7 +461,9 @@ export function ExcludedToolDetail({ tool }: { tool?: { key: string; reason: str
 type PromptChoice = "inherit" | "override" | "disabled";
 
 function choiceOf(scope?: string): PromptChoice {
-  return scope === "agent_override" ? "override" : scope === "agent_disabled" ? "disabled" : "inherit";
+  if (scope === "agent_override") return "override";
+  if (scope === "agent_disabled") return "disabled";
+  return "inherit";
 }
 
 const PROMPT_CHOICE_LABEL: Record<PromptChoice, string> = {
@@ -502,6 +509,9 @@ export function ConfigActions({
     onDirtyChange(false);
   }, [chain.llm.prompt_scope, chain.llm.prompt_text, chain.llm.prompt_mode, onDirtyChange]);
 
+  const syncRef = React.useRef(syncFromChain);
+  syncRef.current = syncFromChain;
+
   const segKey = target.kind === "segment" ? target.key : "";
   const surface = chain.segments.find((s) => s.key === segKey);
   // 「正文」对象不再挂提示词编辑器：它只代表正文；独立提示词只在专属对象与
@@ -509,16 +519,21 @@ export function ConfigActions({
   const showPromptSurface = target.kind === "llm" || surface?.kind === "profile_prompt";
   const targetKey = target.kind === "segment" ? `${target.kind}:${target.key}` : target.kind;
 
+  const prevTargetKeyRef = React.useRef<string | null>(null);
   React.useEffect(() => {
-    syncFromChain();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (prevTargetKeyRef.current === targetKey) return;
+    prevTargetKeyRef.current = targetKey;
+    syncRef.current();
   }, [targetKey]);
 
+  const chainSig = `${chain.llm.profile_id ?? ""}\u0000${chain.llm.prompt_scope ?? ""}\u0000${chain.llm.prompt_text ?? ""}\u0000${chain.llm.prompt_mode}`;
+  const prevChainSigRef = React.useRef(chainSig);
   React.useEffect(() => {
+    if (prevChainSigRef.current === chainSig) return;
+    prevChainSigRef.current = chainSig;
     if (dirtyRef.current) return;
-    syncFromChain();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chain.llm.profile_id, chain.llm.prompt_scope, chain.llm.prompt_text, chain.llm.prompt_mode]);
+    syncRef.current();
+  }, [chainSig]);
 
   const setEffort = async (value: string) => {
     if (!pid) return;
@@ -610,13 +625,8 @@ export function ConfigActions({
       )}
       {showPromptSurface && (
         <p className="text-muted-foreground text-xs">
-          当前生效：{chain.llm.effort || "未设置"}（
-          {chain.llm.effort_source === "override"
-            ? "overrides 覆盖"
-            : chain.llm.effort_source === "profile"
-              ? "配置自身"
-              : "未设置"}
-          ）
+          当前生效：{nonEmptyOr(chain.llm.effort, "未设置")}（
+          {effortSourceText(chain.llm.effort_source, "overrides 覆盖")}）
         </p>
       )}
       {showPromptSurface && (
@@ -684,22 +694,26 @@ export function ConfigActions({
                     {chain.prompt_max_runes > 0 ? ` / ${chain.prompt_max_runes}` : ""} 字符
                   </span>
                 </div>
-                <p className="text-muted-foreground text-[11px] leading-relaxed">
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
                   覆盖优先于配置默认，且不受「继承时也生效」限制；只作用于当前 Agent。
                 </p>
               </>
             )}
             <button
               type="button"
-              className="justify-self-start rounded-md bg-foreground px-2.5 py-1 font-medium text-background text-xs disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-foreground"
+              className="justify-self-start rounded-md bg-foreground px-2.5 py-1 font-medium text-background text-xs focus-visible:ring-2 focus-visible:ring-foreground disabled:opacity-50"
               disabled={saveDisabled}
               onClick={() => void savePrompt()}
             >
-              {choice === "inherit"
-                ? "恢复继承（删除覆盖）"
-                : choice === "disabled"
-                  ? "保存为不注入"
-                  : "保存本 Agent 覆盖"}
+              {
+                (
+                  {
+                    inherit: "恢复继承（删除覆盖）",
+                    disabled: "保存为不注入",
+                    override: "保存本 Agent 覆盖",
+                  } satisfies Record<PromptChoice, string>
+                )[choice]
+              }
             </button>
           </div>
         </details>

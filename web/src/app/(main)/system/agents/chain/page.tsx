@@ -83,7 +83,9 @@ function ChainPageInner() {
   const profileParam = searchParams.get("profile")?.trim() || "";
   const rawView = searchParams.get("view");
   // 旧链接里的 view=chain 视同清单。
-  const view: View = rawView === "route" ? "route" : rawView === "map" ? "map" : "list";
+  let view: View = "list";
+  if (rawView === "route") view = "route";
+  else if (rawView === "map") view = "map";
   const sel = searchParams.get("sel")?.trim() || null;
 
   const [agents, setAgents] = React.useState<Agent[]>([]);
@@ -112,7 +114,8 @@ function ChainPageInner() {
       if (profile) q.set("profile", profile);
       const v = next.view ?? view;
       if (v !== "list") q.set("view", v);
-      const s = next.sel !== undefined ? next.sel : sel;
+      let s = sel;
+      if (next.sel !== undefined) s = next.sel;
       if (s) q.set("sel", s);
       return `/system/agents/chain?${q.toString()}`;
     },
@@ -181,7 +184,7 @@ function ChainPageInner() {
 
   const builtin = agents.filter((a) => a.builtin);
   const custom = agents.filter((a) => !a.builtin);
-  const attention = pc.model?.attention.length ?? 0;
+  const attention = pc.model ? pc.model.attention.length : 0;
 
   return (
     <div ref={shellRef} className="flex flex-col" style={{ height }}>

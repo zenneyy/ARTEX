@@ -11,11 +11,7 @@ export interface FindingBackTarget {
   label: string;
 }
 
-export function findingDetailHref(
-  findingId: string,
-  contextTaskId?: string,
-  contextTab?: FindingContextTab,
-): string {
+export function findingDetailHref(findingId: string, contextTaskId?: string, contextTab?: FindingContextTab): string {
   const params = new URLSearchParams({ id: findingId });
   if (contextTaskId) {
     params.set("context_task", contextTaskId);

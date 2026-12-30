@@ -62,8 +62,25 @@ const C2_STATUS_LABEL: Record<string, string> = {
 };
 const c2Label = (s: string) => C2_STATUS_LABEL[s] ?? s;
 
-const sessionBadgeVariant = (s: string) =>
-  s === "online" ? "default" : s === "pending" ? "outline" : s === "rejected" ? "destructive" : "secondary";
+function sessionBadgeVariant(s: string): "default" | "outline" | "destructive" | "secondary" {
+  if (s === "online") return "default";
+  if (s === "pending") return "outline";
+  if (s === "rejected") return "destructive";
+  return "secondary";
+}
+
+function statusBadgeVariant(s: string): "default" | "outline" | "destructive" | "secondary" {
+  if (s === "running" || s === "online") return "default";
+  if (s === "error" || s === "rejected") return "destructive";
+  if (s === "pending") return "outline";
+  return "secondary";
+}
+
+function taskBadgeVariant(s: string): "default" | "destructive" | "secondary" {
+  if (s === "done") return "default";
+  if (s === "failed") return "destructive";
+  return "secondary";
+}
 
 const FALLBACK_CAPS: C2NCapabilities = {
   kinds: ["http", "https", "tcp"],
@@ -242,8 +259,10 @@ export function C2NativeCard() {
     try {
       const rawTtl = payloadForm.ttl.trim();
       const parsedTtl = Number(rawTtl);
-      const ttlMinutes =
-        rawTtl === "" ? 1440 : Number.isFinite(parsedTtl) && parsedTtl >= 0 ? Math.floor(parsedTtl) : 1440;
+      let ttlMinutes = 1440;
+      if (rawTtl !== "" && Number.isFinite(parsedTtl) && parsedTtl >= 0) {
+        ttlMinutes = Math.floor(parsedTtl);
+      }
       const r = await api.c2NativePayload(payloadFor.id, {
         os: payloadForm.os,
         format: payloadForm.format,
@@ -288,24 +307,15 @@ export function C2NativeCard() {
     }
   };
 
-  const statusBadge = (s: string) => (
-    <Badge
-      variant={
-        s === "running" || s === "online"
-          ? "default"
-          : s === "error" || s === "rejected"
-            ? "destructive"
-            : s === "pending"
-              ? "outline"
-              : "secondary"
-      }
-    >
-      {c2Label(s)}
-    </Badge>
-  );
+  const statusBadge = (s: string) => <Badge variant={statusBadgeVariant(s)}>{c2Label(s)}</Badge>;
 
   const visibleSessions = selectedListener ? sessions.filter((s) => s.listener_id === selectedListener) : sessions;
   const pendingCount = visibleSessions.filter((s) => s.status === "pending").length;
+  const emptyTaskMessage = (() => {
+    if (!selectedSession) return "先在左侧选择一条在线会话";
+    if (selectedSession.status === "online") return "暂无任务";
+    return `会话${c2Label(selectedSession.status)}：只有「在线」会话能下发任务`;
+  })();
 
   return (
     <Card>
@@ -314,7 +324,7 @@ export function C2NativeCard() {
           <CardTitle className="flex items-center gap-2 text-base">
             <TerminalIcon className="size-4" /> 原生 C2（脚本植入体）
           </CardTitle>
-          <p className="text-muted-foreground mt-1 text-xs">
+          <p className="mt-1 text-muted-foreground text-xs">
             HTTP Beacon 监听器 + 脚本植入体（PowerShell 7 / Python）。植入体注册后
             <b>必须人工审批</b>才会上线；拒绝为终态。base_url 需目标可达，公网端口自行放行。
           </p>
@@ -329,7 +339,7 @@ export function C2NativeCard() {
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
-        <Table className="table-fixed w-full">
+        <Table className="w-full table-fixed">
           <TableHeader>
             <TableRow>
               <TableHead className="w-28">名称</TableHead>
@@ -343,7 +353,7 @@ export function C2NativeCard() {
           <TableBody>
             {listeners.length === 0 && (
               <TableRow>
-                <TableCell colSpan={6} className="text-muted-foreground py-8 text-center text-sm">
+                <TableCell colSpan={6} className="py-8 text-center text-muted-foreground text-sm">
                   {loading ? "加载中…" : "还没有原生 C2 监听器"}
                 </TableCell>
               </TableRow>
@@ -401,7 +411,7 @@ export function C2NativeCard() {
                         <KeyRoundIcon className="size-4" />
                       </Button>
                       <Button variant="ghost" size="icon" title="删除" onClick={() => void remove(l)}>
-                        <Trash2Icon className="text-destructive size-4" />
+                        <Trash2Icon className="size-4 text-destructive" />
                       </Button>
                     </div>
                   </TableCell>
@@ -413,7 +423,7 @@ export function C2NativeCard() {
 
         <div className="grid gap-3 lg:grid-cols-2">
           <div className="rounded-lg border">
-            <div className="flex items-center justify-between border-b px-3 py-2 text-xs font-medium">
+            <div className="flex items-center justify-between border-b px-3 py-2 font-medium text-xs">
               <span className="flex items-center gap-1">
                 <MonitorIcon className="size-3.5" /> 会话（{visibleSessions.length}
                 {pendingCount > 0 && <>，待审批 {pendingCount}</>}）
@@ -422,7 +432,7 @@ export function C2NativeCard() {
             </div>
             <div className="max-h-72 overflow-auto">
               {visibleSessions.length === 0 && (
-                <p className="text-muted-foreground p-3 text-xs">
+                <p className="p-3 text-muted-foreground text-xs">
                   暂无会话。生成载荷并在目标执行后，注册记录会出现在这里等待审批。
                 </p>
               )}
@@ -465,7 +475,7 @@ export function C2NativeCard() {
                       <Button
                         size="sm"
                         variant="outline"
-                        className="text-destructive h-6 px-2"
+                        className="h-6 px-2 text-destructive"
                         disabled={approving === s.id}
                         title="拒绝（终态，密钥丢弃）"
                         onClick={() => void decideSession(s, false)}
@@ -480,7 +490,7 @@ export function C2NativeCard() {
           </div>
 
           <div className="rounded-lg border">
-            <div className="flex items-center justify-between border-b px-3 py-2 text-xs font-medium">
+            <div className="flex items-center justify-between border-b px-3 py-2 font-medium text-xs">
               <span>任务控制台</span>
               <span className="text-muted-foreground">
                 {selectedSession
@@ -489,26 +499,14 @@ export function C2NativeCard() {
               </span>
             </div>
             <div className="max-h-56 space-y-2 overflow-auto p-3">
-              {tasks.length === 0 && (
-                <p className="text-muted-foreground text-xs">
-                  {selectedSession
-                    ? selectedSession.status === "online"
-                      ? "暂无任务"
-                      : `会话${c2Label(selectedSession.status)}：只有「在线」会话能下发任务`
-                    : "先在左侧选择一条在线会话"}
-                </p>
-              )}
+              {tasks.length === 0 && <p className="text-muted-foreground text-xs">{emptyTaskMessage}</p>}
               {[...tasks].reverse().map((t) => (
                 <div key={t.id} className="rounded border bg-muted/20 p-2 text-xs">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge variant="outline" className="font-mono">
                       #{t.id}
                     </Badge>
-                    <Badge
-                      variant={t.status === "done" ? "default" : t.status === "failed" ? "destructive" : "secondary"}
-                    >
-                      {c2Label(t.status)}
-                    </Badge>
+                    <Badge variant={taskBadgeVariant(t.status)}>{c2Label(t.status)}</Badge>
                     {t.approval_status !== "approved" && (
                       <Badge variant={t.approval_status === "rejected" ? "destructive" : "outline"}>
                         审批：{c2Label(t.approval_status)}
@@ -520,9 +518,11 @@ export function C2NativeCard() {
                         <Button
                           size="sm"
                           className="h-6 px-2"
-                          onClick={() =>
-                            void api.c2NativeApprove(t.id, true).then(() => loadTasks(selectedSession!.id))
-                          }
+                          onClick={() => {
+                            if (!selectedSession) return;
+                            const sid = selectedSession.id;
+                            void api.c2NativeApprove(t.id, true).then(() => loadTasks(sid));
+                          }}
                         >
                           批准
                         </Button>
@@ -530,9 +530,11 @@ export function C2NativeCard() {
                           size="sm"
                           variant="outline"
                           className="h-6 px-2"
-                          onClick={() =>
-                            void api.c2NativeApprove(t.id, false).then(() => loadTasks(selectedSession!.id))
-                          }
+                          onClick={() => {
+                            if (!selectedSession) return;
+                            const sid = selectedSession.id;
+                            void api.c2NativeApprove(t.id, false).then(() => loadTasks(sid));
+                          }}
                         >
                           拒绝
                         </Button>
@@ -543,19 +545,21 @@ export function C2NativeCard() {
                         size="sm"
                         variant="ghost"
                         className="h-6 px-2 text-destructive"
-                        onClick={() =>
+                        onClick={() => {
+                          if (!selectedSession) return;
+                          const sid = selectedSession.id;
                           void api.c2NativeCancel(t.id).then(() => {
                             toast.success(`任务 #${t.id} 已取消`);
-                            return loadTasks(selectedSession!.id);
-                          })
-                        }
+                            return loadTasks(sid);
+                          });
+                        }}
                       >
                         取消
                       </Button>
                     )}
                   </div>
                   {t.output && (
-                    <pre className="mt-1 max-h-32 overflow-auto break-words whitespace-pre-wrap">{t.output}</pre>
+                    <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-words">{t.output}</pre>
                   )}
                   {t.error && <p className="mt-1 text-destructive">{t.error}</p>}
                 </div>
@@ -572,20 +576,18 @@ export function C2NativeCard() {
                       void run();
                     }
                   }}
-                  placeholder={
-                    selectedSession && selectedSession.status === "online" ? "id / whoami" : "先选择一条在线会话"
-                  }
-                  disabled={!selectedSession || selectedSession.status !== "online"}
+                  placeholder={selectedSession?.status === "online" ? "id / whoami" : "先选择一条在线会话"}
+                  disabled={selectedSession?.status !== "online"}
                   className="font-mono text-xs"
                 />
                 <Button
                   onClick={() => void run()}
-                  disabled={!selectedSession || selectedSession.status !== "online" || !command.trim() || running}
+                  disabled={selectedSession?.status !== "online" || !command.trim() || running}
                 >
                   <SendIcon className="size-4" /> 下发
                 </Button>
               </div>
-              <label className="text-muted-foreground mt-1 flex items-center gap-2 text-xs">
+              <label className="mt-1 flex items-center gap-2 text-muted-foreground text-xs">
                 <input
                   type="checkbox"
                   checked={requireApproval}
@@ -599,7 +601,7 @@ export function C2NativeCard() {
 
         {selectedListener && events.length > 0 && (
           <div className="rounded-lg border">
-            <div className="border-b px-3 py-2 text-xs font-medium">监听器事件</div>
+            <div className="border-b px-3 py-2 font-medium text-xs">监听器事件</div>
             <div className="max-h-40 overflow-auto p-3 text-xs">
               {events.map((e) => (
                 <div key={e.id} className="flex gap-2 border-b py-1 last:border-0">

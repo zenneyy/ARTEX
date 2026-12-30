@@ -125,7 +125,11 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
   return out;
 }
 
-const kindLabel = (k: string) => (k === "thinking" ? "推理" : k === "result" ? "总结" : "说明");
+const kindLabel = (k: string) => {
+  if (k === "thinking") return "推理";
+  if (k === "result") return "总结";
+  return "说明";
+};
 
 function ActivityTime({ ts }: { ts: string }) {
   const date = new Date(ts);
@@ -169,10 +173,69 @@ function toolInputText(tool: string, raw: string): string {
       return JSON.parse(`"${m[1]}"`);
     } catch {
       // truncated mid-escape — unescape the common sequences best-effort.
-      return m[1].replace(/\\(["\\/nrt])/g, (_s, c) => (c === "n" ? "\n" : c === "r" ? "\r" : c === "t" ? "\t" : c));
+      return m[1].replace(/\\(["\\/nrt])/g, (_s, c) => {
+        if (c === "n") return "\n";
+        if (c === "r") return "\r";
+        if (c === "t") return "\t";
+        return c;
+      });
     }
   }
   return raw;
+}
+
+const DECIDED_CLASS: Record<"allowed" | "denied" | "timeout", string> = {
+  allowed: "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-400",
+  timeout: "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400",
+  denied: "bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-400",
+};
+
+const DECIDED_LABEL: Record<"allowed" | "denied" | "timeout", string> = {
+  allowed: "已允许",
+  timeout: "已超时",
+  denied: "已拒绝",
+};
+
+function renderInterceptStatus(
+  step: Activity,
+  decided: "allowed" | "denied" | "timeout" | null,
+  deciding: boolean,
+  pendingId: number | null,
+  onDecide: (decision: "allowed" | "denied") => void,
+) {
+  if (step.inherited) {
+    return <Badge variant="outline">历史记录 · 只读</Badge>;
+  }
+  if (decided) {
+    return (
+      <span className={`shrink-0 rounded px-2 py-0.5 font-medium text-[11px] ${DECIDED_CLASS[decided]}`}>
+        {DECIDED_LABEL[decided]}
+      </span>
+    );
+  }
+  return (
+    <div className="flex shrink-0 gap-1.5">
+      <Button
+        size="sm"
+        className="h-6 px-2 text-xs"
+        disabled={deciding || !pendingId}
+        onClick={() => onDecide("allowed")}
+      >
+        <CheckIcon className="h-3 w-3" />
+        允许
+      </Button>
+      <Button
+        size="sm"
+        variant="destructive"
+        className="h-6 px-2 text-xs"
+        disabled={deciding || !pendingId}
+        onClick={() => onDecide("denied")}
+      >
+        <XIcon className="h-3 w-3" />
+        拒绝
+      </Button>
+    </div>
+  );
 }
 
 // InterceptCard renders an inline intercept_request approval card. The pending_id
@@ -276,44 +339,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
           </div>
         </div>
 
-        {step.inherited ? (
-          <Badge variant="outline">历史记录 · 只读</Badge>
-        ) : decided ? (
-          <span
-            className={
-              "shrink-0 rounded px-2 py-0.5 font-medium text-[11px] " +
-              (decided === "allowed"
-                ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-400"
-                : decided === "timeout"
-                  ? "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"
-                  : "bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-400")
-            }
-          >
-            {decided === "allowed" ? "已允许" : decided === "timeout" ? "已超时" : "已拒绝"}
-          </span>
-        ) : (
-          <div className="flex shrink-0 gap-1.5">
-            <Button
-              size="sm"
-              className="h-6 px-2 text-xs"
-              disabled={deciding || !pendingId}
-              onClick={() => decide("allowed")}
-            >
-              <CheckIcon className="h-3 w-3" />
-              允许
-            </Button>
-            <Button
-              size="sm"
-              variant="destructive"
-              className="h-6 px-2 text-xs"
-              disabled={deciding || !pendingId}
-              onClick={() => decide("denied")}
-            >
-              <XIcon className="h-3 w-3" />
-              拒绝
-            </Button>
-          </div>
-        )}
+        {renderInterceptStatus(step, decided, deciding, pendingId, (d) => void decide(d))}
       </div>
       {pendingId ? (
         <Collapsible open={expanded} onOpenChange={setExpanded} className="mt-2 min-w-0">
@@ -324,26 +350,32 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
             </Button>
           </CollapsibleTrigger>
           <CollapsibleContent>
-            {expanded && row ? (
-              <ApprovalDetail
-                row={row}
-                busy={deciding}
-                decide={(_id, decision) => decide(decision)}
-                revision={retry}
-                readOnly={Boolean(step.inherited)}
-                defaultExpanded
-                onResolved={setDecided}
-              />
-            ) : statusError ? (
-              <div className="flex flex-wrap items-center gap-2 p-3" role="alert">
-                <span>{statusError}</span>
-                <Button variant="outline" size="sm" onClick={() => setRetry((value) => value + 1)}>
-                  重试详情
-                </Button>
-              </div>
-            ) : (
-              <p className="p-3 text-muted-foreground">正在加载审批详情…</p>
-            )}
+            {(() => {
+              if (expanded && row) {
+                return (
+                  <ApprovalDetail
+                    row={row}
+                    busy={deciding}
+                    decide={(_id, decision) => decide(decision)}
+                    revision={retry}
+                    readOnly={Boolean(step.inherited)}
+                    defaultExpanded
+                    onResolved={setDecided}
+                  />
+                );
+              }
+              if (statusError) {
+                return (
+                  <div className="flex flex-wrap items-center gap-2 p-3" role="alert">
+                    <span>{statusError}</span>
+                    <Button variant="outline" size="sm" onClick={() => setRetry((value) => value + 1)}>
+                      重试详情
+                    </Button>
+                  </div>
+                );
+              }
+              return <p className="p-3 text-muted-foreground">正在加载审批详情…</p>;
+            })()}
           </CollapsibleContent>
         </Collapsible>
       ) : null}
@@ -377,17 +409,23 @@ function ToolBlock({
   const ToolIcon = toolName === "Bash" ? Terminal : Wrench;
   const running = !result;
   const ok = !!result && !result.is_error;
-  const statusTone = running
-    ? "text-muted-foreground"
-    : ok
-      ? "text-emerald-600 dark:text-emerald-400"
-      : "text-red-600 dark:text-red-400";
+  let statusTone = "text-red-600 dark:text-red-400";
+  if (running) {
+    statusTone = "text-muted-foreground";
+  } else if (ok) {
+    statusTone = "text-emerald-600 dark:text-emerald-400";
+  }
   const rawCmd = use?.summary.startsWith(toolName)
     ? use.summary.slice(toolName.length).trimStart()
     : (use?.summary ?? "");
   const cmd = toolInputText(toolName, rawCmd);
   // status only — the full result lives behind the expand (【输出】), not previewed inline
-  const statusText = running ? "执行中…" : ok ? "✓" : "✕ 失败";
+  let statusText = "✕ 失败";
+  if (running) {
+    statusText = "执行中…";
+  } else if (ok) {
+    statusText = "✓";
+  }
 
   // key over the seqs we'd load; changes when the result (or command) arrives.
   const detailKey = `${use?.seq ?? ""}:${result?.seq ?? ""}`;
@@ -673,10 +711,9 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
   return (
     <div ref={ref} className="mt-1 mb-2 flex min-w-0 flex-col gap-1">
       <div
-        className={
-          "min-w-0 flex-1 break-words rounded-lg bg-muted px-3 py-2 " +
-          (step.is_error ? "text-red-600 text-sm dark:text-red-400" : "")
-        }
+        className={`min-w-0 flex-1 break-words rounded-lg bg-muted px-3 py-2 ${
+          step.is_error ? "text-red-600 text-sm dark:text-red-400" : ""
+        }`}
       >
         {step.is_error ? (
           <span className="whitespace-pre-wrap">{full ?? step.summary}</span>
@@ -693,6 +730,42 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
 // the compact, grouped, expand-to-detail format — thinking, tool calls/results,
 // and (for the main agent) the human turns. Worker lane chips show only when the
 // view actually mixes agents.
+function renderExecGroup(
+  g: Group,
+  getDetail: (seq: number) => Promise<string>,
+  showWorker: boolean,
+  focusedSeq?: number,
+): React.ReactNode {
+  switch (g.type) {
+    case "round":
+      return (
+        <div key={`r${g.key}`} className="my-2 flex items-center gap-2 font-medium text-[10px] text-muted-foreground">
+          <span className="h-px flex-1 bg-border" />
+          {g.label}
+          <span className="h-px flex-1 bg-border" />
+        </div>
+      );
+    case "user":
+      return <UserRow key={`u${g.key}`} step={g.step} intent={g.intent} getDetail={getDetail} />;
+    case "answer":
+      return <AnswerBlock key={`a${g.key}`} step={g.step} getDetail={getDetail} />;
+    case "tool":
+      return (
+        <ToolBlock
+          key={`t${g.key}`}
+          group={g}
+          getDetail={getDetail}
+          showWorker={showWorker}
+          focused={focusedSeq != null && g.use?.seq === focusedSeq}
+        />
+      );
+    case "intercept":
+      return <InterceptCard key={`ic${g.key}`} step={g.step} getDetail={getDetail} />;
+    case "msg":
+      return <MessageBlock key={`m${g.key}`} group={g} getDetail={getDetail} showWorker={showWorker} />;
+  }
+}
+
 function ExecView({
   activity,
   taskId,
@@ -715,31 +788,7 @@ function ExecView({
   );
   return (
     <div className="flex flex-col">
-      {groupSteps(activity, !!chat).map((g) =>
-        g.type === "round" ? (
-          <div key={`r${g.key}`} className="my-2 flex items-center gap-2 font-medium text-[10px] text-muted-foreground">
-            <span className="h-px flex-1 bg-border" />
-            {g.label}
-            <span className="h-px flex-1 bg-border" />
-          </div>
-        ) : g.type === "user" ? (
-          <UserRow key={`u${g.key}`} step={g.step} intent={g.intent} getDetail={getDetail} />
-        ) : g.type === "answer" ? (
-          <AnswerBlock key={`a${g.key}`} step={g.step} getDetail={getDetail} />
-        ) : g.type === "tool" ? (
-          <ToolBlock
-            key={`t${g.key}`}
-            group={g}
-            getDetail={getDetail}
-            showWorker={showWorker}
-            focused={focusedSeq != null && g.use?.seq === focusedSeq}
-          />
-        ) : g.type === "intercept" ? (
-          <InterceptCard key={`ic${g.key}`} step={g.step} getDetail={getDetail} />
-        ) : (
-          <MessageBlock key={`m${g.key}`} group={g} getDetail={getDetail} showWorker={showWorker} />
-        ),
-      )}
+      {groupSteps(activity, !!chat).map((g) => renderExecGroup(g, getDetail, showWorker, focusedSeq))}
     </div>
   );
 }

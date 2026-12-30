@@ -505,7 +505,9 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
   }, [taskId, page, size, kinds, query, order, atLive, loaded]);
 
   React.useEffect(() => {
-    void loadBroadcast().catch(() => {});
+    void loadBroadcast().catch(() => {
+      /* ignore */
+    });
   }, [loadBroadcast]);
 
   usePollingInterval(loadBroadcast, live ? POLL_MS : null);
@@ -635,17 +637,20 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
       )}
 
       <CardContent className="px-4 py-0">
-        {!loaded ? (
+        {!loaded && (
           <div className="flex flex-col gap-3 py-4">
             {[0, 1, 2, 3].map((i) => (
               <Skeleton key={i} className="h-12 w-full" />
             ))}
           </div>
-        ) : items.length === 0 ? (
+        )}
+        {loaded && items.length === 0 && (
           <p className="py-10 text-center text-muted-foreground text-sm">
             {query || kinds.length > 0 ? "没有符合条件的播报。" : "这个任务还没有产生探索节点。"}
           </p>
-        ) : (
+        )}
+        {loaded &&
+          items.length > 0 &&
           groups.map((group) => (
             <div key={group.day}>
               <div className="py-2 pl-[6.25rem] font-medium text-muted-foreground text-xs">{group.day}</div>
@@ -661,8 +666,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
                 />
               ))}
             </div>
-          ))
-        )}
+          ))}
       </CardContent>
 
       <CardFooter className="flex flex-wrap items-center gap-2 border-t px-4 py-2.5 text-muted-foreground text-xs">

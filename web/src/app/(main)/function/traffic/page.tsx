@@ -236,7 +236,9 @@ export default function TrafficPage() {
 
   React.useEffect(() => {
     void reloadTick;
-    void loadTraffic().catch(() => {});
+    void loadTraffic().catch(() => {
+      /* ignore */
+    });
   }, [loadTraffic, reloadTick]);
 
   usePollingInterval(loadTraffic, page === 0 ? 5000 : null);
@@ -247,11 +249,15 @@ export default function TrafficPage() {
       api
         .tasks()
         .then((r) => setDispatchTasks(r.tasks))
-        .catch(() => {}),
+        .catch(() => {
+          /* ignore */
+        }),
       api
         .findingsPage({ page: 1, pageSize: 30, sort: "time" })
         .then((r) => setDispatchFindings(r.items))
-        .catch(() => {}),
+        .catch(() => {
+          /* ignore */
+        }),
     ]);
   }, [dispatchOpen]);
 
@@ -804,7 +810,7 @@ export default function TrafficPage() {
                       <span className="line-clamp-2 break-all font-mono text-xs md:line-clamp-1 md:truncate">
                         {e.url}
                       </span>
-                      <span className="mt-0.5 block text-muted-foreground text-[10px] md:hidden">
+                      <span className="mt-0.5 block text-[10px] text-muted-foreground md:hidden">
                         {e.content_type || "—"} · {fmtBytes(e.resp_len)}
                       </span>
                     </TableCell>
@@ -979,11 +985,9 @@ export default function TrafficPage() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {dispatchMode === "repeater"
-                ? "发送到 Burp Repeater 工作流"
-                : dispatchMode === "retest"
-                  ? "关联流量并发起漏洞复测"
-                  : "关联流量并深入挖掘利用"}
+              {dispatchMode === "repeater" && "发送到 Burp Repeater 工作流"}
+              {dispatchMode === "retest" && "关联流量并发起漏洞复测"}
+              {dispatchMode === "deepen" && "关联流量并深入挖掘利用"}
             </AlertDialogTitle>
             <AlertDialogDescription>
               {dispatchMode === "repeater"
@@ -1012,10 +1016,10 @@ export default function TrafficPage() {
                 </SelectTrigger>
                 <SelectContent>
                   {dispatchFindings
-                    .filter((f) => f.finding_id)
+                    .flatMap((f) => (f.finding_id ? [{ id: f.finding_id, label: f.name || f.vulnclass }] : []))
                     .map((f) => (
-                      <SelectItem key={f.finding_id!} value={f.finding_id!}>
-                        #{f.finding_id} · {f.name || f.vulnclass}
+                      <SelectItem key={f.id} value={f.id}>
+                        #{f.id} · {f.label}
                       </SelectItem>
                     ))}
                 </SelectContent>

@@ -28,7 +28,7 @@ const FINDING_SORT_PREFERENCE_KEY = "artex_task_findings_sort";
 
 function findingLabel(finding: Finding): string {
   if (finding.name?.trim()) return finding.name;
-  if (finding.vulnclass?.trim()) return finding.vulnclass;
+  if (finding.vulnclass.trim()) return finding.vulnclass;
   return "未分类";
 }
 
@@ -138,11 +138,13 @@ function Row({
                   findingId={String(f.finding_id)}
                   contextTask={contextTaskId}
                   readOnly={f.inherited}
-                  onChanged={() => {}}
+                  onChanged={() => {
+                    /* ignore */
+                  }}
                 />
               </div>
               <details className="group">
-                <summary className="cursor-pointer font-medium text-muted-foreground text-xs select-none group-open:mb-1">
+                <summary className="cursor-pointer select-none font-medium text-muted-foreground text-xs group-open:mb-1">
                   原始证据 / PoC（点开收起）
                 </summary>
                 <EvidenceView text={f.evidence} className="mt-1 max-h-72 overflow-y-auto" />
@@ -267,7 +269,7 @@ export function FindingsTab({ taskId }: { taskId: string }) {
                     [group.sourceTaskId]: !expanded,
                   }))
                 }
-                className="flex w-full items-center gap-2 border-b bg-muted/30 px-4 py-2 text-left text-xs text-muted-foreground hover:bg-accent/40"
+                className="flex w-full items-center gap-2 border-b bg-muted/30 px-4 py-2 text-left text-muted-foreground text-xs hover:bg-accent/40"
                 aria-expanded={expanded}
               >
                 <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", expanded && "rotate-90")} />

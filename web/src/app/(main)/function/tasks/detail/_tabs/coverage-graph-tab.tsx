@@ -190,7 +190,7 @@ function graphLabel(n: CoverageGraphNode): string {
     if (n.port) parts.push(`:${n.port}`);
     if (n.page_title) parts.push(n.page_title);
     if (n.status_code) parts.push(String(n.status_code));
-    return parts.length ? parts.join(" · ") : n.domain || n.ip || n.label;
+    return parts.length ? parts.join(" · ") : ([n.domain, n.ip, n.label].find((v) => Boolean(v)) ?? n.label);
   }
   if (n.kind === "endpoint" && n.url) {
     try {
@@ -247,8 +247,12 @@ function nodeStroke(d: G6NodeDatum, dark: boolean): string {
 // ---------------------------------------------------------------------------
 // 抽屉：资产节点看详情；折叠节点看隐藏列表 + "展示更多"。
 // ---------------------------------------------------------------------------
+function isEmptyDetail(value: unknown): boolean {
+  return value === undefined || value === null || value === "";
+}
+
 function DetailRow({ label, children }: { label: string; children: React.ReactNode }) {
-  if (children === undefined || children === null || children === "") return null;
+  if (isEmptyDetail(children)) return null;
   return (
     <div className="flex items-start gap-3 py-1 text-sm">
       <span className="w-16 shrink-0 text-muted-foreground">{label}</span>
@@ -341,15 +345,11 @@ function AssetSheet({
                   <h4 className="mb-1 font-medium text-muted-foreground text-xs">属性</h4>
                   <DetailRow label="类型">{meta.label}</DetailRow>
                   <DetailRow label="测试状态">
-                    {node.in_scope ? (
-                      node.tested ? (
-                        <span className="text-emerald-600 dark:text-emerald-400">已测试</span>
-                      ) : (
-                        <span className="text-neutral-500">未测试</span>
-                      )
-                    ) : (
-                      <span className="text-neutral-400">范围外（连接节点）</span>
+                    {!node.in_scope && <span className="text-neutral-400">范围外（连接节点）</span>}
+                    {node.in_scope && node.tested && (
+                      <span className="text-emerald-600 dark:text-emerald-400">已测试</span>
                     )}
+                    {node.in_scope && !node.tested && <span className="text-neutral-500">未测试</span>}
                   </DetailRow>
                   <DetailRow label="域名">{node.domain}</DetailRow>
                   <DetailRow label="根域名">{node.root_domain}</DetailRow>
@@ -445,7 +445,7 @@ function FoldSheet({
               </div>
             </ScrollArea>
             <div className="flex flex-col gap-2 border-t p-3">
-              <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+              <div className="flex items-center justify-between gap-2 text-muted-foreground text-xs">
                 <span>每次展开步长</span>
                 <div className="flex gap-1">
                   {FOLD_STEPS.map((step) => (
@@ -549,7 +549,12 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
   const sig = React.useMemo(
     () =>
       `${renderNodes
-        .map((n) => `${n.key}:${n.fold ? "f" : n.node.tested ? "t" : "u"}`)
+        .map((n) => {
+          let tag = "u";
+          if (n.fold) tag = "f";
+          else if (n.node.tested) tag = "t";
+          return `${n.key}:${tag}`;
+        })
         .sort()
         .join(",")}|${renderEdges.length}`,
     [renderNodes, renderEdges],
@@ -678,7 +683,9 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
         style: { stroke: isDark ? "#334155" : "#cbd5e1", lineWidth: 1, endArrow: false },
       },
     });
-    void graph.draw().catch(() => {});
+    void graph.draw().catch(() => {
+      /* ignore */
+    });
   }, [isDark]);
 
   // 可见集合变化 → 重新灌数据 + 布局。sig 只作为重排触发器（applyData 读 gDataRef）。

@@ -56,17 +56,18 @@ export function ResourceCard({ className, schema }: { className?: string; schema
 
   const applyStatus = React.useCallback((r: ResourceStatus) => {
     // 旧后端/演示模式可能返回 {}：缺字段时按「未就绪」展示，避免整页崩。
-    if (!r?.settings || !r.plan || !r.capacity) {
+    const raw = r as Partial<ResourceStatus> | null | undefined;
+    if (!raw?.settings || !raw.plan || !raw.capacity) {
       setStatus(null);
       return;
     }
     setStatus(r);
     setAutoTune(!!r.settings.auto_tune);
     setMode(r.settings.mode === "manual" ? "manual" : "auto");
-    setHigh(String(r.settings.threshold_high ?? 85));
-    setCritical(String(r.settings.threshold_critical ?? 95));
+    setHigh(String(r.settings.threshold_high || 85));
+    setCritical(String(r.settings.threshold_critical || 95));
     setAutoPause(!!r.settings.auto_pause_scans);
-    const m = r.settings.manual ?? {};
+    const m = r.settings.manual;
     setManualWorkers(m.workers ? String(m.workers) : "");
     setManualMaxJobs(m.max_jobs ? String(m.max_jobs) : "");
     setManualScale(m.scanner_scale ? String(m.scanner_scale) : "");
@@ -304,7 +305,7 @@ export function ResourceCard({ className, schema }: { className?: string; schema
                 <Label htmlFor="resource-autopause" className="text-sm">
                   临界时暂停扫描/破解
                 </Label>
-                <Badge variant="outline" className="text-[10px] font-normal text-amber-600 border-amber-500/40">
+                <Badge variant="outline" className="border-amber-500/40 font-normal text-[10px] text-amber-600">
                   Save-Only / 实验预留
                 </Badge>
               </div>
@@ -410,7 +411,7 @@ export function ResourceCard({ className, schema }: { className?: string; schema
                   <CollapsibleTrigger asChild>
                     <button
                       type="button"
-                      className="flex w-full items-center justify-between text-xs font-medium text-muted-foreground hover:text-foreground"
+                      className="flex w-full items-center justify-between font-medium text-muted-foreground text-xs hover:text-foreground"
                     >
                       <span>更多手动覆盖（单任务作业 / 内存 / CPU / GOMAXPROCS / 破解参数）</span>
                       <ChevronDownIcon className={`size-3.5 transition-transform ${advOpen ? "rotate-180" : ""}`} />

@@ -109,11 +109,25 @@ export function schematicInputFromModel(model: ChainModel, width: number): Schem
 export function layoutSchematic({ width, trunk, sources, sidecar, hasExcluded }: SchematicInput): SchematicLayout {
   const G = SCHEMATIC_G;
   const W = Math.round(width);
-  const mode: SchematicLayout["mode"] = W >= 672 ? "three" : W >= 520 ? "two" : "one";
+  let mode: SchematicLayout["mode"] = "one";
+  if (W >= 672) mode = "three";
+  else if (W >= 520) mode = "two";
   // 空 trunk 不可能是正常输入（schematicInputFromModel 总会带 model），但布局函数
   // 是导出函数：直接给空数组调用会读 trunk[0]/last 而抛错或产出 Infinity 高度。
   if (mode === "one" || trunk.length === 0) {
-    return { mode, w: W, h: 0, nodes: [], edges: [], caps: [], boxes: [], boundary: null, ticks: [], side: 0, trunkW: 0 };
+    return {
+      mode,
+      w: W,
+      h: 0,
+      nodes: [],
+      edges: [],
+      caps: [],
+      boxes: [],
+      boundary: null,
+      ticks: [],
+      side: 0,
+      trunkW: 0,
+    };
   }
   const side = mode === "three" ? Math.max(G.SIDE_MIN, Math.min(G.SIDE_MAX, Math.round(W * 0.2))) : G.SIDE_MIN;
   const fixed = mode === "three" ? 2 * side + 2 * G.GUT : side + G.GUT;
@@ -159,7 +173,15 @@ export function layoutSchematic({ width, trunk, sources, sidecar, hasExcluded }:
     const yy = slotY(k);
     nodes.push({ id: s.id, col: "left", x: leftX, y: yy, w: side, h: G.NODE_H });
     if (linked) {
-      edges.push({ from: s.id, to: s.feeds as string, members: [s.id], pts: [[leftX + side, mid(yy)], [trunkX, mid(yy)]] });
+      edges.push({
+        from: s.id,
+        to: s.feeds as string,
+        members: [s.id],
+        pts: [
+          [leftX + side, mid(yy)],
+          [trunkX, mid(yy)],
+        ],
+      });
     }
   });
   if (used.size) caps.push({ x: leftX, y: slotY(Math.min(...used)) - 20, text: "来源" });
@@ -170,7 +192,9 @@ export function layoutSchematic({ width, trunk, sources, sidecar, hasExcluded }:
     const colX = right ? rightX : leftX;
     const r0 = right ? Math.max(0, n - m) : Math.max((used.size ? Math.max(...used) : -1) + 2, n - m, 0);
     const ys = sidecar.map((_, k) => slotY(r0 + k));
-    sidecar.forEach((id, k) => nodes.push({ id, col: right ? "right" : "left", x: colX, y: ys[k], w: side, h: G.NODE_H, box: "sidecar" }));
+    for (const [k, id] of sidecar.entries()) {
+      nodes.push({ id, col: right ? "right" : "left", x: colX, y: ys[k], w: side, h: G.NODE_H, box: "sidecar" });
+    }
     const box: SchematicBox = {
       id: "sidecar",
       x: colX - G.BOX,
@@ -188,7 +212,18 @@ export function layoutSchematic({ width, trunk, sources, sidecar, hasExcluded }:
       from: "sidecar",
       to: trunk[n - 1].id,
       members: sidecar.slice(),
-      pts: yOut === sinkY ? [[facing, sinkY], [tx, sinkY]] : [[facing, yOut], [busX, yOut], [busX, sinkY], [tx, sinkY]],
+      pts:
+        yOut === sinkY
+          ? [
+              [facing, sinkY],
+              [tx, sinkY],
+            ]
+          : [
+              [facing, yOut],
+              [busX, yOut],
+              [busX, sinkY],
+              [tx, sinkY],
+            ],
     });
   }
   let bottom = Math.max(...nodes.map((b) => b.y + b.h), ...boxes.map((b) => b.y + b.h));
@@ -222,18 +257,18 @@ export function checkGeometry(g: SchematicLayout): GeometryCheck {
   g.nodes.forEach((a, i) => {
     if (!inside(a)) out.push(a.id);
     g.nodes.slice(i + 1).forEach((b) => {
-      if (hit(a, b)) ov.push(a.id + "×" + b.id);
+      if (hit(a, b)) ov.push(`${a.id}×${b.id}`);
     });
   });
   g.boxes.forEach((bx) => {
-    if (!inside(bx)) out.push("box:" + bx.id);
+    if (!inside(bx)) out.push(`box:${bx.id}`);
     g.nodes.forEach((nd) => {
-      if (nd.box !== bx.id && hit(bx, nd)) boxOv.push(bx.id + "×" + nd.id);
+      if (nd.box !== bx.id && hit(bx, nd)) boxOv.push(`${bx.id}×${nd.id}`);
     });
   });
   // 文字宽度按每字 12px 的上界估算。
   const labels: { id: string; x: number; y: number; w: number; h: number }[] = g.caps.map((c) => ({
-    id: "cap:" + c.text,
+    id: `cap:${c.text}`,
     x: c.x,
     y: c.y,
     w: c.text.length * 12,
@@ -243,22 +278,25 @@ export function checkGeometry(g: SchematicLayout): GeometryCheck {
   labels.forEach((lb) => {
     if (lb.x < 0 || lb.y < 0 || lb.y + lb.h > g.h + 0.5) out.push(lb.id);
     g.nodes.forEach((nd) => {
-      if (hit(lb, nd)) capOv.push(lb.id + "×" + nd.id);
+      if (hit(lb, nd)) capOv.push(`${lb.id}×${nd.id}`);
     });
     g.boxes.forEach((bx) => {
-      if (hit(lb, bx)) capOv.push(lb.id + "×box");
+      if (hit(lb, bx)) capOv.push(`${lb.id}×box`);
     });
   });
   const segs = g.edges.flatMap((e, ei) => e.pts.slice(1).map((p, i) => ({ ei, a: e.pts[i], b: p })));
   let cross = 0;
   let bends = 0;
-  g.edges.forEach((e) => (bends += e.pts.length - 2));
-  segs.forEach((s, i) =>
-    segs.slice(i + 1).forEach((t) => {
-      if (s.ei === t.ei) return;
+  for (const e of g.edges) {
+    bends += e.pts.length - 2;
+  }
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    for (const t of segs.slice(i + 1)) {
+      if (s.ei === t.ei) continue;
       const sh = s.a[1] === s.b[1];
       const th = t.a[1] === t.b[1];
-      if (sh === th) return;
+      if (sh === th) continue;
       const h = sh ? s : t;
       const v = sh ? t : s;
       const hx1 = Math.min(h.a[0], h.b[0]);
@@ -266,17 +304,26 @@ export function checkGeometry(g: SchematicLayout): GeometryCheck {
       const vy1 = Math.min(v.a[1], v.b[1]);
       const vy2 = Math.max(v.a[1], v.b[1]);
       if (v.a[0] > hx1 && v.a[0] < hx2 && h.a[1] > vy1 && h.a[1] < vy2) cross++;
-    }),
-  );
+    }
+  }
   const through: string[] = [];
-  segs.forEach((s) =>
-    [...g.nodes, ...g.boxes.map((b) => ({ ...b, id: "box:" + b.id }))].forEach((nd) => {
+  const targets = [...g.nodes, ...g.boxes.map((b) => ({ ...b, id: `box:${b.id}` }))];
+  for (const s of segs) {
+    for (const nd of targets) {
       const x1 = Math.min(s.a[0], s.b[0]);
       const x2 = Math.max(s.a[0], s.b[0]);
       const y1 = Math.min(s.a[1], s.b[1]);
       const y2 = Math.max(s.a[1], s.b[1]);
       if (x1 < nd.x + nd.w && x2 > nd.x && y1 < nd.y + nd.h && y2 > nd.y) through.push(nd.id);
-    }),
-  );
-  return { overlaps: ov, outOfBounds: out, crossings: cross, bends, edgesThroughNodes: through, boxOverlaps: boxOv, labelOverlaps: capOv };
+    }
+  }
+  return {
+    overlaps: ov,
+    outOfBounds: out,
+    crossings: cross,
+    bends,
+    edgesThroughNodes: through,
+    boxOverlaps: boxOv,
+    labelOverlaps: capOv,
+  };
 }

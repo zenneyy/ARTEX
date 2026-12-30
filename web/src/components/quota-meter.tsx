@@ -1,6 +1,6 @@
 "use client";
 
-import * as React from "react";
+import type * as React from "react";
 
 import { cn } from "@/lib/utils";
 
@@ -51,8 +51,7 @@ export function QuotaMeter({ label, remaining, detail, suffix, compact, classNam
       <div className="flex items-baseline justify-between gap-2">
         <span className="truncate text-muted-foreground text-xs">{label}</span>
         <span className={cn("shrink-0 font-semibold text-sm tabular-nums", TONE_TEXT[tone])}>
-          {pct}%
-          {suffix ? <span className="ml-1 font-normal text-muted-foreground text-xs">{suffix}</span> : null}
+          {pct}%{suffix ? <span className="ml-1 font-normal text-muted-foreground text-xs">{suffix}</span> : null}
         </span>
       </div>
       <div

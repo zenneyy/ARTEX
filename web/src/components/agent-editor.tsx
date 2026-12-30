@@ -57,10 +57,34 @@ function isTrafficTool(t: Tool): boolean {
   return Boolean(t.system && t.key.startsWith("traffic_"));
 }
 
+function asList<T>(v: T[] | null | undefined): T[] {
+  return v ?? [];
+}
+
+function effortSourceBadgeText(source: AgentEffortProfile["source"]): string {
+  if (source === "override") return "覆盖生效";
+  if (source === "profile") return "跟随配置";
+  return "未设置";
+}
+
+function describeTriggerPolicy(runMode: "serial" | "parallel", mergeMode: "by_task" | "all" | "none"): string {
+  if (runMode === "parallel") {
+    return "并行：每次触发立即各开一个会话并发运行，不合并；超过最大并发的触发排队等空位。";
+  }
+  if (mergeMode === "by_task") {
+    return "串行·按任务合并：同 agent 一次跑一个；排队中同一任务的事件触发合并成一条会话。";
+  }
+  if (mergeMode === "all") {
+    return "串行·全部合并：同 agent 一次跑一个；取队列时把当前排队的所有触发合并成一条会话。";
+  }
+  return "串行·不合并：同 agent 一次跑一个；每条触发各自一个会话。";
+}
+
 // AgentEditor is the tabbed editor for one agent, used inside the agents-page
 // drawer (and reused full-page for deep links). Tabs: 配置与提示词 / MCP / Skill /
 // Tools. Config + prompt save as before; visibility + tool bindings toggle live.
 export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?: () => void }) {
+  const uid = React.useId();
   const confirm = useConfirm();
   const reloadSeqRef = React.useRef(0);
   const [busyAction, setBusyAction] = React.useState<string | null>(null);
@@ -112,19 +136,19 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     api
       .mcpServers()
       .then(setMcp)
-      .catch(() => {});
+      .catch(() => undefined);
     api
       .skills()
       .then(setSkills)
-      .catch(() => {});
+      .catch(() => undefined);
     api
       .tools()
       .then(setTools)
-      .catch(() => {});
+      .catch(() => undefined);
     api
       .settings()
       .then(setSettings)
-      .catch(() => {});
+      .catch(() => undefined);
   }, []);
   // global gates: traffic tools need 流量捕获, web search needs the master switch.
   const captureOn = !!settings?.traffic_capture;
@@ -404,7 +428,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     if (on) {
       delete nextTools[String(id)];
     }
-    applyVis(nextMcp, skillVisible, `${on ? "已取消" : "已开启"} MCP「${name}」可见`, nextTools);
+    void applyVis(nextMcp, skillVisible, `${on ? "已取消" : "已开启"} MCP「${name}」可见`, nextTools);
   }
   function toggleMcpTool(server: MCPServer, toolName: string) {
     const sidKey = String(server.id);
@@ -428,7 +452,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       nextTools[sidKey] = nextList;
       if (!nextMcp.includes(server.id)) nextMcp = [...nextMcp, server.id];
     }
-    applyVis(
+    void applyVis(
       nextMcp,
       skillVisible,
       `已更新「${server.name}」工具白名单 (${nextList.length}/${allTools.length || nextList.length})`,
@@ -439,11 +463,11 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
     const nextTools = { ...mcpToolsVisible };
     delete nextTools[String(server.id)];
     const nextMcp = mcpVisible.includes(server.id) ? mcpVisible : [...mcpVisible, server.id];
-    applyVis(nextMcp, skillVisible, `已恢复「${server.name}」全量工具可见`, nextTools);
+    void applyVis(nextMcp, skillVisible, `已恢复「${server.name}」全量工具可见`, nextTools);
   }
   function toggleSkill(name: string) {
     const on = skillVisible.includes(name);
-    applyVis(
+    void applyVis(
       mcpVisible,
       on ? skillVisible.filter((x) => x !== name) : [...skillVisible, name],
       `${on ? "已取消" : "已开启"} Skill「${name}」可见`,
@@ -469,7 +493,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       api
         .tools()
         .then(setTools)
-        .catch(() => {});
+        .catch(() => undefined);
     }
   }
 
@@ -488,7 +512,6 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   // 关掉后该 agent 只剩只读检查工具 + 平台工具，必须把活派成任务——Auto 默认就是关的。
   const showLocalExec = agentKey !== "goals";
   // 每个 agent(含 goals/mainagent)都跑在某个 LLM 上,故「默认模型」绑定对所有 agent 开放。
-  const showLLM = true;
   // triggers (P3) only attach to custom agents.
   const isCustom = !!detail && !detail.agent?.builtin;
 
@@ -571,243 +594,232 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
               </div>
             </div>
           )}
-          {(showLLM || showConfig || showWebSearch || showInteractiveShell || showLocalExec) && (
-            <div className="grid gap-3 rounded-md border p-3">
-              {showLLM && (
-                <div className="grid gap-1.5">
-                  <Label htmlFor="llm-profile" className="text-xs">
-                    默认模型（LLM 配置）
-                  </Label>
-                  <div className="flex flex-wrap items-center gap-3">
-                    <Select
-                      value={llmProfileId || "__follow__"}
-                      onValueChange={(v) => setLlmProfileId(v === "__follow__" ? "" : v)}
-                    >
-                      <SelectTrigger id="llm-profile" className="h-8 w-72">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__follow__">跟随任务 / 全局激活配置</SelectItem>
-                        {llmProfiles.map((p) => (
-                          <SelectItem key={p.id} value={String(p.id)}>
-                            {p.name}（{p.model}）{p.is_default ? " · 默认" : ""}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                    <span className="max-w-md text-muted-foreground text-xs">
-                      为该 Agent 绑定固定 LLM 配置（点「保存配置」生效）。优先级：Agent 绑定 &gt; 任务/会话指定 &gt;
-                      全局激活。
-                    </span>
-                  </div>
-                </div>
-              )}
-              {showLLM && (
-                <div className="grid gap-1.5 border-t pt-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Label className="text-xs">思考强度覆盖（按 LLM 配置）</Label>
-                    <span className="text-muted-foreground text-[11px]">
-                      只改 reasoning_effort；下一次模型调用生效，不重建运行中的 system
-                      prompt。故障转移时按目标配置重新解析。
-                    </span>
-                  </div>
-                  <div className="grid gap-1">
-                    {effortVisible.map((p) => (
-                      <div key={p.profile_id} className="flex flex-wrap items-center gap-2 rounded border px-2 py-1.5">
-                        <span className="min-w-0 max-w-[220px] truncate text-xs" title={`${p.name}（${p.model}）`}>
-                          {p.name}
-                          <span className="text-muted-foreground"> · {p.model || "未填模型"}</span>
-                        </span>
-                        {p.is_default && (
-                          <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-                            全局激活
-                          </Badge>
-                        )}
-                        {!p.has_key && (
-                          <Badge variant="outline" className="px-1.5 py-0 text-[10px] text-destructive">
-                            缺少 Key
-                          </Badge>
-                        )}
-                        <span className="text-muted-foreground text-[11px]">
-                          配置默认：{p.profile_effort || "未设置"}
-                        </span>
-                        <Badge
-                          variant={p.source === "override" ? "default" : "outline"}
-                          className="px-1.5 py-0 text-[10px]"
-                        >
-                          {p.source === "override" ? "覆盖生效" : p.source === "profile" ? "跟随配置" : "未设置"}
-                        </Badge>
-                        <div className="ml-auto flex items-center gap-2">
-                          <Select
-                            value={fromStore(p.source === "override" ? p.effort : "")}
-                            onValueChange={(v) => void saveEffort(p.profile_id, v)}
-                            disabled={effortBusy === p.profile_id}
-                          >
-                            <SelectTrigger className="h-7 w-40 text-xs">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {EFFORT_LEVELS.map((e) => (
-                                <SelectItem key={e.value} value={e.value}>
-                                  {e.label}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      </div>
+          <div className="grid gap-3 rounded-md border p-3">
+            <div className="grid gap-1.5">
+              <Label htmlFor="llm-profile" className="text-xs">
+                默认模型（LLM 配置）
+              </Label>
+              <div className="flex flex-wrap items-center gap-3">
+                <Select
+                  value={llmProfileId || "__follow__"}
+                  onValueChange={(v) => setLlmProfileId(v === "__follow__" ? "" : v)}
+                >
+                  <SelectTrigger id="llm-profile" className="h-8 w-72">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__follow__">跟随任务 / 全局激活配置</SelectItem>
+                    {llmProfiles.map((p) => (
+                      <SelectItem key={p.id} value={String(p.id)}>
+                        {p.name}（{p.model}）{p.is_default ? " · 默认" : ""}
+                      </SelectItem>
                     ))}
-                    {effortRows.length === 0 && (
-                      <p className="text-muted-foreground text-xs">（没有可配置的 LLM 配置）</p>
-                    )}
-                  </div>
-                  {!showAllEffort && effortHidden > 0 && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="w-fit text-xs"
-                      onClick={() => setShowAllEffort(true)}
-                    >
-                      展开其余 {effortHidden} 个配置
-                    </Button>
-                  )}
-                  {showAllEffort && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="w-fit text-xs"
-                      onClick={() => setShowAllEffort(false)}
-                    >
-                      只看相关配置
-                    </Button>
-                  )}
-                </div>
-              )}
-              <div className="flex flex-wrap items-end gap-3">
-                {showConfig && (
-                  <>
-                    <div className="grid gap-1.5">
-                      <Label htmlFor="max-turns" className="text-xs">
-                        最大循环次数（0=不限）
-                      </Label>
-                      <Input
-                        id="max-turns"
-                        type="number"
-                        min={0}
-                        className="h-8 w-32"
-                        value={maxTurns}
-                        onChange={(e) => setMaxTurns(e.target.value)}
-                      />
-                    </div>
-                    <div className="grid gap-1.5">
-                      <Label htmlFor="run-seconds" className="text-xs">
-                        运行时长（秒，0=不限）
-                      </Label>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Input
-                          id="run-seconds"
-                          type="number"
-                          min={0}
-                          className="h-8 w-36"
-                          value={runSecs}
-                          onChange={(e) => setRunSecs(e.target.value)}
-                        />
-                        {(
-                          [
-                            { label: "不限", val: "0" },
-                            { label: "1h", val: "3600" },
-                            { label: "2h", val: "7200" },
-                            { label: "4h", val: "14400" },
-                            { label: "6h", val: "21600" },
-                            { label: "12h", val: "43200" },
-                            { label: "24h", val: "86400" },
-                          ] as const
-                        ).map((p) => (
-                          <Button
-                            key={p.val}
-                            type="button"
-                            size="sm"
-                            variant={runSecs === p.val ? "secondary" : "outline"}
-                            className="h-7 px-2 text-xs"
-                            onClick={() => setRunSecs(p.val)}
-                          >
-                            {p.label}
-                          </Button>
-                        ))}
-                      </div>
-                    </div>
-                  </>
-                )}
-                <Button size="sm" variant="outline" onClick={saveConfig} disabled={busyAction !== null}>
-                  <SaveIcon /> {busyAction === "config" ? "保存中…" : "保存配置"}
-                </Button>
+                  </SelectContent>
+                </Select>
+                <span className="max-w-md text-muted-foreground text-xs">
+                  为该 Agent 绑定固定 LLM 配置（点「保存配置」生效）。优先级：Agent 绑定 &gt; 任务/会话指定 &gt;
+                  全局激活。
+                </span>
               </div>
-              {showWebSearch && (
-                <div className="flex items-center gap-3 border-t pt-3">
-                  <Switch
-                    id="web-search"
-                    checked={webSearch}
-                    disabled={!webSearchGlobalOn}
-                    onCheckedChange={setWebSearch}
-                  />
-                  <div className="grid gap-0.5">
-                    <Label htmlFor="web-search" className="text-sm">
-                      网络搜索
-                    </Label>
-                    <span className="text-muted-foreground text-xs">
-                      {webSearchGlobalOn
-                        ? "为该 Agent 开启后（点上方保存生效），可用 web_search 联网检索"
-                        : "需先在「系统配置」开启网络搜索并配置后端，才能在此启用"}
+            </div>
+            <div className="grid gap-1.5 border-t pt-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Label className="text-xs">思考强度覆盖（按 LLM 配置）</Label>
+                <span className="text-[11px] text-muted-foreground">
+                  只改 reasoning_effort；下一次模型调用生效，不重建运行中的 system
+                  prompt。故障转移时按目标配置重新解析。
+                </span>
+              </div>
+              <div className="grid gap-1">
+                {effortVisible.map((p) => (
+                  <div key={p.profile_id} className="flex flex-wrap items-center gap-2 rounded border px-2 py-1.5">
+                    <span className="min-w-0 max-w-[220px] truncate text-xs" title={`${p.name}（${p.model}）`}>
+                      {p.name}
+                      <span className="text-muted-foreground"> · {p.model || "未填模型"}</span>
                     </span>
+                    {p.is_default && (
+                      <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                        全局激活
+                      </Badge>
+                    )}
+                    {!p.has_key && (
+                      <Badge variant="outline" className="px-1.5 py-0 text-[10px] text-destructive">
+                        缺少 Key
+                      </Badge>
+                    )}
+                    <span className="text-[11px] text-muted-foreground">配置默认：{p.profile_effort || "未设置"}</span>
+                    <Badge
+                      variant={p.source === "override" ? "default" : "outline"}
+                      className="px-1.5 py-0 text-[10px]"
+                    >
+                      {effortSourceBadgeText(p.source)}
+                    </Badge>
+                    <div className="ml-auto flex items-center gap-2">
+                      <Select
+                        value={fromStore(p.source === "override" ? p.effort : "")}
+                        onValueChange={(v) => void saveEffort(p.profile_id, v)}
+                        disabled={effortBusy === p.profile_id}
+                      >
+                        <SelectTrigger className="h-7 w-40 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {EFFORT_LEVELS.map((e) => (
+                            <SelectItem key={e.value} value={e.value}>
+                              {e.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
                   </div>
-                </div>
+                ))}
+                {effortRows.length === 0 && <p className="text-muted-foreground text-xs">（没有可配置的 LLM 配置）</p>}
+              </div>
+              {!showAllEffort && effortHidden > 0 && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="w-fit text-xs"
+                  onClick={() => setShowAllEffort(true)}
+                >
+                  展开其余 {effortHidden} 个配置
+                </Button>
               )}
-              {showLocalExec && (
-                <div className="flex items-center gap-3 border-t pt-3">
-                  <Switch
-                    id="local-exec"
-                    checked={localExec}
-                    onCheckedChange={(checked) => {
-                      setLocalExec(checked);
-                      if (!checked) setInteractiveShell(false);
-                    }}
-                  />
-                  <div className="grid gap-0.5">
-                    <Label htmlFor="local-exec" className="text-sm">
-                      本地命令执行
-                    </Label>
-                    <span className="text-muted-foreground text-xs">
-                      关闭后（点上方保存生效）该 Agent 不再拥有 Bash / 写文件 / 交互式 Shell，只剩只读检查与平台工具——
-                      想干实事必须用 spawn_task 派成任务。平台操作助手 Auto 默认关闭。
-                    </span>
-                  </div>
-                </div>
-              )}
-              {showInteractiveShell && (
-                <div className="flex items-center gap-3 border-t pt-3">
-                  <Switch
-                    id="interactive-shell"
-                    checked={interactiveShell}
-                    disabled={!localExec}
-                    onCheckedChange={setInteractiveShell}
-                  />
-                  <div className="grid gap-0.5">
-                    <Label htmlFor="interactive-shell" className="text-sm">
-                      交互式 Shell
-                    </Label>
-                    <span className="text-muted-foreground text-xs">
-                      {localExec
-                        ? "为该 Agent 开启后（点上方保存生效），可用持久 PTY 会话工具（shell_open/send/read/close/list）驱动 msfconsole/ssh/REPL 等交互程序"
-                        : "需先开启「本地命令执行」：交互式 Shell 本身就是在本机跑命令"}
-                    </span>
-                  </div>
-                </div>
+              {showAllEffort && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="w-fit text-xs"
+                  onClick={() => setShowAllEffort(false)}
+                >
+                  只看相关配置
+                </Button>
               )}
             </div>
-          )}
-
+            <div className="flex flex-wrap items-end gap-3">
+              {showConfig && (
+                <>
+                  <div className="grid gap-1.5">
+                    <Label htmlFor="max-turns" className="text-xs">
+                      最大循环次数（0=不限）
+                    </Label>
+                    <Input
+                      id="max-turns"
+                      type="number"
+                      min={0}
+                      className="h-8 w-32"
+                      value={maxTurns}
+                      onChange={(e) => setMaxTurns(e.target.value)}
+                    />
+                  </div>
+                  <div className="grid gap-1.5">
+                    <Label htmlFor="run-seconds" className="text-xs">
+                      运行时长（秒，0=不限）
+                    </Label>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Input
+                        id="run-seconds"
+                        type="number"
+                        min={0}
+                        className="h-8 w-36"
+                        value={runSecs}
+                        onChange={(e) => setRunSecs(e.target.value)}
+                      />
+                      {(
+                        [
+                          { label: "不限", val: "0" },
+                          { label: "1h", val: "3600" },
+                          { label: "2h", val: "7200" },
+                          { label: "4h", val: "14400" },
+                          { label: "6h", val: "21600" },
+                          { label: "12h", val: "43200" },
+                          { label: "24h", val: "86400" },
+                        ] as const
+                      ).map((p) => (
+                        <Button
+                          key={p.val}
+                          type="button"
+                          size="sm"
+                          variant={runSecs === p.val ? "secondary" : "outline"}
+                          className="h-7 px-2 text-xs"
+                          onClick={() => setRunSecs(p.val)}
+                        >
+                          {p.label}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+              <Button size="sm" variant="outline" onClick={saveConfig} disabled={busyAction !== null}>
+                <SaveIcon /> {busyAction === "config" ? "保存中…" : "保存配置"}
+              </Button>
+            </div>
+            {showWebSearch && (
+              <div className="flex items-center gap-3 border-t pt-3">
+                <Switch
+                  id="web-search"
+                  checked={webSearch}
+                  disabled={!webSearchGlobalOn}
+                  onCheckedChange={setWebSearch}
+                />
+                <div className="grid gap-0.5">
+                  <Label htmlFor="web-search" className="text-sm">
+                    网络搜索
+                  </Label>
+                  <span className="text-muted-foreground text-xs">
+                    {webSearchGlobalOn
+                      ? "为该 Agent 开启后（点上方保存生效），可用 web_search 联网检索"
+                      : "需先在「系统配置」开启网络搜索并配置后端，才能在此启用"}
+                  </span>
+                </div>
+              </div>
+            )}
+            {showLocalExec && (
+              <div className="flex items-center gap-3 border-t pt-3">
+                <Switch
+                  id="local-exec"
+                  checked={localExec}
+                  onCheckedChange={(checked) => {
+                    setLocalExec(checked);
+                    if (!checked) setInteractiveShell(false);
+                  }}
+                />
+                <div className="grid gap-0.5">
+                  <Label htmlFor="local-exec" className="text-sm">
+                    本地命令执行
+                  </Label>
+                  <span className="text-muted-foreground text-xs">
+                    关闭后（点上方保存生效）该 Agent 不再拥有 Bash / 写文件 / 交互式 Shell，只剩只读检查与平台工具——
+                    想干实事必须用 spawn_task 派成任务。平台操作助手 Auto 默认关闭。
+                  </span>
+                </div>
+              </div>
+            )}
+            {showInteractiveShell && (
+              <div className="flex items-center gap-3 border-t pt-3">
+                <Switch
+                  id="interactive-shell"
+                  checked={interactiveShell}
+                  disabled={!localExec}
+                  onCheckedChange={setInteractiveShell}
+                />
+                <div className="grid gap-0.5">
+                  <Label htmlFor="interactive-shell" className="text-sm">
+                    交互式 Shell
+                  </Label>
+                  <span className="text-muted-foreground text-xs">
+                    {localExec
+                      ? "为该 Agent 开启后（点上方保存生效），可用持久 PTY 会话工具（shell_open/send/read/close/list）驱动 msfconsole/ssh/REPL 等交互程序"
+                      : "需先开启「本地命令执行」：交互式 Shell 本身就是在本机跑命令"}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
           <div className="grid gap-2">
             <Label className="text-muted-foreground text-xs">变量（点击插入占位符，渲染时由运行时数据替换）</Label>
             <div className="flex flex-wrap gap-2">
@@ -834,7 +846,6 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
               {variables.length === 0 && <span className="text-muted-foreground text-xs">（无变量）</span>}
             </div>
           </div>
-
           <Textarea
             className="font-mono text-xs"
             rows={16}
@@ -842,7 +853,6 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
             placeholder="留空则使用内置默认提示词"
             onChange={(e) => setPrompt(e.target.value)}
           />
-
           <div className="flex flex-wrap gap-2">
             <Dialog>
               <DialogTrigger asChild>
@@ -867,7 +877,6 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
               <RotateCcwIcon /> 恢复默认
             </Button>
           </div>
-
           <Separator />
           <div className="grid gap-2">
             <Label className="text-muted-foreground text-xs">版本历史</Label>
@@ -909,7 +918,6 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
               )}
             </ul>
           </div>
-
           {/* 查看版本 dialog */}
           <Dialog
             open={!!viewVer}
@@ -969,7 +977,6 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
               </div>
             </DialogContent>
           </Dialog>
-
           {/* 版本对比 dialog */}
           <Dialog
             open={!!diffVer}
@@ -1128,10 +1135,11 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
             const selectedTools = mcpToolsVisible[String(m.id)];
             const allTools = m.tools ?? [];
             const isScoped = serverChecked && selectedTools && selectedTools.length > 0;
+            const mcpId = `${uid}-mcp-${m.id}`;
             return (
               <div key={m.id} className="rounded-md border p-2 text-sm">
-                <label className="flex items-center gap-2">
-                  <Checkbox checked={serverChecked} onCheckedChange={() => toggleMcp(m.id)} />
+                <label htmlFor={mcpId} className="flex items-center gap-2">
+                  <Checkbox id={mcpId} checked={serverChecked} onCheckedChange={() => toggleMcp(m.id)} />
                   <span>{m.name}</span>
                   {isScoped ? (
                     <Badge variant="secondary" className="text-[11px]">
@@ -1147,7 +1155,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                 </label>
                 {serverChecked && allTools.length > 0 ? (
                   <div className="mt-2 border-t pt-2 pl-6">
-                    <div className="mb-1.5 flex items-center justify-between text-xs text-muted-foreground">
+                    <div className="mb-1.5 flex items-center justify-between text-muted-foreground text-xs">
                       <span>按工具粒度授权：</span>
                       {isScoped ? (
                         <button
@@ -1164,9 +1172,14 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                     <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
                       {allTools.map((tn) => {
                         const toolOn = !isScoped || selectedTools.includes(tn);
+                        const mcpToolId = `${uid}-mcp-${m.id}-tool-${tn}`;
                         return (
-                          <label key={tn} className="flex items-center gap-1.5 font-mono text-[11px]">
-                            <Checkbox checked={toolOn} onCheckedChange={() => toggleMcpTool(m, tn)} />
+                          <label
+                            htmlFor={mcpToolId}
+                            key={tn}
+                            className="flex items-center gap-1.5 font-mono text-[11px]"
+                          >
+                            <Checkbox id={mcpToolId} checked={toolOn} onCheckedChange={() => toggleMcpTool(m, tn)} />
                             <span className="truncate" title={tn}>
                               {tn}
                             </span>
@@ -1187,13 +1200,22 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       <TabsContent value="skill" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
         <p className="mb-3 text-muted-foreground text-xs">勾选此 Agent 可见的 Skill。</p>
         <div className="grid gap-2">
-          {skills.map((s) => (
-            <label key={s.name} className="flex items-center gap-2 rounded-md border p-2 text-sm">
-              <Checkbox checked={skillVisible.includes(s.name)} onCheckedChange={() => toggleSkill(s.name)} />
-              <span className="font-mono text-xs">{s.name}</span>
-              {s.description && <span className="ml-auto truncate text-muted-foreground text-xs">{s.description}</span>}
-            </label>
-          ))}
+          {skills.map((s) => {
+            const skillId = `${uid}-skill-${s.name}`;
+            return (
+              <label htmlFor={skillId} key={s.name} className="flex items-center gap-2 rounded-md border p-2 text-sm">
+                <Checkbox
+                  id={skillId}
+                  checked={skillVisible.includes(s.name)}
+                  onCheckedChange={() => toggleSkill(s.name)}
+                />
+                <span className="font-mono text-xs">{s.name}</span>
+                {s.description && (
+                  <span className="ml-auto truncate text-muted-foreground text-xs">{s.description}</span>
+                )}
+              </label>
+            );
+          })}
           {skills.length === 0 && <span className="text-muted-foreground text-xs">（暂无 Skill）</span>}
         </div>
       </TabsContent>
@@ -1205,12 +1227,15 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
           {tools.map((t) => {
             const isTraffic = isTrafficTool(t);
             const gated = isTraffic && !captureOn; // traffic tools need 流量捕获 on
+            const toolId = `${uid}-tool-${t.key}`;
             return (
               <label
+                htmlFor={toolId}
                 key={t.key}
                 className={cn("flex items-center gap-2 rounded-md border p-2 text-sm", gated && "opacity-60")}
               >
                 <Checkbox
+                  id={toolId}
                   checked={t.agents.includes(agentKey)}
                   disabled={gated}
                   onCheckedChange={() => toggleTool(t)}
@@ -1254,7 +1279,13 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
 
 // ---------- Diff helpers ----------
 
-type DiffLine = { type: "same" | "add" | "del"; text: string };
+type DiffLine = { type: "same" | "add" | "del"; text: string; key: string };
+
+const DIFF_PREFIX: Record<DiffLine["type"], string> = {
+  del: "-",
+  add: "+",
+  same: " ",
+};
 
 function computeDiff(oldText: string, newText: string): DiffLine[] {
   const a = oldText.split("\n");
@@ -1270,14 +1301,14 @@ function computeDiff(oldText: string, newText: string): DiffLine[] {
   let j = n;
   while (i > 0 || j > 0) {
     if (i > 0 && j > 0 && a[i - 1] === b[j - 1]) {
-      result.unshift({ type: "same", text: a[i - 1] });
+      result.unshift({ type: "same", text: a[i - 1], key: `s-${i}-${j}` });
       i--;
       j--;
     } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-      result.unshift({ type: "add", text: b[j - 1] });
+      result.unshift({ type: "add", text: b[j - 1], key: `a-${i}-${j}` });
       j--;
     } else {
-      result.unshift({ type: "del", text: a[i - 1] });
+      result.unshift({ type: "del", text: a[i - 1], key: `d-${i}-${j}` });
       i--;
     }
   }
@@ -1288,9 +1319,9 @@ function DiffView({ oldText, newText }: { oldText: string; newText: string }) {
   const lines = React.useMemo(() => computeDiff(oldText, newText), [oldText, newText]);
   return (
     <pre className="max-h-[60vh] overflow-auto rounded-md border bg-muted/30 p-2 font-mono text-xs leading-5">
-      {lines.map((l, idx) => (
+      {lines.map((l) => (
         <div
-          key={idx}
+          key={l.key}
           className={cn(
             "whitespace-pre-wrap px-1",
             l.type === "del" && "bg-red-500/15 text-red-700 dark:text-red-400",
@@ -1298,7 +1329,7 @@ function DiffView({ oldText, newText }: { oldText: string; newText: string }) {
             l.type === "same" && "text-muted-foreground",
           )}
         >
-          <span className="mr-1 select-none opacity-50">{l.type === "del" ? "-" : l.type === "add" ? "+" : " "}</span>
+          <span className="mr-1 select-none opacity-50">{DIFF_PREFIX[l.type]}</span>
           {l.text}
         </div>
       ))}
@@ -1310,6 +1341,7 @@ function DiffView({ oldText, newText }: { oldText: string; newText: string }) {
 // Each trigger fires (定时/发现finding/目标达成/任务超时/工具调用，可多选) → a new conversation runs
 // in parallel with the base user message + auto context appended by the backend.
 function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent }) {
+  const uid = React.useId();
   const [triggers, setTriggers] = React.useState<AgentTrigger[]>([]);
   const [tools, setTools] = React.useState<Tool[]>([]);
   // 触发后处理策略(每 agent);初值来自 agent detail,改动即保存。
@@ -1406,7 +1438,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
     setTaskTimeoutMsg(t.task_timeout_message);
     setToolCallMsg(t.tool_call_message);
     setTaskCreateMsg(t.task_create_message);
-    setToolNames(t.tool_names ?? []);
+    setToolNames(asList(t.tool_names));
   }
 
   // submit 依 editingId 走「新增」或「保存修改」;编辑时保留该触发器的启用状态。
@@ -1515,7 +1547,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
               onValueChange={(v) => {
                 const rm = v as "serial" | "parallel";
                 setRunMode(rm);
-                saveBehavior({ trigger_run_mode: rm });
+                void saveBehavior({ trigger_run_mode: rm });
               }}
             >
               <SelectTrigger size="sm" className="h-8 w-40">
@@ -1536,7 +1568,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
               onValueChange={(v) => {
                 const mm = v as "by_task" | "all" | "none";
                 setMergeMode(mm);
-                saveBehavior({ trigger_merge_mode: mm });
+                void saveBehavior({ trigger_merge_mode: mm });
               }}
             >
               <SelectTrigger size="sm" className="h-8 w-44">
@@ -1565,21 +1597,13 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
                 onBlur={() => {
                   const n = Math.max(0, Math.floor(Number(maxParallel) || 0));
                   setMaxParallel(String(n));
-                  saveBehavior({ trigger_max_parallel: n });
+                  void saveBehavior({ trigger_max_parallel: n });
                 }}
               />
             </div>
           )}
         </div>
-        <p className="text-muted-foreground text-xs">
-          {runMode === "parallel"
-            ? "并行：每次触发立即各开一个会话并发运行，不合并；超过最大并发的触发排队等空位。"
-            : mergeMode === "by_task"
-              ? "串行·按任务合并：同 agent 一次跑一个；排队中同一任务的事件触发合并成一条会话。"
-              : mergeMode === "all"
-                ? "串行·全部合并：同 agent 一次跑一个；取队列时把当前排队的所有触发合并成一条会话。"
-                : "串行·不合并：同 agent 一次跑一个；每条触发各自一个会话。"}
-        </p>
+        <p className="text-muted-foreground text-xs">{describeTriggerPolicy(runMode, mergeMode)}</p>
       </div>
 
       {/* 新增 / 编辑触发器 */}
@@ -1592,8 +1616,9 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
 
         {/* 定时 */}
         <div className="grid gap-1.5">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={onInterval} onCheckedChange={(v) => setOnInterval(!!v)} /> 定时触发
+          <label htmlFor={`${uid}-on-interval`} className="flex items-center gap-2 text-sm">
+            <Checkbox id={`${uid}-on-interval`} checked={onInterval} onCheckedChange={(v) => setOnInterval(!!v)} />{" "}
+            定时触发
           </label>
           {onInterval && (
             <div className="grid gap-1.5">
@@ -1624,8 +1649,9 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
 
         {/* finding */}
         <div className="grid gap-1.5">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={onFinding} onCheckedChange={(v) => setOnFinding(!!v)} /> 发现 finding 时触发
+          <label htmlFor={`${uid}-on-finding`} className="flex items-center gap-2 text-sm">
+            <Checkbox id={`${uid}-on-finding`} checked={onFinding} onCheckedChange={(v) => setOnFinding(!!v)} /> 发现
+            finding 时触发
           </label>
           {onFinding && (
             <Textarea
@@ -1640,8 +1666,9 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
 
         {/* 目标达成 */}
         <div className="grid gap-1.5">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={onGoalMet} onCheckedChange={(v) => setOnGoalMet(!!v)} /> 目标达成时触发
+          <label htmlFor={`${uid}-on-goal`} className="flex items-center gap-2 text-sm">
+            <Checkbox id={`${uid}-on-goal`} checked={onGoalMet} onCheckedChange={(v) => setOnGoalMet(!!v)} />{" "}
+            目标达成时触发
           </label>
           {onGoalMet && (
             <Textarea
@@ -1656,8 +1683,9 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
 
         {/* 任务超时 */}
         <div className="grid gap-1.5">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={onTaskTimeout} onCheckedChange={(v) => setOnTaskTimeout(!!v)} /> 任务超时时触发
+          <label htmlFor={`${uid}-on-timeout`} className="flex items-center gap-2 text-sm">
+            <Checkbox id={`${uid}-on-timeout`} checked={onTaskTimeout} onCheckedChange={(v) => setOnTaskTimeout(!!v)} />{" "}
+            任务超时时触发
           </label>
           {onTaskTimeout && (
             <Textarea
@@ -1672,8 +1700,9 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
 
         {/* 工具调用 */}
         <div className="grid gap-1.5">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={onToolCall} onCheckedChange={(v) => setOnToolCall(!!v)} /> 工具调用时触发
+          <label htmlFor={`${uid}-on-tool`} className="flex items-center gap-2 text-sm">
+            <Checkbox id={`${uid}-on-tool`} checked={onToolCall} onCheckedChange={(v) => setOnToolCall(!!v)} />{" "}
+            工具调用时触发
           </label>
           {onToolCall && (
             <div className="grid gap-1.5">
@@ -1684,21 +1713,25 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
               <div className="max-h-40 overflow-y-auto rounded-md border p-2">
                 {tools.length === 0 && <span className="text-muted-foreground text-xs">（工具列表为空）</span>}
                 <div className="grid gap-1">
-                  {tools.map((tool) => (
-                    <label key={tool.key} className="flex items-start gap-2 text-xs">
-                      <Checkbox
-                        className="mt-0.5"
-                        checked={toolNames.includes(tool.key)}
-                        onCheckedChange={() => toggleTool(tool.key)}
-                      />
-                      <span className="min-w-0">
-                        <span className="font-medium">{tool.key}</span>
-                        {tool.description && (
-                          <span className="line-clamp-1 text-muted-foreground"> {tool.description}</span>
-                        )}
-                      </span>
-                    </label>
-                  ))}
+                  {tools.map((tool) => {
+                    const trToolId = `${uid}-tr-tool-${tool.key}`;
+                    return (
+                      <label htmlFor={trToolId} key={tool.key} className="flex items-start gap-2 text-xs">
+                        <Checkbox
+                          id={trToolId}
+                          className="mt-0.5"
+                          checked={toolNames.includes(tool.key)}
+                          onCheckedChange={() => toggleTool(tool.key)}
+                        />
+                        <span className="min-w-0">
+                          <span className="font-medium">{tool.key}</span>
+                          {tool.description && (
+                            <span className="line-clamp-1 text-muted-foreground"> {tool.description}</span>
+                          )}
+                        </span>
+                      </label>
+                    );
+                  })}
                 </div>
               </div>
               <Textarea
@@ -1714,8 +1747,9 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
 
         {/* 任务创建 */}
         <div className="grid gap-1.5">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={onTaskCreate} onCheckedChange={(v) => setOnTaskCreate(!!v)} /> 任务创建时触发
+          <label htmlFor={`${uid}-on-create`} className="flex items-center gap-2 text-sm">
+            <Checkbox id={`${uid}-on-create`} checked={onTaskCreate} onCheckedChange={(v) => setOnTaskCreate(!!v)} />{" "}
+            任务创建时触发
           </label>
           {onTaskCreate && (
             <Textarea

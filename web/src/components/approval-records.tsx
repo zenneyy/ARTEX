@@ -176,6 +176,45 @@ const executionLabels: Record<InterceptAudit["execution_status"], string> = {
   unknown: "执行结果未知",
 };
 
+function renderReviewBackground(input: InterceptReviewInput): React.ReactNode {
+  if (input.version >= 2) {
+    if (!input.background) {
+      return <p className="text-muted-foreground text-xs">本次审查未附带背景消息。</p>;
+    }
+    return (
+      <div className="flex min-w-0 flex-col gap-2">
+        <CodeBlock
+          label={input.background.source === "user_message" ? "背景 · 用户消息" : "背景 · Worker 意图摘要（旧版）"}
+          text={input.background.text}
+          truncated={input.background.truncated}
+        />
+        <p className="text-muted-foreground text-xs">
+          {input.background.source === "user_message"
+            ? "取自当前用户消息。"
+            : "这是旧版发送的 Worker 意图摘要；新版 Worker 审查不再发送此内容。"}
+        </p>
+      </div>
+    );
+  }
+  return (
+    <>
+      {input.turn_input ? (
+        <CodeBlock label="当前轮输入（旧版）" text={input.turn_input} truncated={input.background_truncated} />
+      ) : null}
+      {input.task ? (
+        <>
+          <CodeBlock label="任务描述（旧版）" text={input.task.description} truncated={input.task.truncated} />
+          <CodeBlock label="任务目标（旧版）" text={input.task.goal} truncated={input.task.truncated} />
+          <CodeBlock label="任务操作约束（旧版）" text={JSON.stringify(input.task.constraints, null, 2)} />
+        </>
+      ) : null}
+      {input.worker_intent ? (
+        <CodeBlock label="Worker 意图（旧版）" text={input.worker_intent} truncated={input.background_truncated} />
+      ) : null}
+    </>
+  );
+}
+
 function ModelReviewContext({ input }: { input: InterceptReviewInput }) {
   return (
     <section className="flex min-w-0 flex-col gap-4" aria-label="模型审查上下文">
@@ -190,40 +229,7 @@ function ModelReviewContext({ input }: { input: InterceptReviewInput }) {
         label="当前待审查调用"
         text={JSON.stringify({ tool_name: input.tool_name, arguments: input.arguments }, null, 2)}
       />
-      {input.version >= 2 ? (
-        input.background ? (
-          <div className="flex min-w-0 flex-col gap-2">
-            <CodeBlock
-              label={input.background.source === "user_message" ? "背景 · 用户消息" : "背景 · Worker 意图摘要（旧版）"}
-              text={input.background.text}
-              truncated={input.background.truncated}
-            />
-            <p className="text-muted-foreground text-xs">
-              {input.background.source === "user_message"
-                ? "取自当前用户消息。"
-                : "这是旧版发送的 Worker 意图摘要；新版 Worker 审查不再发送此内容。"}
-            </p>
-          </div>
-        ) : (
-          <p className="text-muted-foreground text-xs">本次审查未附带背景消息。</p>
-        )
-      ) : (
-        <>
-          {input.turn_input ? (
-            <CodeBlock label="当前轮输入（旧版）" text={input.turn_input} truncated={input.background_truncated} />
-          ) : null}
-          {input.task ? (
-            <>
-              <CodeBlock label="任务描述（旧版）" text={input.task.description} truncated={input.task.truncated} />
-              <CodeBlock label="任务目标（旧版）" text={input.task.goal} truncated={input.task.truncated} />
-              <CodeBlock label="任务操作约束（旧版）" text={JSON.stringify(input.task.constraints, null, 2)} />
-            </>
-          ) : null}
-          {input.worker_intent ? (
-            <CodeBlock label="Worker 意图（旧版）" text={input.worker_intent} truncated={input.background_truncated} />
-          ) : null}
-        </>
-      )}
+      {renderReviewBackground(input)}
       {input.working_directory ? <CodeBlock label="工作目录" text={input.working_directory} /> : null}
       {input.version >= 3 ? (
         <p className="text-muted-foreground text-xs">本次审查未发送历史调用或执行结果。</p>
@@ -746,9 +752,9 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
     [taskId, page, pageSize, filter],
   );
   const latestLoad = React.useRef(load);
-  latestLoad.current = load;
 
   React.useEffect(() => {
+    latestLoad.current = load;
     return () => {
       request.current++;
     };

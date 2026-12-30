@@ -40,11 +40,11 @@ export function BurpCard() {
   const applyDTO = React.useCallback((d: BurpSettings) => {
     setCfg(d);
     setEnabled(!!d.enabled);
-    setHost(d.host ?? "");
-    setRestUrl(d.rest_url ?? "");
-    setProxyUrl(d.proxy_url ?? "");
-    setMcpUrl(d.mcp_url ?? "");
-    setApiKey(d.api_key ?? "");
+    setHost(d.host);
+    setRestUrl(d.rest_url);
+    setProxyUrl(d.proxy_url);
+    setMcpUrl(d.mcp_url);
+    setApiKey(d.api_key);
     setAutoChain(!!d.auto_chain);
     setInsecureTls(!!d.insecure_tls);
     setCaCert("");
@@ -152,19 +152,19 @@ export function BurpCard() {
         <div className="flex flex-wrap items-center gap-6">
           <div className="flex items-center gap-2">
             <Switch id="burp-enabled" checked={enabled} onCheckedChange={setEnabled} />
-            <Label htmlFor="burp-enabled" className="cursor-pointer text-sm font-normal">
+            <Label htmlFor="burp-enabled" className="cursor-pointer font-normal text-sm">
               启用全局 Burp Pro 联动与双向作用域同步
             </Label>
           </div>
           <div className="flex items-center gap-2">
             <Switch id="burp-auto-chain" checked={autoChain} onCheckedChange={setAutoChain} />
-            <Label htmlFor="burp-auto-chain" className="cursor-pointer text-sm font-normal">
+            <Label htmlFor="burp-auto-chain" className="cursor-pointer font-normal text-sm">
               自动将 ARTEX MITM (:8788) 级联至 Burp Proxy（支持浏览器实时录制）
             </Label>
           </div>
           <div className="flex items-center gap-2">
             <Switch id="burp-insecure-tls" checked={insecureTls} onCheckedChange={setInsecureTls} />
-            <Label htmlFor="burp-insecure-tls" className="cursor-pointer text-sm font-normal">
+            <Label htmlFor="burp-insecure-tls" className="cursor-pointer font-normal text-sm">
               跳过 Burp 上游自签 TLS 校验
             </Label>
           </div>

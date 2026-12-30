@@ -28,12 +28,10 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import {
   CAPABILITY_KNOB_GROUP_LABELS,
   CAPABILITY_KNOB_MAP,
-  CAPABILITY_KNOBS_META,
   CAPABILITY_LEVEL_FINITE_MAX,
   CAPABILITY_LEVEL_UNLIMITED,
   type CapabilityKnobKey,
@@ -64,8 +62,25 @@ import { ResourceCard } from "./_components/resource-card";
 import { TLSCard } from "./_components/tls-card";
 import { UpdateCard } from "./_components/update-card";
 
+function trafficModeSummary(mode: "off" | "evidence" | "full"): string {
+  if (mode === "off") return "已关闭 · 不记录、不注入代理";
+  if (mode === "evidence") return "仅证据相关 · 未绑定证据的流量按短窗口清理";
+  return "全量保存 · 按保留策略清理";
+}
+
+function capabilityBadgeVariant(isUnlimited: boolean, level: number): "destructive" | "default" | "secondary" {
+  if (isUnlimited) return "destructive";
+  if (level >= 18) return "default";
+  return "secondary";
+}
+
+function capabilityLevelSummary(level: number, tier: string): string {
+  if (level === CAPABILITY_LEVEL_UNLIMITED) return "Lv.22 · ∞ Unlimited";
+  if (level === CAPABILITY_LEVEL_FINITE_MAX) return "Lv.21 · Finite Max";
+  return `${level} / 20 (${capabilityTierLabel(tier)})`;
+}
+
 export default function SystemSettingsPage() {
-  const [trafficCapture, setTrafficCapture] = React.useState(false);
   const [trafficMode, setTrafficMode] = React.useState<"off" | "evidence" | "full">("off");
   const [retentionCfg, setRetentionCfg] = React.useState({
     evidenceHours: 24,
@@ -162,7 +177,6 @@ export default function SystemSettingsPage() {
   const sendMode = useChatSendMode();
 
   const apply = React.useCallback((s: Settings, workersDef = 5, schema?: CapabilitySchema | null) => {
-    setTrafficCapture(!!s.traffic_capture);
     setTrafficMode(s.traffic_mode ?? (s.traffic_capture ? "full" : "off"));
     setRetentionCfg({
       evidenceHours: s.traffic_evidence_window_hours ?? 24,
@@ -509,14 +523,12 @@ export default function SystemSettingsPage() {
   const changeTrafficMode = (mode: "off" | "evidence" | "full") => {
     const prev = trafficMode;
     setTrafficMode(mode); // optimistic
-    setTrafficCapture(mode !== "off");
     setSaving(true);
     api
       .setSettings({ traffic_mode: mode })
       .then(apply)
       .catch(() => {
         setTrafficMode(prev);
-        setTrafficCapture(prev !== "off");
       })
       .finally(() => setSaving(false));
   };
@@ -754,29 +766,29 @@ export default function SystemSettingsPage() {
 
       {/* 两列网格 + 分区标题（参考内部版）：卡片按语义分组、同行等高；
           分区标题本身是 col-span-2 的网格项，因此总在新区块行首。 */}
-      <div className="grid grid-cols-1 items-stretch gap-4 md:gap-6 lg:grid-cols-2 [&_[data-slot=card]]:h-full [&_[data-slot=card-content]]:flex-1">
-        <div className="order-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">
+      <div className="grid grid-cols-1 items-stretch gap-4 md:gap-6 lg:grid-cols-2 [&_[data-slot=card-content]]:flex-1 [&_[data-slot=card]]:h-full">
+        <div className="order-1 font-semibold text-muted-foreground text-xs uppercase tracking-wider lg:col-span-2">
           版本更新
         </div>
         <div className="order-2 lg:col-span-2 [&_[data-slot=card]]:h-full">
           <UpdateCard />
         </div>
-        <div className="order-12 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">
+        <div className="order-12 font-semibold text-muted-foreground text-xs uppercase tracking-wider lg:col-span-2">
           网络与流量
         </div>
-        <div className="order-20 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">
+        <div className="order-20 font-semibold text-muted-foreground text-xs uppercase tracking-wider lg:col-span-2">
           执行与并发
         </div>
         <div className="order-21 lg:col-span-1 [&_[data-slot=card]]:h-full">
           <PeakValleyCard />
         </div>
-        <div className="order-30 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">
+        <div className="order-30 font-semibold text-muted-foreground text-xs uppercase tracking-wider lg:col-span-2">
           模型与上下文
         </div>
-        <div className="order-40 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">
+        <div className="order-40 font-semibold text-muted-foreground text-xs uppercase tracking-wider lg:col-span-2">
           功能与偏好
         </div>
-        <div className="order-50 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">
+        <div className="order-50 font-semibold text-muted-foreground text-xs uppercase tracking-wider lg:col-span-2">
           系统维护
         </div>
 
@@ -794,11 +806,7 @@ export default function SystemSettingsPage() {
           </CardHeader>
           <CardContent className="flex flex-wrap items-center justify-between gap-4">
             <Label htmlFor="traffic-mode" className="font-normal text-muted-foreground text-sm">
-              {trafficMode === "off"
-                ? "已关闭 · 不记录、不注入代理"
-                : trafficMode === "evidence"
-                  ? "仅证据相关 · 未绑定证据的流量按短窗口清理"
-                  : "全量保存 · 按保留策略清理"}
+              {trafficModeSummary(trafficMode)}
             </Label>
             <Select
               value={trafficMode}
@@ -830,9 +838,10 @@ export default function SystemSettingsPage() {
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
             <div className="grid grid-cols-2 gap-3">
-              <label className="flex flex-col gap-1 text-sm">
+              <label htmlFor="retention-evidence-hours" className="flex flex-col gap-1 text-sm">
                 <span>证据模式保留（小时）</span>
                 <Input
+                  id="retention-evidence-hours"
                   type="number"
                   min={0}
                   max={8760}
@@ -842,9 +851,10 @@ export default function SystemSettingsPage() {
                   onChange={(e) => setRetentionCfg({ ...retentionCfg, evidenceHours: Number(e.target.value) })}
                 />
               </label>
-              <label className="flex flex-col gap-1 text-sm">
+              <label htmlFor="retention-evidence-max-gb" className="flex flex-col gap-1 text-sm">
                 <span>证据模式上限（GB，0=不限）</span>
                 <Input
+                  id="retention-evidence-max-gb"
                   type="number"
                   min={0}
                   max={4096}
@@ -854,9 +864,10 @@ export default function SystemSettingsPage() {
                   onChange={(e) => setRetentionCfg({ ...retentionCfg, evidenceMaxGB: Number(e.target.value) })}
                 />
               </label>
-              <label className="flex flex-col gap-1 text-sm">
+              <label htmlFor="retention-llm-keep-days" className="flex flex-col gap-1 text-sm">
                 <span>LLM 审计保留（天，0=关）</span>
                 <Input
+                  id="retention-llm-keep-days"
                   type="number"
                   min={0}
                   max={3650}
@@ -866,9 +877,10 @@ export default function SystemSettingsPage() {
                   onChange={(e) => setRetentionCfg({ ...retentionCfg, llmKeepDays: Number(e.target.value) })}
                 />
               </label>
-              <label className="flex flex-col gap-1 text-sm">
+              <label htmlFor="retention-llm-max-rows" className="flex flex-col gap-1 text-sm">
                 <span>LLM 审计行数上限（0=不限）</span>
                 <Input
+                  id="retention-llm-max-rows"
                   type="number"
                   min={0}
                   max={10000000}
@@ -1333,15 +1345,7 @@ export default function SystemSettingsPage() {
                 闭环能力档位（1–20 / Finite Max / Unlimited ∞）、全参数覆盖与双平面防护
               </span>
               <div className="flex flex-wrap items-center gap-2">
-                <Badge
-                  variant={
-                    resolvedCapability.is_unlimited
-                      ? "destructive"
-                      : resolvedCapability.level >= 18
-                        ? "default"
-                        : "secondary"
-                  }
-                >
+                <Badge variant={capabilityBadgeVariant(resolvedCapability.is_unlimited, resolvedCapability.level)}>
                   {capabilityLevelBadgeLabel(
                     resolvedCapability.level,
                     resolvedCapability.tier,
@@ -1383,12 +1387,8 @@ export default function SystemSettingsPage() {
               <div className="flex flex-col gap-3 rounded-lg border p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
                   <Label className="font-medium">能力档位与等级（Tier 1–6）</Label>
-                  <span className="font-mono text-xs text-muted-foreground">
-                    {capabilityLevel === CAPABILITY_LEVEL_UNLIMITED
-                      ? "Lv.22 · ∞ Unlimited"
-                      : capabilityLevel === CAPABILITY_LEVEL_FINITE_MAX
-                        ? "Lv.21 · Finite Max"
-                        : `${capabilityLevel} / 20 (${capabilityTierLabel(resolvedCapability.tier)})`}
+                  <span className="font-mono text-muted-foreground text-xs">
+                    {capabilityLevelSummary(capabilityLevel, resolvedCapability.tier)}
                   </span>
                 </div>
                 <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
@@ -1422,7 +1422,7 @@ export default function SystemSettingsPage() {
                   ))}
                 </div>
                 <div className="flex items-center gap-2">
-                  <Label className="text-xs text-muted-foreground">直输级别 (1–{MAX_CAPABILITY_LEVEL})</Label>
+                  <Label className="text-muted-foreground text-xs">直输级别 (1–{MAX_CAPABILITY_LEVEL})</Label>
                   <Input
                     type="number"
                     min={1}
@@ -1451,7 +1451,7 @@ export default function SystemSettingsPage() {
                 </div>
               </div>
               <div className="flex flex-col gap-2 rounded-lg border p-3">
-                <Label className="text-sm font-medium">Stealth Mode（正交隐蔽调速 & 6 项独立参数覆盖）</Label>
+                <Label className="font-medium text-sm">Stealth Mode（正交隐蔽调速 & 6 项独立参数覆盖）</Label>
                 <Select
                   value={stealthMode}
                   disabled={!loaded || savingCapability}
@@ -1466,7 +1466,7 @@ export default function SystemSettingsPage() {
                     <SelectItem value="strict">Strict（单并发 · 0.5 RPS · 50% 抖动 · 仅低噪精准探针）</SelectItem>
                   </SelectContent>
                 </Select>
-                <p className="text-xs text-muted-foreground">
+                <p className="text-muted-foreground text-xs">
                   开启后优先走被动流量、JS/Spec 静态解析与 Burp 历史；下方 6 项调速参数可脱离档位独立覆盖。
                 </p>
                 {(() => {
@@ -1474,9 +1474,10 @@ export default function SystemSettingsPage() {
                   const sb = capSchema?.stealth_bounds;
                   return (
                     <div className="grid grid-cols-2 gap-2 pt-1 text-xs sm:grid-cols-3">
-                      <label className="flex flex-col gap-1">
+                      <label htmlFor="stealth-max-concurrent" className="flex flex-col gap-1">
                         <span className="text-muted-foreground">并发上限 (0=∞)</span>
                         <Input
+                          id="stealth-max-concurrent"
                           type="number"
                           min={sb?.max_concurrent_min ?? 0}
                           max={sb?.max_concurrent_max || undefined}
@@ -1493,9 +1494,10 @@ export default function SystemSettingsPage() {
                           }}
                         />
                       </label>
-                      <label className="flex flex-col gap-1">
+                      <label htmlFor="stealth-max-rps" className="flex flex-col gap-1">
                         <span className="text-muted-foreground">Max RPS (0=∞)</span>
                         <Input
+                          id="stealth-max-rps"
                           type="number"
                           min={sb?.max_rps_min ?? 0}
                           max={sb?.max_rps_max || undefined}
@@ -1513,9 +1515,10 @@ export default function SystemSettingsPage() {
                           }}
                         />
                       </label>
-                      <label className="flex flex-col gap-1">
+                      <label htmlFor="stealth-jitter-pct" className="flex flex-col gap-1">
                         <span className="text-muted-foreground">抖动比例 (%)</span>
                         <Input
+                          id="stealth-jitter-pct"
                           type="number"
                           min={sb?.jitter_pct_min ?? 0}
                           max={sb?.jitter_pct_max ?? 100}
@@ -1532,9 +1535,10 @@ export default function SystemSettingsPage() {
                           }}
                         />
                       </label>
-                      <label className="flex flex-col gap-1">
+                      <label htmlFor="stealth-backoff-min-ms" className="flex flex-col gap-1">
                         <span className="text-muted-foreground">最小退避 (ms)</span>
                         <Input
+                          id="stealth-backoff-min-ms"
                           type="number"
                           min={0}
                           max={sb?.backoff_min_ms_max || undefined}
@@ -1551,9 +1555,10 @@ export default function SystemSettingsPage() {
                           }}
                         />
                       </label>
-                      <label className="flex flex-col gap-1">
+                      <label htmlFor="stealth-backoff-max-ms" className="flex flex-col gap-1">
                         <span className="text-muted-foreground">最大退避 (ms)</span>
                         <Input
+                          id="stealth-backoff-max-ms"
                           type="number"
                           min={0}
                           max={sb?.backoff_max_ms_max || undefined}
@@ -1719,9 +1724,10 @@ export default function SystemSettingsPage() {
                   </Select>
                 </div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                  <label className="flex flex-col gap-1">
+                  <label htmlFor="cap-provider-max-concurrent" className="flex flex-col gap-1">
                     <span className="text-muted-foreground">单账号最大并发</span>
                     <Input
+                      id="cap-provider-max-concurrent"
                       type="number"
                       min={1}
                       max={64}
@@ -1732,9 +1738,10 @@ export default function SystemSettingsPage() {
                       }
                     />
                   </label>
-                  <label className="flex flex-col gap-1">
+                  <label htmlFor="cap-provider-min-interval" className="flex flex-col gap-1">
                     <span className="text-muted-foreground">请求最小间隔 (ms)</span>
                     <Input
+                      id="cap-provider-min-interval"
                       type="number"
                       min={0}
                       max={10000}
@@ -1748,9 +1755,10 @@ export default function SystemSettingsPage() {
                       }
                     />
                   </label>
-                  <label className="flex flex-col gap-1">
+                  <label htmlFor="cap-provider-cooldown" className="flex flex-col gap-1">
                     <span className="text-muted-foreground">限流保底冷却 (s)</span>
                     <Input
+                      id="cap-provider-cooldown"
                       type="number"
                       min={2}
                       max={600}
@@ -1761,9 +1769,10 @@ export default function SystemSettingsPage() {
                       }
                     />
                   </label>
-                  <label className="flex flex-col gap-1">
+                  <label htmlFor="cap-provider-jitter" className="flex flex-col gap-1">
                     <span className="text-muted-foreground">抖动比例 (%)</span>
                     <Input
+                      id="cap-provider-jitter"
                       type="number"
                       min={0}
                       max={100}
@@ -1777,9 +1786,10 @@ export default function SystemSettingsPage() {
                       }
                     />
                   </label>
-                  <label className="flex flex-col gap-1">
+                  <label htmlFor="cap-stall-cutoff" className="flex flex-col gap-1">
                     <span className="text-muted-foreground">无新产出收敛截止</span>
                     <Input
+                      id="cap-stall-cutoff"
                       type="number"
                       min={0}
                       max={100}
@@ -1831,9 +1841,10 @@ export default function SystemSettingsPage() {
                   </Select>
                 </div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                  <label className="flex flex-col gap-1">
+                  <label htmlFor="cap-target-aimd-rps" className="flex flex-col gap-1">
                     <span className="text-muted-foreground">AIMD 降速下限 (RPS)</span>
                     <Input
+                      id="cap-target-aimd-rps"
                       type="number"
                       min={0.1}
                       max={50}
@@ -1845,9 +1856,10 @@ export default function SystemSettingsPage() {
                       }
                     />
                   </label>
-                  <label className="flex flex-col gap-1">
+                  <label htmlFor="cap-target-pause" className="flex flex-col gap-1">
                     <span className="text-muted-foreground">自适应避让暂停 (s)</span>
                     <Input
+                      id="cap-target-pause"
                       type="number"
                       min={1}
                       max={300}
@@ -1858,9 +1870,10 @@ export default function SystemSettingsPage() {
                       }
                     />
                   </label>
-                  <label className="flex flex-col gap-1">
+                  <label htmlFor="cap-proxy-cooldown" className="flex flex-col gap-1">
                     <span className="text-muted-foreground">出口耗尽冷却 (s)</span>
                     <Input
+                      id="cap-proxy-cooldown"
                       type="number"
                       min={5}
                       max={600}
@@ -1871,9 +1884,10 @@ export default function SystemSettingsPage() {
                       }
                     />
                   </label>
-                  <label className="flex flex-col gap-1">
+                  <label htmlFor="cap-frontier-repeats" className="flex flex-col gap-1">
                     <span className="text-muted-foreground">爬虫路由模式去重上限</span>
                     <Input
+                      id="cap-frontier-repeats"
                       type="number"
                       min={1}
                       max={100}
@@ -1900,7 +1914,7 @@ export default function SystemSettingsPage() {
               <CollapsibleTrigger asChild>
                 <button
                   type="button"
-                  className="flex w-full items-center justify-between text-left text-xs font-medium"
+                  className="flex w-full items-center justify-between text-left font-medium text-xs"
                 >
                   <span>
                     展开 / 配置全部 31 项闭环、Bypass Agent、Payload Crafter、Patch Radar 与爬虫细粒度参数
@@ -1914,7 +1928,7 @@ export default function SystemSettingsPage() {
               <CollapsibleContent className="mt-3 space-y-4">
                 {(Object.keys(knobGroups) as CapabilityKnobMeta["group"][]).map((grpKey) => (
                   <div key={grpKey} className="space-y-2">
-                    <div className="text-xs font-semibold text-muted-foreground">
+                    <div className="font-semibold text-muted-foreground text-xs">
                       {CAPABILITY_KNOB_GROUP_LABELS[grpKey]}
                     </div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -2033,7 +2047,7 @@ export default function SystemSettingsPage() {
           <CardContent className="flex flex-col gap-4">
             <div className="flex items-center justify-between gap-4 rounded-lg border px-3 py-2">
               <div className="flex flex-col">
-                <span className="text-sm font-medium">启用意图预算提醒</span>
+                <span className="font-medium text-sm">启用意图预算提醒</span>
                 <span className="text-muted-foreground text-xs">关闭后不注入提醒，也不做重复调用拦截</span>
               </div>
               <Switch
@@ -2043,9 +2057,10 @@ export default function SystemSettingsPage() {
               />
             </div>
             <div className="flex flex-wrap items-end gap-3">
-              <label className="flex flex-col gap-1 text-sm">
+              <label htmlFor="intent-budget-tokens" className="flex flex-col gap-1 text-sm">
                 <span>单意图 token 预算（0=不限，或 500000–100000000）</span>
                 <Input
+                  id="intent-budget-tokens"
                   type="number"
                   min={0}
                   max={100000000}
@@ -2056,9 +2071,10 @@ export default function SystemSettingsPage() {
                   onChange={(e) => setIntentBudgetTokens(e.target.value)}
                 />
               </label>
-              <label className="flex flex-col gap-1 text-sm">
+              <label htmlFor="intent-budget-minutes" className="flex flex-col gap-1 text-sm">
                 <span>墙钟预算（分钟，0=关）</span>
                 <Input
+                  id="intent-budget-minutes"
                   type="number"
                   min={0}
                   max={240}
@@ -2068,10 +2084,10 @@ export default function SystemSettingsPage() {
                   onChange={(e) => setIntentBudgetMinutes(e.target.value)}
                 />
               </label>
-              <label className="flex flex-col gap-1 text-sm">
+              <label htmlFor="intent-budget-mode" className="flex flex-col gap-1 text-sm">
                 <span>超预算模式</span>
                 <Select value={intentBudgetMode} onValueChange={setIntentBudgetMode}>
-                  <SelectTrigger className="w-40">
+                  <SelectTrigger id="intent-budget-mode" className="w-40">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -2104,9 +2120,10 @@ export default function SystemSettingsPage() {
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
             <div className="flex flex-wrap items-end gap-3">
-              <label className="flex flex-col gap-1 text-sm">
+              <label htmlFor="task-budget-tokens" className="flex flex-col gap-1 text-sm">
                 <span>任务 token 上限（0=不限）</span>
                 <Input
+                  id="task-budget-tokens"
                   type="number"
                   min={0}
                   step={100000}
@@ -2116,9 +2133,10 @@ export default function SystemSettingsPage() {
                   onChange={(e) => setTaskBudgetTokens(e.target.value)}
                 />
               </label>
-              <label className="flex flex-col gap-1 text-sm">
+              <label htmlFor="task-budget-usd" className="flex flex-col gap-1 text-sm">
                 <span>任务 USD 上限（0=不限）</span>
                 <Input
+                  id="task-budget-usd"
                   type="number"
                   min={0}
                   step={0.01}
@@ -2128,9 +2146,10 @@ export default function SystemSettingsPage() {
                   onChange={(e) => setTaskBudgetUSD(e.target.value)}
                 />
               </label>
-              <label className="flex flex-col gap-1 text-sm">
+              <label htmlFor="task-budget-minutes" className="flex flex-col gap-1 text-sm">
                 <span>任务墙钟上限（分钟，0=不限）</span>
                 <Input
+                  id="task-budget-minutes"
                   type="number"
                   min={0}
                   max={10080}
@@ -2140,9 +2159,10 @@ export default function SystemSettingsPage() {
                   onChange={(e) => setTaskBudgetMinutes(e.target.value)}
                 />
               </label>
-              <label className="flex flex-col gap-1 text-sm">
+              <label htmlFor="task-budget-warn-pct" className="flex flex-col gap-1 text-sm">
                 <span>预警阈值（%，50–95）</span>
                 <Input
+                  id="task-budget-warn-pct"
                   type="number"
                   min={50}
                   max={95}
@@ -2711,21 +2731,27 @@ export default function SystemSettingsPage() {
                 </div>
                 {secAudit.events.length > 0 ? (
                   <div className="max-h-40 space-y-1 overflow-auto pt-1">
-                    {secAudit.events.slice(0, 20).map((ev, i) => (
-                      <div
-                        key={`${ev.ts}-${i}`}
-                        className="flex items-start gap-2 border-t pt-1 first:border-t-0 first:pt-0"
-                      >
-                        <Badge
-                          variant={ev.severity === "high" ? "destructive" : "outline"}
-                          className="h-4 shrink-0 px-1 text-[10px]"
-                        >
-                          {ev.severity}
-                        </Badge>
-                        <span className="shrink-0 font-mono text-muted-foreground">{ev.category}</span>
-                        <span className="min-w-0 break-all">{ev.detail}</span>
-                      </div>
-                    ))}
+                    {(() => {
+                      const seenSec = new Map<string, number>();
+                      return secAudit.events.slice(0, 20).map((ev) => {
+                        const base = `${ev.ts}-${ev.category}-${ev.severity}-${ev.detail}`;
+                        const seq = (seenSec.get(base) ?? 0) + 1;
+                        seenSec.set(base, seq);
+                        const evKey = seq === 1 ? base : `${base}#${seq}`;
+                        return (
+                          <div key={evKey} className="flex items-start gap-2 border-t pt-1 first:border-t-0 first:pt-0">
+                            <Badge
+                              variant={ev.severity === "high" ? "destructive" : "outline"}
+                              className="h-4 shrink-0 px-1 text-[10px]"
+                            >
+                              {ev.severity}
+                            </Badge>
+                            <span className="shrink-0 font-mono text-muted-foreground">{ev.category}</span>
+                            <span className="min-w-0 break-all">{ev.detail}</span>
+                          </div>
+                        );
+                      });
+                    })()}
                   </div>
                 ) : (
                   <p className="text-muted-foreground">暂无近期安全事件。</p>

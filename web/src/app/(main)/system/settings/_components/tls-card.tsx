@@ -110,13 +110,14 @@ export function TLSCard() {
     setAddrTouched(false);
     setHsts(r.settings.hsts);
     setFirewallAuto(r.settings.firewall_auto);
-    setSansText((r.settings.self_signed_sans || []).join("\n"));
-    setIdentifiers((r.settings.acme?.identifiers || []).join("\n"));
-    setEmail(r.settings.acme?.email || "");
-    setStaging(!!r.settings.acme?.staging);
-    setChallenge(r.settings.acme?.challenge || "http-01");
-    setHttpAddr(r.settings.acme?.http_addr || ":80");
-    setTlsAddr(r.settings.acme?.tls_addr || ":443");
+    setSansText((Array.isArray(r.settings.self_signed_sans) ? r.settings.self_signed_sans : []).join("\n"));
+    const acme = r.settings.acme;
+    setIdentifiers((Array.isArray(acme.identifiers) ? acme.identifiers : []).join("\n"));
+    setEmail(acme.email || "");
+    setStaging(!!acme.staging);
+    setChallenge(acme.challenge || "http-01");
+    setHttpAddr(acme.http_addr || ":80");
+    setTlsAddr(acme.tls_addr || ":443");
     formDirtyRef.current = false;
   }, []);
 
@@ -327,7 +328,7 @@ export function TLSCard() {
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         {loading && (
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
+          <div className="flex items-center gap-2 text-muted-foreground text-sm">
             <Loader2Icon className="size-4 animate-spin" /> 读取中…
           </div>
         )}
@@ -358,8 +359,8 @@ export function TLSCard() {
                 <div className="flex items-start gap-2">
                   <ShieldCheckIcon className="mt-0.5 size-4 shrink-0 text-emerald-600" />
                   <div className="min-w-0 flex-1">
-                    <div className="text-sm font-medium">当前为明文 HTTP（默认）</div>
-                    <div className="text-xs text-muted-foreground">
+                    <div className="font-medium text-sm">当前为明文 HTTP（默认）</div>
+                    <div className="text-muted-foreground text-xs">
                       HTTPS 需要显式启用：自签会立即生成证书并写入设置，重启服务后生效。内网/测试用自签；
                       公网域名可导入现有证书或走 Let&apos;s Encrypt。
                     </div>
@@ -444,7 +445,7 @@ export function TLSCard() {
                     </div>
                   )}
                 </div>
-                <div className="mt-2 text-xs text-muted-foreground">
+                <div className="mt-2 text-muted-foreground text-xs">
                   防火墙：
                   {info?.firewall?.available
                     ? `${info.firewall.backend}${info.firewall.active ? "（已启用）" : "（未启用）"}`
@@ -490,7 +491,7 @@ export function TLSCard() {
                   placeholder=":8787"
                   disabled={busy !== null || st.acme.running || mode === "off"}
                 />
-                <p className="text-xs text-muted-foreground">
+                <p className="text-muted-foreground text-xs">
                   {mode === "off"
                     ? "关闭 HTTPS 时沿用启动参数 -addr 的端口。"
                     : "端口改完需重启服务；保存后优先于启动参数 -addr。"}
@@ -501,8 +502,8 @@ export function TLSCard() {
             <div className="flex flex-col gap-3 rounded-md border border-border/60 p-3">
               <div className="flex items-center justify-between gap-3">
                 <div>
-                  <div className="text-sm font-medium">HSTS</div>
-                  <div className="text-xs text-muted-foreground">
+                  <div className="font-medium text-sm">HSTS</div>
+                  <div className="text-muted-foreground text-xs">
                     强制浏览器后续只用 HTTPS。自签证书建议关闭，否则证书告警无法跳过。
                   </div>
                 </div>
@@ -519,8 +520,8 @@ export function TLSCard() {
               </div>
               <div className="flex items-center justify-between gap-3">
                 <div>
-                  <div className="text-sm font-medium">ACME 期间自动放行防火墙</div>
-                  <div className="text-xs text-muted-foreground">
+                  <div className="font-medium text-sm">ACME 期间自动放行防火墙</div>
+                  <div className="text-muted-foreground text-xs">
                     仅在 80/443 原本未放行时临时添加，申请结束立即撤销；原本已放行则不动。云安全组需自行放行。
                   </div>
                 </div>
@@ -539,7 +540,7 @@ export function TLSCard() {
 
             {mode === "selfsigned" && (
               <div className="space-y-2 rounded-md border border-border/60 p-3">
-                <div className="text-sm font-medium">自签证书 SAN</div>
+                <div className="font-medium text-sm">自签证书 SAN</div>
                 <Textarea
                   value={sansText}
                   onChange={(e) => {
@@ -563,7 +564,7 @@ export function TLSCard() {
 
             {mode === "import" && (
               <div className="space-y-2 rounded-md border border-border/60 p-3">
-                <div className="text-sm font-medium">导入证书（PEM，未加密私钥）</div>
+                <div className="font-medium text-sm">导入证书（PEM，未加密私钥）</div>
                 <Textarea
                   value={certPEM}
                   onChange={(e) => setCertPEM(e.target.value)}
@@ -591,7 +592,7 @@ export function TLSCard() {
 
             {mode === "acme" && (
               <div className="space-y-3 rounded-md border border-border/60 p-3">
-                <div className="text-sm font-medium">Let's Encrypt 自动申请</div>
+                <div className="font-medium text-sm">Let's Encrypt 自动申请</div>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <Label htmlFor="tls-ids">IP / 域名（每行一个）</Label>
@@ -668,12 +669,12 @@ export function TLSCard() {
                     />
                   </div>
                 </div>
-                <p className="text-xs text-muted-foreground">
+                <p className="text-muted-foreground text-xs">
                   80/443 被 nginx/Apache 占用时 ACME
                   必然失败；要么先让出端口，要么改这里的监听地址并由前置代理转发回源。
                 </p>
                 <div className="flex items-center justify-between gap-3">
-                  <div className="text-xs text-muted-foreground">
+                  <div className="text-muted-foreground text-xs">
                     IP 证书有效期约 6 天，程序在到期前一半自动续期；同一组标识 7 天内最多 5 次，调试请用 staging。
                   </div>
                   <div className="flex items-center gap-2">
@@ -706,11 +707,11 @@ export function TLSCard() {
                     </Button>
                   )}
                   {st.acme.next_renew && !st.acme.next_renew.startsWith("0001-") && (
-                    <span className="text-xs text-muted-foreground">下次续期：{fmtDate(st.acme.next_renew)}</span>
+                    <span className="text-muted-foreground text-xs">下次续期：{fmtDate(st.acme.next_renew)}</span>
                   )}
                 </div>
                 {st.acme.last_error && (
-                  <div className="break-all text-xs text-destructive">最近一次 ACME 错误：{st.acme.last_error}</div>
+                  <div className="break-all text-destructive text-xs">最近一次 ACME 错误：{st.acme.last_error}</div>
                 )}
               </div>
             )}
@@ -734,7 +735,7 @@ export function TLSCard() {
                   重启服务以生效
                 </Button>
               )}
-              <span className="text-xs text-muted-foreground">私钥仅保存在服务器 data/tls，接口从不返回私钥内容。</span>
+              <span className="text-muted-foreground text-xs">私钥仅保存在服务器 data/tls，接口从不返回私钥内容。</span>
             </div>
           </>
         )}

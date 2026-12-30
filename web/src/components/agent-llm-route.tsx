@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { AlertTriangleIcon, RefreshCwIcon } from "lucide-react";
+import { RefreshCwIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -62,7 +62,7 @@ function availabilityBadge(p?: LLMRouteProfile) {
 }
 
 function effortBadge(p?: LLMRouteProfile) {
-  if (!p || !p.effort) return null;
+  if (!p?.effort) return null;
   return (
     <Badge variant={p.effort_source === "override" ? "default" : "secondary"} className="px-1.5 py-0 text-[10px]">
       {p.effort}
@@ -113,7 +113,7 @@ function LayerRow({ layer, effective = false }: { layer: LLMRouteLayer; effectiv
           <span className="min-w-0 max-w-[200px] truncate text-xs" title={p.name}>
             {p.name}
           </span>
-          <span className="text-muted-foreground font-mono text-[11px]">
+          <span className="font-mono text-[11px] text-muted-foreground">
             {p.format} · {p.model}
           </span>
           {availabilityBadge(p)}
@@ -122,7 +122,7 @@ function LayerRow({ layer, effective = false }: { layer: LLMRouteLayer; effectiv
       ) : (
         <span className="text-muted-foreground text-xs">{layer.reason ? layer.reason : "未命中"}</span>
       )}
-      {p && layer.reason && <span className="text-muted-foreground text-[11px]">{layer.reason}</span>}
+      {p && layer.reason && <span className="text-[11px] text-muted-foreground">{layer.reason}</span>}
     </div>
   );
 }
@@ -204,7 +204,7 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
             <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
               {route.scope === "task" ? "任务视图" : "静态视图"}
             </Badge>
-            <span className="text-muted-foreground text-[11px]">
+            <span className="text-[11px] text-muted-foreground">
               快照 {route.observed_at} · 回退状态：{label(FAILOVER_LABEL, route.failover_state) ?? "未触发"}
             </span>
           </>
@@ -262,10 +262,14 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
                 )}
               </p>
             ) : (
-              <p className="text-destructive text-[11px]">无可用配置（运行时会失败）</p>
+              <p className="text-[11px] text-destructive">无可用配置（运行时会失败）</p>
             )}
-            {route.precedence.map((l, i) => (
-              <LayerRow key={`${l.layer}-${i}`} layer={l} effective={l === effective} />
+            {route.precedence.map((l) => (
+              <LayerRow
+                key={`${l.layer}-${l.applies_to ?? ""}-${l.profile?.id ?? "none"}-${l.reason ?? ""}`}
+                layer={l}
+                effective={l === effective}
+              />
             ))}
           </section>
 
@@ -290,7 +294,7 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
                   )}
                   {(r.format || r.model) && (
                     <span
-                      className="text-muted-foreground basis-full font-mono text-[10px]"
+                      className="basis-full font-mono text-[10px] text-muted-foreground"
                       title={r.reason || undefined}
                     >
                       {[r.format, r.model].filter(Boolean).join(" · ")}
@@ -323,7 +327,7 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
                   <span className="min-w-0 max-w-[200px] truncate text-xs">
                     {c.profile?.name || `配置 #${c.profile_id}`}
                   </span>
-                  <span className="text-muted-foreground font-mono text-[11px]">
+                  <span className="font-mono text-[11px] text-muted-foreground">
                     {c.profile?.format} · {c.profile?.model}
                   </span>
                   <Badge variant={c.status === "ready" ? "secondary" : "outline"} className="px-1 py-0 text-[10px]">
@@ -333,7 +337,7 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
                   {availabilityBadge(c.profile)}
                   {effortBadge(c.profile)}
                   {c.last_error && (
-                    <span className="text-destructive/80 text-[10px]" title={c.last_error}>
+                    <span className="text-[10px] text-destructive/80" title={c.last_error}>
                       {c.last_error.slice(0, 60)}
                     </span>
                   )}
@@ -346,17 +350,17 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
             <h3 className="font-medium text-xs">
               Provider 池（{route.pool.enabled ? "已启用" : "未启用"} · 包裹 {route.pool.wraps}）
             </h3>
-            <p className="text-muted-foreground text-[11px]">
+            <p className="text-[11px] text-muted-foreground">
               {route.pool.order}；{route.pool.note}
             </p>
             <div className="grid gap-1">
               {route.pool.members.map((m) => (
                 <div key={m.profile_id} className="flex flex-wrap items-center gap-2 rounded border px-2 py-1">
                   <span className="min-w-0 max-w-[180px] truncate text-xs">{m.name}</span>
-                  <span className="text-muted-foreground font-mono text-[11px]">
+                  <span className="font-mono text-[11px] text-muted-foreground">
                     {m.format} · {m.model}
                   </span>
-                  <span className="text-muted-foreground text-[11px]">priority {m.priority}</span>
+                  <span className="text-[11px] text-muted-foreground">priority {m.priority}</span>
                   {m.active && (
                     <Badge variant="secondary" className="px-1 py-0 text-[10px]">
                       激活
@@ -395,11 +399,11 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
 
           <section className="grid gap-1">
             <h3 className="font-medium text-xs">额度转跳规则</h3>
-            <p className="text-muted-foreground text-[11px]">触发：{route.failover_policy.trigger}</p>
-            <p className="text-muted-foreground text-[11px]">不触发：{route.failover_policy.does_not_trigger}</p>
-            <p className="text-muted-foreground text-[11px]">推进：{route.failover_policy.advance_rule}</p>
-            <p className="text-muted-foreground text-[11px]">重试/降级：{route.failover_policy.same_provider_retry}</p>
-            <p className="text-muted-foreground text-[11px]">池选路：{route.failover_policy.pool_selection}</p>
+            <p className="text-[11px] text-muted-foreground">触发：{route.failover_policy.trigger}</p>
+            <p className="text-[11px] text-muted-foreground">不触发：{route.failover_policy.does_not_trigger}</p>
+            <p className="text-[11px] text-muted-foreground">推进：{route.failover_policy.advance_rule}</p>
+            <p className="text-[11px] text-muted-foreground">重试/降级：{route.failover_policy.same_provider_retry}</p>
+            <p className="text-[11px] text-muted-foreground">池选路：{route.failover_policy.pool_selection}</p>
           </section>
 
           <section className="grid gap-1.5">
@@ -408,14 +412,14 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
               <Badge variant="outline" className="px-1 py-0 text-[10px]">
                 来自记账
               </Badge>
-              <span className="text-muted-foreground text-[11px]">不代表当前游标</span>
+              <span className="text-[11px] text-muted-foreground">不代表当前游标</span>
             </div>
             {route.last_used ? (
               <div className="flex flex-wrap items-center gap-2 rounded border px-2 py-1.5">
                 <span className="max-w-[220px] truncate text-xs" title={route.last_used.profile_name}>
                   {route.last_used.profile_name || "未记录名称"}
                 </span>
-                <span className="text-muted-foreground font-mono text-[11px]">{route.last_used.model || "—"}</span>
+                <span className="font-mono text-[11px] text-muted-foreground">{route.last_used.model || "—"}</span>
                 <Badge variant="secondary" className="px-1 py-0 text-[10px]">
                   {label(WORKER_LABEL, route.last_used.worker)}
                 </Badge>
@@ -424,14 +428,14 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
                     {route.last_used.status}
                   </Badge>
                 )}
-                <span className="text-muted-foreground text-[10px]">{route.last_used.at}</span>
+                <span className="text-[10px] text-muted-foreground">{route.last_used.at}</span>
               </div>
             ) : (
               <p className="text-muted-foreground text-xs">
                 无记账记录（该任务尚未发生模型调用，或该角色不在 planner / worker / mainagent 记账泳道内）。
               </p>
             )}
-            <p className="text-muted-foreground text-[10px]">
+            <p className="text-[10px] text-muted-foreground">
               {route.history_note ||
                 "记账不含 effort：同一配置的不同思考强度共用同一个 profile_name，故 effort 无法从记账恢复。"}
             </p>
@@ -443,68 +447,79 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
               <Badge variant="outline" className="px-1 py-0 text-[10px]">
                 {route.history.scope === "task" ? "该任务" : "跨任务近似"}
               </Badge>
-              <span className="text-muted-foreground text-[11px]">{route.history.retention_note}</span>
+              <span className="text-[11px] text-muted-foreground">{route.history.retention_note}</span>
             </div>
-            {route.history.state === "error" ? (
-              <div className="rounded border border-destructive/40 p-2 text-xs text-destructive">
-                读取审计失败：{route.history.error || "未知错误"}
-              </div>
-            ) : route.history.state === "no_records" ? (
-              <div className="rounded border p-2 text-muted-foreground text-xs">
-                没有额度转跳记录；同 provider 重试、thinking 降级与池内转移不写入审计。
-              </div>
-            ) : (
-              <div className="grid gap-1">
-                {route.history.items.map((t) => (
-                  <div
-                    key={`${t.task_id}-${t.id}`}
-                    className="flex flex-wrap items-center gap-2 rounded border px-2 py-1.5"
-                  >
-                    <span className="font-mono text-[10px] text-muted-foreground">{t.created_at}</span>
-                    <Badge
-                      variant="outline"
-                      className={cn(
-                        "px-1 py-0 text-[10px]",
-                        t.mode === "exhausted" && "border-destructive/50 text-destructive",
-                        t.mode === "manual" && "border-sky-500/50 text-sky-600",
-                      )}
-                    >
-                      {label(MODE_LABEL, t.mode) ?? "未记录"}
-                    </Badge>
-                    {t.previous || t.next || t.mode ? (
-                      <span className="text-xs">
-                        {t.previous?.name || "默认"} →{" "}
-                        {t.next?.name || (t.mode === "exhausted" ? "（链耗尽）" : "（目标未记录）")}
-                      </span>
-                    ) : (
-                      <span className="text-muted-foreground text-[11px]">
-                        该记录缺少转跳元数据（旧版本或外部写入），无法还原前后配置
-                      </span>
-                    )}
-                    {t.previous?.effort && (
-                      <span className="text-muted-foreground text-[10px]">
-                        旧 effort {t.previous.effort}
-                        {t.previous.effort_source === "override" ? "（覆盖）" : ""}
-                      </span>
-                    )}
-                    {t.next?.effort && (
-                      <span className="text-muted-foreground text-[10px]">
-                        新 effort {t.next.effort}
-                        {t.next.effort_source === "override" ? "（覆盖）" : ""}
-                      </span>
-                    )}
-                    {!t.previous?.effort && !t.next?.effort && (
-                      <span className="text-muted-foreground text-[10px]">effort 未记录</span>
-                    )}
-                    {t.reason && (
-                      <span className="min-w-0 max-w-full truncate text-[10px] text-muted-foreground" title={t.reason}>
-                        {t.reason}
-                      </span>
-                    )}
+            {(() => {
+              if (route.history.state === "error") {
+                return (
+                  <div className="rounded border border-destructive/40 p-2 text-destructive text-xs">
+                    读取审计失败：{route.history.error || "未知错误"}
                   </div>
-                ))}
-              </div>
-            )}
+                );
+              }
+              if (route.history.state === "no_records") {
+                return (
+                  <div className="rounded border p-2 text-muted-foreground text-xs">
+                    没有额度转跳记录；同 provider 重试、thinking 降级与池内转移不写入审计。
+                  </div>
+                );
+              }
+              return (
+                <div className="grid gap-1">
+                  {route.history.items.map((t) => (
+                    <div
+                      key={`${t.task_id}-${t.id}`}
+                      className="flex flex-wrap items-center gap-2 rounded border px-2 py-1.5"
+                    >
+                      <span className="font-mono text-[10px] text-muted-foreground">{t.created_at}</span>
+                      <Badge
+                        variant="outline"
+                        className={cn(
+                          "px-1 py-0 text-[10px]",
+                          t.mode === "exhausted" && "border-destructive/50 text-destructive",
+                          t.mode === "manual" && "border-sky-500/50 text-sky-600",
+                        )}
+                      >
+                        {label(MODE_LABEL, t.mode) ?? "未记录"}
+                      </Badge>
+                      {t.previous || t.next || t.mode ? (
+                        <span className="text-xs">
+                          {t.previous?.name || "默认"} →{" "}
+                          {t.next?.name || (t.mode === "exhausted" ? "（链耗尽）" : "（目标未记录）")}
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-muted-foreground">
+                          该记录缺少转跳元数据（旧版本或外部写入），无法还原前后配置
+                        </span>
+                      )}
+                      {t.previous?.effort && (
+                        <span className="text-[10px] text-muted-foreground">
+                          旧 effort {t.previous.effort}
+                          {t.previous.effort_source === "override" ? "（覆盖）" : ""}
+                        </span>
+                      )}
+                      {t.next?.effort && (
+                        <span className="text-[10px] text-muted-foreground">
+                          新 effort {t.next.effort}
+                          {t.next.effort_source === "override" ? "（覆盖）" : ""}
+                        </span>
+                      )}
+                      {!t.previous?.effort && !t.next?.effort && (
+                        <span className="text-[10px] text-muted-foreground">effort 未记录</span>
+                      )}
+                      {t.reason && (
+                        <span
+                          className="min-w-0 max-w-full truncate text-[10px] text-muted-foreground"
+                          title={t.reason}
+                        >
+                          {t.reason}
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
             {route.history.has_more && (
               <Button
                 size="sm"
@@ -545,7 +560,7 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
             )}
           </section>
 
-          <p className="text-muted-foreground text-[10px]">
+          <p className="text-[10px] text-muted-foreground">
             不可观测项：池内部转移与同 provider
             重试不产生审计事件；静态可用性只表示配置完整，未验证连通性；最近一次实际使用来自记账，不代表当前游标。
           </p>

@@ -107,6 +107,22 @@ const TABS: { key: string; label: string; icon: LucideIcon }[] = [
   { key: "endpoint", label: "接口", icon: LinkIcon },
 ];
 
+function withUniqueKeys<T>(items: T[], getBaseKey: (item: T) => string): Array<{ item: T; key: string }> {
+  const counts = new Map<string, number>();
+  return items.map((item) => {
+    const base = getBaseKey(item);
+    const n = (counts.get(base) ?? 0) + 1;
+    counts.set(base, n);
+    return { item, key: n === 1 ? base : `${base}#${n}` };
+  });
+}
+
+function formatHeaderChecked(allSelected: boolean, someSelected: boolean): boolean | "indeterminate" {
+  if (allSelected) return true;
+  if (someSelected) return "indeterminate";
+  return false;
+}
+
 export default function AssetsPage() {
   const [rows, setRows] = React.useState<Asset[]>([]);
   const [total, setTotal] = React.useState(0);
@@ -398,8 +414,8 @@ export default function AssetsPage() {
                       <TableCell>
                         {c.scope?.length ? (
                           <div className="flex flex-wrap gap-1">
-                            {c.scope.map((s, i) => (
-                              <Badge key={i} variant="secondary" className="font-mono text-[11px]">
+                            {withUniqueKeys(c.scope, (s) => s.raw).map(({ item: s, key }) => (
+                              <Badge key={key} variant="secondary" className="font-mono text-[11px]">
                                 {s.raw}
                               </Badge>
                             ))}
@@ -689,11 +705,14 @@ export default function AssetsPage() {
                     {(a.auth ?? []).length === 0 ? (
                       <span className="text-muted-foreground text-xs">—</span>
                     ) : (
-                      (a.auth ?? []).map((authItem, i) => {
+                      withUniqueKeys(a.auth ?? [], (authItem) => {
+                        const item = authItem as Record<string, string>;
+                        return item.type || item.username || "认证";
+                      }).map(({ item: authItem, key }) => {
                         const item = authItem as Record<string, string>;
                         const label = item.type || item.username || "认证";
                         return (
-                          <span key={i} className="inline-flex items-center gap-1 text-[11px]">
+                          <span key={key} className="inline-flex items-center gap-1 text-[11px]">
                             <KeyRoundIcon className="size-3 text-muted-foreground" />
                             <span className="font-mono">{label}</span>
                           </span>
@@ -876,9 +895,10 @@ function AssetCard({
   const start = total === 0 ? 0 : page * size + 1;
   const end = page * size + childRows.length;
 
-  const pageIds = dataRows?.map((r) => r.id) ?? [];
+  const pageIds = Array.isArray(dataRows) ? dataRows.map((r) => r.id) : [];
   const allSelected = pageIds.length > 0 && selected != null && pageIds.every((id) => selected.has(id));
   const someSelected = selected != null && pageIds.some((id) => selected.has(id));
+  const headerChecked = formatHeaderChecked(allSelected, someSelected);
 
   return (
     <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
@@ -886,16 +906,13 @@ function AssetCard({
         <Table>
           <TableHeader className="sticky top-0 z-10 bg-card">
             <TableRow>
-              {cols.map((c, i) =>
+              {withUniqueKeys(cols, (c) => c || "__col__").map(({ item: c, key }, i) =>
                 c === "" && i === 0 && onToggleAll ? (
-                  <TableHead key={i} className="w-8 pr-0">
-                    <Checkbox
-                      checked={allSelected ? true : someSelected ? "indeterminate" : false}
-                      onCheckedChange={() => onToggleAll(pageIds)}
-                    />
+                  <TableHead key={key} className="w-8 pr-0">
+                    <Checkbox checked={headerChecked} onCheckedChange={() => onToggleAll(pageIds)} />
                   </TableHead>
                 ) : (
-                  <TableHead key={c + i}>{c}</TableHead>
+                  <TableHead key={key}>{c}</TableHead>
                 ),
               )}
             </TableRow>
@@ -968,8 +985,8 @@ function Chips({ items, mono }: { items: string[]; mono?: boolean }) {
   if (clean.length === 0) return <span className="text-muted-foreground text-xs">—</span>;
   return (
     <div className="flex flex-wrap gap-1">
-      {clean.map((s, i) => (
-        <Badge key={i} variant="outline" className={cn("text-[10px]", mono && "font-mono")}>
+      {withUniqueKeys(clean, (s) => s).map(({ item: s, key }) => (
+        <Badge key={key} variant="outline" className={cn("text-[10px]", mono && "font-mono")}>
           {s}
         </Badge>
       ))}

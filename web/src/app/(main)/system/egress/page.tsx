@@ -173,7 +173,7 @@ export default function EgressPage() {
             <CardTitle className="flex items-center gap-2">
               <CableIcon className="size-5" /> SSH 跳板
             </CardTitle>
-            <p className="mt-1 text-sm text-muted-foreground">
+            <p className="mt-1 text-muted-foreground text-sm">
               用已授权主机做 SOCKS5 出口：启动后把 <code>socks5://127.0.0.1:port</code> 加进代理池即可。
               私钥/密码加密存保险库，接口只返回 credential_id。
             </p>
@@ -203,7 +203,7 @@ export default function EgressPage() {
             <TableBody>
               {rows.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={7} className="py-10 text-center text-sm text-muted-foreground">
+                  <TableCell colSpan={7} className="py-10 text-center text-muted-foreground text-sm">
                     {loading ? "加载中…" : "还没有跳板。点右上角「登记跳板」，填 host/port/user 和私钥或密码。"}
                   </TableCell>
                 </TableRow>

@@ -156,7 +156,9 @@ export default function LLMRecordsPage() {
         setRecEnabled(!!s.llm_record);
         if (s.llm_record_body_mode) setRecBodyMode(s.llm_record_body_mode);
       })
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
     return () => {
       alive = false;
     };
@@ -195,8 +197,13 @@ export default function LLMRecordsPage() {
 
   // Reset page on filter change（依赖必须列全——漏了会让改筛选后停在旧页码，
   // 列表看似为空，曾被写成空依赖数组只执行一次）。
+  const prevFilterRef = React.useRef({ model, sessionQ, pickedTask });
   React.useEffect(() => {
-    setPage(0);
+    const prev = prevFilterRef.current;
+    if (prev.model !== model || prev.sessionQ !== sessionQ || prev.pickedTask !== pickedTask) {
+      prevFilterRef.current = { model, sessionQ, pickedTask };
+      setPage(0);
+    }
   }, [model, sessionQ, pickedTask]);
 
   // Load list.
@@ -425,19 +432,21 @@ export default function LLMRecordsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {loading && records.length === 0 ? (
+                {loading && records.length === 0 && (
                   <TableRow>
                     <TableCell colSpan={8} className="py-12 text-center">
                       <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
                     </TableCell>
                   </TableRow>
-                ) : records.length === 0 ? (
+                )}
+                {!loading && records.length === 0 && (
                   <TableRow>
                     <TableCell colSpan={8} className="py-12 text-center text-muted-foreground text-sm">
                       暂无 LLM 调用记录
                     </TableCell>
                   </TableRow>
-                ) : (
+                )}
+                {records.length > 0 &&
                   records.map((rec) => (
                     <TableRow
                       key={rec.id}
@@ -481,8 +490,7 @@ export default function LLMRecordsPage() {
                         )}
                       </TableCell>
                     </TableRow>
-                  ))
-                )}
+                  ))}
               </TableBody>
             </Table>
           </div>

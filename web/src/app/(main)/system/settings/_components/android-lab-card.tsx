@@ -44,8 +44,27 @@ const DEFAULT_CFG: AndroidLabConfig = {
   auto_setup_frida: true,
 };
 
+function deviceKindLabel(dev: DiscoveredAndroidDevice): string {
+  if (dev.is_emulator) return "AVD";
+  return dev.transport === "tcp" ? "Wi-Fi 真机" : "USB 真机";
+}
+
+function pickedDeviceMode(picked: DiscoveredAndroidDevice): AndroidLabConfig["device_mode"] {
+  if (picked.is_emulator) return "avd";
+  return picked.transport === "tcp" ? "physical_wifi" : "physical_usb";
+}
+
+function deriveDeviceKind(
+  mode: AndroidLabConfig["device_mode"],
+  fallback: AndroidLabConfig["device_kind"],
+): AndroidLabConfig["device_kind"] {
+  if (mode === "avd") return "avd";
+  if (mode === "physical_usb" || mode === "physical_wifi") return "physical";
+  return fallback;
+}
+
 function formatDeviceOption(dev: DiscoveredAndroidDevice): string {
-  const kindLabel = dev.is_emulator ? "AVD" : dev.transport === "tcp" ? "Wi-Fi 真机" : "USB 真机";
+  const kindLabel = deviceKindLabel(dev);
   const model = dev.model ? ` · ${dev.model}` : "";
   const apiVer = dev.android_release ? ` (Android ${dev.android_release})` : "";
   const rootTag = dev.root_ok ? " · Root" : "";
@@ -257,7 +276,7 @@ export function AndroidLabCard() {
     if (!picked) return;
     patchCfg((prev) => ({
       ...prev,
-      device_mode: picked.is_emulator ? "avd" : picked.transport === "tcp" ? "physical_wifi" : "physical_usb",
+      device_mode: pickedDeviceMode(picked),
       device_kind: picked.is_emulator ? "avd" : "physical",
       adb_socket: picked.adb_socket || "",
       serial: picked.serial,
@@ -330,12 +349,7 @@ export function AndroidLabCard() {
                     ...p,
                     device_mode: mode,
                     adb_socket: mode === "physical_wifi" ? "" : p.adb_socket || "tcp:host.docker.internal:5037",
-                    device_kind:
-                      mode === "avd"
-                        ? "avd"
-                        : mode === "physical_usb" || mode === "physical_wifi"
-                          ? "physical"
-                          : p.device_kind,
+                    device_kind: deriveDeviceKind(mode, p.device_kind),
                     serial: nextSerial,
                     frida_addr: "",
                   };
@@ -567,7 +581,7 @@ export function AndroidLabCard() {
               checked={cfg.allow_device_install}
               onCheckedChange={(v) => setCfg((p) => ({ ...p, allow_device_install: v }))}
             />
-            <Label htmlFor="android-allow-install" className="text-xs font-normal">
+            <Label htmlFor="android-allow-install" className="font-normal text-xs">
               允许自动向设备安装任务 APK
             </Label>
           </div>
@@ -577,7 +591,7 @@ export function AndroidLabCard() {
               checked={cfg.auto_setup_frida}
               onCheckedChange={(v) => setCfg((p) => ({ ...p, auto_setup_frida: v }))}
             />
-            <Label htmlFor="android-auto-frida" className="text-xs font-normal">
+            <Label htmlFor="android-auto-frida" className="font-normal text-xs">
               同步时自动检测并拉起 Root 设备 frida-server
             </Label>
           </div>
@@ -588,7 +602,7 @@ export function AndroidLabCard() {
               checked={!isPhysicalTarget && cfg.auto_reset_snapshot}
               onCheckedChange={(v) => setCfg((p) => ({ ...p, auto_reset_snapshot: v }))}
             />
-            <Label htmlFor="android-auto-snapshot" className="text-xs font-normal">
+            <Label htmlFor="android-auto-snapshot" className="font-normal text-xs">
               破坏性测试前自动回滚 AVD 快照
             </Label>
           </div>

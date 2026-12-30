@@ -40,7 +40,7 @@ export function ChainMap({ pc }: { pc: PromptChainController }) {
   );
 
   const onKeyDown = React.useCallback(
-    (e: React.KeyboardEvent<HTMLDivElement>) => {
+    (e: React.KeyboardEvent<HTMLFieldSetElement>) => {
       if (!g) return;
       const cur = (e.target as HTMLElement).closest<HTMLElement>("[data-id]");
       const id = cur?.dataset.id;
@@ -85,156 +85,170 @@ export function ChainMap({ pc }: { pc: PromptChainController }) {
   const related = new Set(selTop ? pc.related(selTop).map((r) => r.id) : []);
   const hotEdge = (e: { from: string; to: string; members: string[] }) =>
     !!selTop && (e.from === selTop || e.to === selTop || e.members.includes(selTop));
-  const path = (pts: [number, number][]) => "M" + pts.map((p) => p.join(",")).join(" L");
+  const path = (pts: [number, number][]) => `M${pts.map((p) => p.join(",")).join(" L")}`;
+
+  let content: React.ReactNode;
+  if (!g) {
+    content = <div className="h-64" aria-hidden="true" />;
+  } else if (g.mode === "one") {
+    content = <p className="p-3 text-muted-foreground text-sm">舞台太窄（小于 520px），关系图不提供，请使用清单。</p>;
+  } else {
+    content = (
+      <fieldset
+        aria-label="装配关系图"
+        className="relative min-w-0"
+        style={{ height: g.h, width: g.w }}
+        onKeyDown={onKeyDown}
+      >
+        <svg
+          className="pointer-events-none absolute inset-0"
+          width={g.w}
+          height={g.h}
+          viewBox={`0 0 ${g.w} ${g.h}`}
+          aria-hidden="true"
+        >
+          {g.ticks.map((t) => (
+            <path
+              key={`t-${t.x}-${t.y1}-${t.y2}`}
+              d={`M${t.x},${t.y1} L${t.x},${t.y2}`}
+              className="fill-none stroke-muted-foreground"
+              strokeWidth={1.5}
+            />
+          ))}
+          {g.edges.map((e) => {
+            const hot = hotEdge(e);
+            const px = e.pts[e.pts.length - 2][0];
+            const [tx, ty] = e.pts[e.pts.length - 1];
+            const d = tx > px ? 1 : -1;
+            const line = [...e.pts.slice(0, -1), [tx - 6 * d, ty]] as [number, number][];
+            return (
+              <g key={`e-${e.from}-${e.to}-${e.pts.map((p) => p.join(",")).join("_")}`}>
+                <path
+                  d={path(line)}
+                  className={cn("fill-none", hot ? "stroke-foreground" : "stroke-muted-foreground")}
+                  strokeWidth={hot ? 2 : 1.5}
+                />
+                <path
+                  d={`M${tx},${ty} L${tx - 8 * d},${ty - 4} L${tx - 8 * d},${ty + 4}Z`}
+                  className={cn(hot ? "fill-foreground" : "fill-muted-foreground")}
+                />
+              </g>
+            );
+          })}
+        </svg>
+        {g.boxes.map((b) => (
+          <div
+            key={b.id}
+            className="pointer-events-none absolute rounded-[10px] border"
+            style={{ left: b.x, top: b.y, width: b.w, height: b.h }}
+          >
+            <span className="absolute top-1 left-2 text-muted-foreground text-xs">{b.label}</span>
+          </div>
+        ))}
+        {g.caps.map((c) => (
+          <span
+            key={c.text}
+            className="absolute whitespace-nowrap text-muted-foreground text-xs"
+            style={{ left: c.x, top: c.y }}
+          >
+            {c.text}
+          </span>
+        ))}
+        {g.boundary && (
+          <div
+            className="pointer-events-none absolute flex h-4 items-center gap-2 text-muted-foreground text-xs"
+            style={{ left: g.boundary.x, top: g.boundary.y, width: g.boundary.w }}
+          >
+            <span className="h-px flex-1 bg-border" />
+            <span className="whitespace-nowrap">以下由代码固定</span>
+            <span className="h-px flex-1 bg-border" />
+          </div>
+        )}
+        {model.items.map((it) => {
+          const n = g.nodes.find((x) => x.id === it.id);
+          if (!n) return null;
+          const side = n.col === "left" || n.col === "right";
+          const selected = selTop === n.id;
+          const rel = related.has(n.id);
+          // focusId 可能指向清单成员（如 MCP 告警点「查看」得到的 mcp:2），它不在
+          // 关系图节点里；此时若不回退，整张图没有一个 tabIndex=0，Tab 直接跳过。
+          const fallbackFocus = model.items[0] ? model.items[0].id : g.nodes[0]?.id;
+          const focusTarget = pc.focusId && g.nodes.some((x) => x.id === pc.focusId) ? pc.focusId : fallbackFocus;
+          const focusable = focusTarget === n.id;
+          let borderWidth = "border";
+          if (n.id === "model") {
+            borderWidth = "border-[3px]";
+          } else if (selected) {
+            borderWidth = "border-2";
+          }
+          let borderStyle = "";
+          if (n.id === "model") {
+            borderStyle = "border-double";
+          } else if (n.col === "out") {
+            borderStyle = "border-dashed";
+          }
+          const borderTone = selected || rel ? "border-foreground" : "border-[var(--cn-border)]";
+          return (
+            <button
+              key={n.id}
+              type="button"
+              data-id={n.id}
+              data-chain-item
+              data-selected={selected}
+              aria-current={selected ? "true" : undefined}
+              tabIndex={focusable ? 0 : -1}
+              onClick={() => void pc.select(n.id)}
+              onFocus={() => pc.setFocusId(n.id)}
+              style={{ left: n.x, top: n.y, width: n.w, height: n.h }}
+              className={cn(
+                "group absolute grid grid-cols-[minmax(0,1fr)_auto] content-center gap-x-2 rounded-md bg-card px-2 py-0.5 text-left outline-none",
+                "focus-visible:ring-2 focus-visible:ring-foreground focus-visible:ring-offset-2",
+                borderWidth,
+                borderStyle,
+                borderTone,
+                selected ? "bg-accent" : "hover:bg-accent/60",
+                n.col === "out" && !selected && "bg-transparent",
+              )}
+            >
+              <span
+                className={cn(
+                  "min-w-0 truncate text-sm leading-[18px]",
+                  side && "col-span-2",
+                  selected && "font-medium",
+                )}
+              >
+                {it.order != null && (
+                  <span className="mr-1.5 font-mono text-muted-foreground text-xs group-hover:text-foreground">
+                    {it.order}
+                  </span>
+                )}
+                {it.title}
+              </span>
+              {!side && (
+                <span className="text-right font-mono text-xs tabular-nums leading-[18px]">
+                  {it.chars != null ? fmt(it.chars) : ""}
+                </span>
+              )}
+              <span className="min-w-0 truncate text-muted-foreground text-xs leading-4 group-hover:text-foreground group-data-[selected=true]:text-foreground">
+                {it.note}
+              </span>
+              <StatusWord
+                state={it.state}
+                word={it.stateWord}
+                highlightOnHover
+                className="justify-self-end leading-4"
+              />
+            </button>
+          );
+        })}
+      </fieldset>
+    );
+  }
 
   return (
     <div className="chain-map" ref={wrapRef}>
       <style>{MAP_CSS}</style>
-      {!g ? (
-        <div className="h-64" aria-hidden="true" />
-      ) : g.mode === "one" ? (
-        <p className="p-3 text-muted-foreground text-sm">舞台太窄（小于 520px），关系图不提供，请使用清单。</p>
-      ) : (
-        <div
-          role="group"
-          aria-label="装配关系图"
-          className="relative"
-          style={{ height: g.h, width: g.w }}
-          onKeyDown={onKeyDown}
-        >
-          <svg
-            className="pointer-events-none absolute inset-0"
-            width={g.w}
-            height={g.h}
-            viewBox={`0 0 ${g.w} ${g.h}`}
-            aria-hidden="true"
-          >
-            {g.ticks.map((t, i) => (
-              <path
-                key={`t${i}`}
-                d={`M${t.x},${t.y1} L${t.x},${t.y2}`}
-                className="fill-none stroke-muted-foreground"
-                strokeWidth={1.5}
-              />
-            ))}
-            {g.edges.map((e, i) => {
-              const hot = hotEdge(e);
-              const px = e.pts[e.pts.length - 2][0];
-              const [tx, ty] = e.pts[e.pts.length - 1];
-              const d = tx > px ? 1 : -1;
-              const line = [...e.pts.slice(0, -1), [tx - 6 * d, ty]] as [number, number][];
-              return (
-                <g key={`e${i}`}>
-                  <path
-                    d={path(line)}
-                    className={cn("fill-none", hot ? "stroke-foreground" : "stroke-muted-foreground")}
-                    strokeWidth={hot ? 2 : 1.5}
-                  />
-                  <path
-                    d={`M${tx},${ty} L${tx - 8 * d},${ty - 4} L${tx - 8 * d},${ty + 4}Z`}
-                    className={cn(hot ? "fill-foreground" : "fill-muted-foreground")}
-                  />
-                </g>
-              );
-            })}
-          </svg>
-          {g.boxes.map((b) => (
-            <div
-              key={b.id}
-              className="pointer-events-none absolute rounded-[10px] border"
-              style={{ left: b.x, top: b.y, width: b.w, height: b.h }}
-            >
-              <span className="absolute top-1 left-2 text-muted-foreground text-xs">{b.label}</span>
-            </div>
-          ))}
-          {g.caps.map((c) => (
-            <span
-              key={c.text}
-              className="absolute whitespace-nowrap text-muted-foreground text-xs"
-              style={{ left: c.x, top: c.y }}
-            >
-              {c.text}
-            </span>
-          ))}
-          {g.boundary && (
-            <div
-              className="pointer-events-none absolute flex h-4 items-center gap-2 text-muted-foreground text-xs"
-              style={{ left: g.boundary.x, top: g.boundary.y, width: g.boundary.w }}
-            >
-              <span className="h-px flex-1 bg-border" />
-              <span className="whitespace-nowrap">以下由代码固定</span>
-              <span className="h-px flex-1 bg-border" />
-            </div>
-          )}
-          {model.items.map((it) => {
-            const n = g.nodes.find((x) => x.id === it.id);
-            if (!n) return null;
-            const side = n.col === "left" || n.col === "right";
-            const selected = selTop === n.id;
-            const rel = related.has(n.id);
-            // focusId 可能指向清单成员（如 MCP 告警点「查看」得到的 mcp:2），它不在
-            // 关系图节点里；此时若不回退，整张图没有一个 tabIndex=0，Tab 直接跳过。
-            const focusTarget =
-              pc.focusId && g.nodes.some((x) => x.id === pc.focusId) ? pc.focusId : (model.items[0]?.id ?? g.nodes[0]?.id);
-            const focusable = focusTarget === n.id;
-            const borderWidth = n.id === "model" ? "border-[3px]" : selected ? "border-2" : "border";
-            const borderStyle = n.id === "model" ? "border-double" : n.col === "out" ? "border-dashed" : "";
-            const borderTone = selected || rel ? "border-foreground" : "border-[var(--cn-border)]";
-            return (
-              <button
-                key={n.id}
-                type="button"
-                data-id={n.id}
-                data-chain-item
-                data-selected={selected}
-                aria-current={selected ? "true" : undefined}
-                tabIndex={focusable ? 0 : -1}
-                onClick={() => pc.select(n.id)}
-                onFocus={() => pc.setFocusId(n.id)}
-                style={{ left: n.x, top: n.y, width: n.w, height: n.h }}
-                className={cn(
-                  "group absolute grid grid-cols-[minmax(0,1fr)_auto] content-center gap-x-2 rounded-md bg-card px-2 py-0.5 text-left outline-none",
-                  "focus-visible:ring-2 focus-visible:ring-foreground focus-visible:ring-offset-2",
-                  borderWidth,
-                  borderStyle,
-                  borderTone,
-                  selected ? "bg-accent" : "hover:bg-accent/60",
-                  n.col === "out" && !selected && "bg-transparent",
-                )}
-              >
-                <span
-                  className={cn(
-                    "min-w-0 truncate text-sm leading-[18px]",
-                    side && "col-span-2",
-                    selected && "font-medium",
-                  )}
-                >
-                  {it.order != null && (
-                    <span className="mr-1.5 font-mono text-muted-foreground text-xs group-hover:text-foreground">
-                      {it.order}
-                    </span>
-                  )}
-                  {it.title}
-                </span>
-                {!side && (
-                  <span className="text-right font-mono text-xs leading-[18px] tabular-nums">
-                    {it.chars != null ? fmt(it.chars) : ""}
-                  </span>
-                )}
-                <span className="min-w-0 truncate text-muted-foreground text-xs leading-4 group-hover:text-foreground group-data-[selected=true]:text-foreground">
-                  {it.note}
-                </span>
-                <StatusWord
-                  state={it.state}
-                  word={it.stateWord}
-                  highlightOnHover
-                  className="justify-self-end leading-4"
-                />
-              </button>
-            );
-          })}
-        </div>
-      )}
+      {content}
     </div>
   );
 }

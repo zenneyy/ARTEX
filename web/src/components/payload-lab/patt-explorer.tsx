@@ -167,7 +167,7 @@ export function PATTExplorerCard() {
           </div>
         </div>
         {status?.last_error && (
-          <p className="mt-2 rounded bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+          <p className="mt-2 rounded bg-destructive/10 px-2.5 py-1.5 text-destructive text-xs">
             最近同步错误：{status.last_error}
           </p>
         )}
@@ -175,7 +175,7 @@ export function PATTExplorerCard() {
 
       <CardContent className="space-y-4">
         {!status?.available ? (
-          <div className="rounded-md border border-dashed p-4 text-xs text-muted-foreground">
+          <div className="rounded-md border border-dashed p-4 text-muted-foreground text-xs">
             尚未在 <span className="font-mono">{status?.dir || "PayloadsAllTheThings 数据目录"}</span> 检测到
             PayloadsAllTheThings 语料库。无需提前手动克隆——点击右上角「同步 / 连接」即可自动拉取最新语料库与 Intruder
             字典。
@@ -184,7 +184,7 @@ export function PATTExplorerCard() {
           <>
             <form onSubmit={runSearch} className="flex flex-wrap items-center gap-2">
               <div className="relative min-w-[240px] flex-1">
-                <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
+                <Search className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-muted-foreground" />
                 <Input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
@@ -230,15 +230,16 @@ export function PATTExplorerCard() {
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               <div className="max-h-[420px] space-y-2 overflow-y-auto pr-1">
                 {hits.length === 0 ? (
-                  <div className="rounded border border-dashed p-6 text-center text-xs text-muted-foreground">
+                  <div className="rounded border border-dashed p-6 text-center text-muted-foreground text-xs">
                     无匹配条目，尝试清空分类过滤或换一组关键词。
                   </div>
                 ) : (
                   hits.map((h, i) => (
-                    <div
+                    <button
+                      type="button"
                       key={`${h.rel_path}-${h.section || i}`}
-                      className="cursor-pointer rounded-md border p-2.5 text-xs transition hover:bg-muted/50"
-                      onClick={() => openFile(h.rel_path, 1)}
+                      className="w-full cursor-pointer rounded-md border p-2.5 text-left text-xs transition hover:bg-muted/50"
+                      onClick={() => void openFile(h.rel_path, 1)}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-1.5">
                         <span className="font-medium text-foreground">{h.category}</span>
@@ -260,14 +261,14 @@ export function PATTExplorerCard() {
                           {h.snippet}
                         </pre>
                       )}
-                    </div>
+                    </button>
                   ))
                 )}
               </div>
 
               <div className="flex max-h-[420px] flex-col rounded-md border bg-muted/20">
                 {!preview ? (
-                  <div className="flex flex-1 items-center justify-center p-6 text-xs text-muted-foreground">
+                  <div className="flex flex-1 items-center justify-center p-6 text-muted-foreground text-xs">
                     点击左侧任意章节或字典查看原文与容器只读绝对路径（供 ffuf / Burp Intruder 复用）。
                   </div>
                 ) : (
@@ -275,7 +276,7 @@ export function PATTExplorerCard() {
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs">
                       <div className="flex min-w-0 items-center gap-1.5">
                         <FileText className="h-3.5 w-3.5 shrink-0" />
-                        <span className="truncate font-mono font-medium">{preview.rel_path}</span>
+                        <span className="truncate font-medium font-mono">{preview.rel_path}</span>
                         <span className="shrink-0 text-muted-foreground">
                           ({preview.start_line}..{Math.min(preview.total_lines, preview.start_line + preview.lines - 1)}{" "}
                           / {preview.total_lines})

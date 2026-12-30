@@ -32,7 +32,8 @@ const FALLBACK_BUGCROWD_PRIORITY_MAP: Record<string, string> = {
 function bugcrowdPriorityFromSeverity(sev?: string, severityMap?: Record<string, Record<string, string>>): string {
   const k = (sev ?? "").trim().toLowerCase();
   const mapKey = k === "info" ? "none" : k;
-  const fromApi = severityMap?.bugcrowd?.[mapKey] ?? severityMap?.bugcrowd?.[k];
+  const bcMap = severityMap?.bugcrowd as Record<string, string> | undefined;
+  const fromApi = bcMap?.[mapKey] ?? bcMap?.[k];
   if (fromApi) return fromApi;
   return FALLBACK_BUGCROWD_PRIORITY_MAP[k] ?? "P5 — Informational";
 }
@@ -45,7 +46,8 @@ function formatSeverityDisplay(
   if (platformKey === "bugcrowd") {
     return bugcrowdPriorityFromSeverity(finding.severity, severityMap);
   }
-  const sevKey = (finding.severity ?? "").trim().toLowerCase();
+  const rawSev: string | undefined = finding.severity;
+  const sevKey = (rawSev ?? "").trim().toLowerCase();
   const apiKey = sevKey === "info" ? "none" : sevKey;
   const mapped = severityMap?.[platformKey]?.[apiKey] ?? severityMap?.[platformKey]?.[sevKey];
   const baseLabel = mapped || finding.severity.toUpperCase();
@@ -129,7 +131,8 @@ export function FindingPlatformPanel({
     };
   }, []);
 
-  const title = (finding.name || finding.vulnclass || "").trim();
+  const rawTitle = finding.name ? finding.name : finding.vulnclass;
+  const title = (rawTitle ?? "").trim();
   const platformKey = (programProfile?.platform ?? "").trim().toLowerCase();
   const platformName =
     taxonomyMeta?.platform_labels?.[platformKey] ??
@@ -181,7 +184,11 @@ export function FindingPlatformPanel({
           <div className="rounded-md border bg-muted/20 px-3 py-1">
             <CopyFieldRow label="Title / 漏洞标题" value={title} />
             <CopyFieldRow label="Platform / 目标平台" value={platformName} />
-            <CopyFieldRow label="Taxonomy / VRT 分类" value={finding.taxonomy_entry || finding.vulnclass} mono />
+            <CopyFieldRow
+              label="Taxonomy / VRT 分类"
+              value={finding.taxonomy_entry ? finding.taxonomy_entry : finding.vulnclass}
+              mono
+            />
             <CopyFieldRow label="Vulnerable Part / 受影响部件" value={finding.vulnerable_part} mono />
             <CopyFieldRow label="CWE Identifier" value={finding.cwe_id} mono />
             <CopyFieldRow
@@ -208,7 +215,7 @@ export function FindingPlatformPanel({
             <CopyFieldRow label="Metric Rationale / 定级依据" value={finding.triage_reason} />
             <CopyFieldRow
               label="Audit / Triage Status"
-              value={finding.audit_verdict || finding.status}
+              value={finding.audit_verdict ? finding.audit_verdict : finding.status}
               badge={<StatusBadge domain="finding" value={finding.status} dot />}
             />
           </div>

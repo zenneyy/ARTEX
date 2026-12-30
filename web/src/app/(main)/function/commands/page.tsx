@@ -220,19 +220,21 @@ export default function CommandsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {loading && commands.length === 0 ? (
+                {loading && commands.length === 0 && (
                   <TableRow>
                     <TableCell colSpan={6} className="py-12 text-center">
                       <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
                     </TableCell>
                   </TableRow>
-                ) : commands.length === 0 ? (
+                )}
+                {!loading && commands.length === 0 && (
                   <TableRow>
                     <TableCell colSpan={6} className="py-12 text-center text-muted-foreground text-sm">
                       暂无工具执行记录
                     </TableCell>
                   </TableRow>
-                ) : (
+                )}
+                {commands.length > 0 &&
                   commands.map((cmd) => (
                     <TableRow
                       key={cmd.id}
@@ -259,7 +261,7 @@ export default function CommandsPage() {
                         <code className="block truncate font-mono text-xs">
                           {truncate(toolInput(cmd.command), CMD_MAX_LEN)}
                         </code>
-                        <span className="mt-0.5 block truncate text-muted-foreground text-[10px] md:hidden">
+                        <span className="mt-0.5 block truncate text-[10px] text-muted-foreground md:hidden">
                           {cmd.tool || "-"} · {cmd.worker || "-"}
                         </span>
                       </TableCell>
@@ -275,8 +277,7 @@ export default function CommandsPage() {
                         )}
                       </TableCell>
                     </TableRow>
-                  ))
-                )}
+                  ))}
               </TableBody>
             </Table>
           </div>
@@ -306,13 +307,15 @@ export default function CommandsPage() {
             </DialogDescription>
           </DialogHeader>
 
-          {statsLoading && stats.length === 0 ? (
+          {statsLoading && stats.length === 0 && (
             <div className="py-10 text-center">
               <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
             </div>
-          ) : stats.length === 0 ? (
+          )}
+          {!statsLoading && stats.length === 0 && (
             <div className="py-10 text-center text-muted-foreground text-sm">暂无统计数据</div>
-          ) : (
+          )}
+          {stats.length > 0 && (
             <div className="-mr-2 max-h-[55vh] space-y-1 overflow-auto pr-2">
               {stats.map((s) => (
                 <div key={s.tool} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 rounded-md p-2">

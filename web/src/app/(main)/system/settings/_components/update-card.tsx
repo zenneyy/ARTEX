@@ -387,14 +387,11 @@ export function UpdateCard() {
   const phase = progress?.phase;
   const showProgress = busy || restarting;
   // 失败可能来自本次会话的 SSE（progress），也可能来自刷新后的 check（info.update）。
-  const failedProgress =
-    !busy && !restarting
-      ? progress?.phase === "failed"
-        ? progress
-        : info?.update?.phase === "failed"
-          ? info.update
-          : null
-      : null;
+  let failedProgress: UpdateProgress | null = null;
+  if (!busy && !restarting) {
+    if (progress?.phase === "failed") failedProgress = progress;
+    else if (info?.update?.phase === "failed") failedProgress = info.update;
+  }
   // 只有下载阶段拿得到真实百分比（按 Content-Length 算）。校验/解压/等待重启都是
   // 时长不可知的阶段，进度条填满并加个脉冲动画表示"在忙但说不准还要多久"。
   const downloading = !restarting && phase === "downloading";

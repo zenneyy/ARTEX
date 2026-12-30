@@ -1,9 +1,9 @@
 // finding-navigation 纯函数测试（issue #115）：任务内发现/复测进入漏洞详情后，
 // 返回按钮必须回到任务对应 tab，而不是全局发现列表。
-import { strict as assert } from "node:assert";
-import test from "node:test";
 
 import { findingBackTarget, findingDetailHref } from "./finding-navigation.ts";
+import { strict as assert } from "node:assert";
+import test from "node:test";
 
 test("全局发现列表入口不带任务上下文", () => {
   assert.equal(findingDetailHref("42"), "/function/findings/detail?id=42");

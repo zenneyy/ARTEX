@@ -115,8 +115,8 @@ export default function HelpPage() {
             任务详情 →「规划纠偏」：调优先级、暂停/恢复待领意图、纠偏/终止运行中意图；规划者仍是唯一意图写者。
           </Faq>
           <Faq q="LLM 额度卡片查不到数字">
-            额度页签按预设与 base_url 自动识别模板（DeepSeek/OpenRouter/智谱/New API 等），也可手选；
-            需要 OAuth/中转站令牌的模板在「额度设置」里粘贴，令牌只存保险库。查询失败不影响模型调用。
+            额度页签按预设与 base_url 自动识别模板（DeepSeek/OpenRouter/智谱/New API 等），也可手选； 需要
+            OAuth/中转站令牌的模板在「额度设置」里粘贴，令牌只存保险库。查询失败不影响模型调用。
           </Faq>
         </CardContent>
       </Card>
@@ -132,7 +132,9 @@ function Faq({ q, children }: { q: string; children: React.ReactNode }) {
   return (
     <div className="rounded-md border p-3">
       <div className="mb-1 font-medium">
-        <Badge variant="secondary" className="mr-2">Q</Badge>
+        <Badge variant="secondary" className="mr-2">
+          Q
+        </Badge>
         {q}
       </div>
       <div className="text-muted-foreground text-xs leading-relaxed">{children}</div>

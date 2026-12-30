@@ -152,7 +152,12 @@ function attentionForWarning(text: string): Attention {
     // 已由 MCP 派生项计数，不重复。
     return { text: "" };
   }
-  if (text.startsWith("该 LLM 配置未设置 API Key") || text.startsWith("预览指定的 LLM 配置不存在") || text.startsWith("Agent 绑定的 LLM 配置不存在") || text.startsWith("读取 LLM 配置")) {
+  if (
+    text.startsWith("该 LLM 配置未设置 API Key") ||
+    text.startsWith("预览指定的 LLM 配置不存在") ||
+    text.startsWith("Agent 绑定的 LLM 配置不存在") ||
+    text.startsWith("读取 LLM 配置")
+  ) {
     return { text, itemId: "llm" };
   }
   return { text };
@@ -202,6 +207,12 @@ export function buildChainModel(chain: AgentPromptChain): ChainModel {
 
   // ── system 提示词（顺序跟随注入模式）────────────────────────────────
   const system: ChainItem[] = [];
+  let profileStateWord = "未生效";
+  if (profileSeg?.present) {
+    profileStateWord = "生效";
+  } else if (chain.llm.prompt_scope === "agent_disabled") {
+    profileStateWord = "已关闭";
+  }
   const promptItem: ChainItem | null = profileSeg
     ? {
         id: "seg:profile_prompt",
@@ -209,8 +220,7 @@ export function buildChainModel(chain: AgentPromptChain): ChainModel {
         title: "独立提示词",
         note: promptScopeLabel(chain.llm.prompt_scope),
         state: profileSeg.present ? "active" : "inactive",
-        stateWord:
-          profileSeg.present ? "生效" : chain.llm.prompt_scope === "agent_disabled" ? "已关闭" : "未生效",
+        stateWord: profileStateWord,
         chars: profileSeg.chars,
         target: { kind: "segment", key: profileSeg.key },
       }
@@ -219,13 +229,19 @@ export function buildChainModel(chain: AgentPromptChain): ChainModel {
   if (promptItem && !append) system.push(promptItem);
   if (bodySeg) {
     const replaced = !bodySeg.present && chain.llm.prompt_mode === "replace";
+    let bodyStateWord = "未生效";
+    if (bodySeg.present) {
+      bodyStateWord = "生效";
+    } else if (replaced) {
+      bodyStateWord = "已被替换";
+    }
     system.push({
       id: "seg:body",
       group: "system",
       title: "提示词正文",
       note: bodySeg.source_label,
       state: bodySeg.present ? "active" : "inactive",
-      stateWord: bodySeg.present ? "生效" : replaced ? "已被替换" : "未生效",
+      stateWord: bodyStateWord,
       chars: bodySeg.chars,
       target: { kind: "segment", key: bodySeg.key },
     });
@@ -461,7 +477,7 @@ export function buildChainModel(chain: AgentPromptChain): ChainModel {
         chain.llm.prompt_scope === "agent_disabled"
           ? "本 Agent 已关闭（不注入）"
           : `${promptScopeLabel(chain.llm.prompt_scope)} · ${modeLabel(chain.llm.prompt_mode)} · ${chain.llm.prompt_chars} 字符${chain.llm.prompt_active ? "" : " · 未生效"}`,
-      effort: chain.llm.effort || "未设置",
+      effort: chain.llm.effort && chain.llm.effort.length > 0 ? chain.llm.effort : "未设置",
       effortSource: effortSourceLabel(chain.llm.effort_source),
     },
   };
@@ -491,11 +507,12 @@ function skillItem(s: PromptChainSkill): ChainItem {
 }
 
 function segmentChild(s: PromptChainSegment, note: string): ChainItem {
+  const fallbackNote = s.reason && s.reason.length > 0 ? s.reason : note;
   return {
     id: `seg:${s.key}`,
     group: "system",
     title: s.title,
-    note: s.present ? note : s.reason || note,
+    note: s.present ? note : fallbackNote,
     state: s.present ? "active" : "inactive",
     stateWord: s.present ? "生效" : "未生效",
     chars: s.present ? s.chars : null,

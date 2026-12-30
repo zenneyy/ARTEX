@@ -225,7 +225,8 @@ const FALLBACK_MCP_PRESETS: MCPPreset[] = [
 
 // 旧库/未检查的服可能只有 mcp_tools_cache 没有 tool_count，两者取大值。
 function mcpToolCount(server: MCPServer): number {
-  return Math.max(server.tool_count ?? 0, server.tools?.length ?? 0);
+  const cached = server.tools ? server.tools.length : 0;
+  return Math.max(server.tool_count ?? 0, cached);
 }
 
 // Shell-aware argument tokenizer preserving single/double quotes and backslash escapes.
@@ -700,8 +701,12 @@ export default function MCPPage() {
               value={form.url}
               onChange={(e) => setF({ url: e.target.value })}
             />
-            <label className="flex items-center gap-2 text-sm">
-              <Checkbox checked={form.insecure} onCheckedChange={(v) => setF({ insecure: v === true })} />
+            <label htmlFor="m-insecure" className="flex items-center gap-2 text-sm">
+              <Checkbox
+                id="m-insecure"
+                checked={form.insecure}
+                onCheckedChange={(v) => setF({ insecure: v === true })}
+              />
               跳过 TLS 证书校验（自签证书）
             </label>
           </div>
@@ -765,6 +770,24 @@ export default function MCPPage() {
   }
 
   function renderTools() {
+    let toolsBody: React.ReactNode;
+    if (toolsLoading) {
+      toolsBody = <p className="text-muted-foreground text-sm">加载中…</p>;
+    } else if (tools.length === 0) {
+      toolsBody = <p className="text-muted-foreground text-sm">尚未发现工具，点击刷新重新获取。</p>;
+    } else {
+      toolsBody = (
+        <div className="flex flex-col divide-y">
+          {tools.map((t) => (
+            <div key={t.name} className="py-2.5">
+              <code className="font-mono text-sm">{t.name}</code>
+              {t.description && <p className="mt-0.5 text-muted-foreground text-xs leading-relaxed">{t.description}</p>}
+            </div>
+          ))}
+        </div>
+      );
+    }
+
     return (
       <div className="flex flex-col gap-3 py-4">
         <div className="flex items-center justify-between">
@@ -773,22 +796,7 @@ export default function MCPPage() {
             <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> 刷新
           </Button>
         </div>
-        {toolsLoading ? (
-          <p className="text-muted-foreground text-sm">加载中…</p>
-        ) : tools.length === 0 ? (
-          <p className="text-muted-foreground text-sm">尚未发现工具，点击刷新重新获取。</p>
-        ) : (
-          <div className="flex flex-col divide-y">
-            {tools.map((t) => (
-              <div key={t.name} className="py-2.5">
-                <code className="font-mono text-sm">{t.name}</code>
-                {t.description && (
-                  <p className="mt-0.5 text-muted-foreground text-xs leading-relaxed">{t.description}</p>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
+        {toolsBody}
       </div>
     );
   }
@@ -863,7 +871,7 @@ export default function MCPPage() {
               )}
             </div>
           </CardHeader>
-          <CardContent className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+          <CardContent className="flex flex-wrap gap-2 text-muted-foreground text-xs">
             <span>
               默认地址：<code className="rounded bg-muted px-1 font-mono">{hexstrike.default_mcp?.url || "—"}</code>（
               {hexstrike.default_mcp?.transport || "http"}）
@@ -912,11 +920,7 @@ export default function MCPPage() {
         </button>
 
         {servers.map((s) => (
-          <Card
-            key={s.id}
-            onClick={() => openEdit(s)}
-            className="cursor-pointer gap-3 transition hover:border-primary/60 hover:shadow-sm"
-          >
+          <Card key={s.id} className="relative gap-3 transition hover:border-primary/60 hover:shadow-sm">
             <CardHeader>
               <div className="flex items-center gap-2">
                 <ServerIcon className="size-4 shrink-0 text-muted-foreground" />
@@ -925,7 +929,7 @@ export default function MCPPage() {
                   {s.transport}
                 </Badge>
                 <McpHealthBadge server={s} />
-                <div className="ml-auto flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                <div className="relative z-10 ml-auto flex items-center gap-1.5">
                   <Button
                     size="icon"
                     variant="outline"
@@ -944,7 +948,7 @@ export default function MCPPage() {
               </div>
             </CardHeader>
             <CardContent className="grid gap-3">
-              <p className="text-muted-foreground flex flex-wrap items-center gap-2 text-sm">
+              <p className="flex flex-wrap items-center gap-2 text-muted-foreground text-sm">
                 {mcpToolCount(s) > 0 ? `${mcpToolCount(s)} 个工具` : "尚未发现工具"}
                 {s.tools_changed ? (
                   <Badge
@@ -965,10 +969,8 @@ export default function MCPPage() {
                     type="button"
                     size="xs"
                     variant="outline"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void approveServer(s);
-                    }}
+                    className="relative z-10"
+                    onClick={() => void approveServer(s)}
                     disabled={approvingId === s.id}
                   >
                     <CheckCircle2Icon className="mr-1 size-3" />
@@ -977,25 +979,35 @@ export default function MCPPage() {
                 ) : null}
               </p>
               {s.enabled && s.last_ok === false && s.last_error ? (
-                <p className="text-destructive line-clamp-2 text-xs break-all" title={s.last_error}>
+                <p className="line-clamp-2 break-all text-destructive text-xs" title={s.last_error}>
                   {s.last_error}
                 </p>
               ) : null}
-              <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
+              <div className="relative z-10 grid gap-2">
                 <span className="text-muted-foreground text-xs">可见性（按 Agent 授权）</span>
                 <div className="flex flex-wrap gap-x-4 gap-y-2">
-                  {agents.map((a) => (
-                    <label key={a.key} className="flex items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={(visibility[s.id] ?? []).includes(a.id)}
-                        onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
-                      />
-                      {a.name}
-                    </label>
-                  ))}
+                  {agents.map((a) => {
+                    const visId = `mcp-vis-${s.id}-${a.key}`;
+                    return (
+                      <label key={a.key} htmlFor={visId} className="flex items-center gap-2 text-sm">
+                        <Checkbox
+                          id={visId}
+                          checked={(visibility[s.id] ?? []).includes(a.id)}
+                          onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
+                        />
+                        {a.name}
+                      </label>
+                    );
+                  })}
                 </div>
               </div>
             </CardContent>
+            <button
+              type="button"
+              aria-label={`编辑 MCP 服务器 ${s.name}`}
+              onClick={() => openEdit(s)}
+              className="absolute inset-0 cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            />
           </Card>
         ))}
       </div>

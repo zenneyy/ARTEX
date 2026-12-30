@@ -1,10 +1,5 @@
 // chain-model 纯函数测试：node --experimental-strip-types --test src/lib/*.test.mjs
-import {
-  buildChainModel,
-  firstSemanticUnit,
-  modeLabel,
-  GROUP_LABEL,
-} from "./chain-model.ts";
+import { buildChainModel, firstSemanticUnit, GROUP_LABEL, modeLabel } from "./chain-model.ts";
 import { strict as assert } from "node:assert";
 import test from "node:test";
 
@@ -17,7 +12,7 @@ const seg = (key, kind, present, extra = {}) => ({
   editable: false,
   gate: extra.gate,
   present,
-  available: extra.available !== undefined ? extra.available : true,
+  available: extra.available ?? true,
   reason: extra.reason,
   order: extra.order || 0,
   chars: extra.chars || 0,
@@ -49,7 +44,11 @@ function fixture(over = {}) {
       seg("traffic_tools", "code_tail", false, { title: "流量工具说明", reason: "需开启流量捕获" }),
       seg("artifact_spec", "code_tail", true, { title: "中间产物输出规约", chars: 420 }),
       seg("host_tools", "host", true, { chars: 640 }),
-      seg("runtime_intent", "runtime_intent", false, { available: false, title: "意图与资产快照", gate: "每次 run 注入" }),
+      seg("runtime_intent", "runtime_intent", false, {
+        available: false,
+        title: "意图与资产快照",
+        gate: "每次 run 注入",
+      }),
       seg("finding_guidance", "finding_guidance", false, { available: false, title: "证据纪律" }),
       seg("deferred_tools", "deferred_tools", false, { available: false, title: "延迟工具块" }),
     ],
@@ -63,12 +62,51 @@ function fixture(over = {}) {
       total: 27,
     },
     mcp: [
-      { id: 1, name: "filesystem", transport: "stdio", enabled: true, mode: "global", skill: "", health: "ok", tool_count: 9, cache_stale: false, tools: [] },
-      { id: 2, name: "playwright", transport: "http", enabled: true, mode: "skill_gated", skill: "web-recon", health: "failed", tool_count: 5, cache_stale: true, tools: [] },
-      { id: 3, name: "nuclei", transport: "stdio", enabled: true, mode: "excluded", skill: "", health: "never_checked", tool_count: 0, cache_stale: false, tools: [] },
+      {
+        id: 1,
+        name: "filesystem",
+        transport: "stdio",
+        enabled: true,
+        mode: "global",
+        skill: "",
+        health: "ok",
+        tool_count: 9,
+        cache_stale: false,
+        tools: [],
+      },
+      {
+        id: 2,
+        name: "playwright",
+        transport: "http",
+        enabled: true,
+        mode: "skill_gated",
+        skill: "web-recon",
+        health: "failed",
+        tool_count: 5,
+        cache_stale: true,
+        tools: [],
+      },
+      {
+        id: 3,
+        name: "nuclei",
+        transport: "stdio",
+        enabled: true,
+        mode: "excluded",
+        skill: "",
+        health: "never_checked",
+        tool_count: 0,
+        cache_stale: false,
+        tools: [],
+      },
     ],
     skills: [
-      { name: "web-recon", description: "站点侦察。扫描子域与端口。", in_index: true, index_state: "described", mcp_gated: ["playwright"] },
+      {
+        name: "web-recon",
+        description: "站点侦察。扫描子域与端口。",
+        in_index: true,
+        index_state: "described",
+        mcp_gated: ["playwright"],
+      },
       { name: "report-writing", description: "报告撰写", in_index: true, index_state: "name_only", mcp_gated: [] },
       { name: "traffic-replay", description: "流量重放", in_index: false, index_state: "absent", mcp_gated: [] },
     ],
@@ -120,7 +158,9 @@ test("序号只编给生效或运行时才有的对象；未生效段不编号",
 test("replace 生效时正文仍列出，标已被替换且不编号", () => {
   const c = fixture();
   c.llm.prompt_mode = "replace";
-  c.segments = c.segments.map((s) => (s.kind === "body" ? { ...s, present: false, chars: 3260, reason: "已被独立提示词替换" } : s));
+  c.segments = c.segments.map((s) =>
+    s.kind === "body" ? { ...s, present: false, chars: 3260, reason: "已被独立提示词替换" } : s,
+  );
   const m = buildChainModel(c);
   const body = byId(m, "seg:body");
   assert.equal(body.state, "inactive");

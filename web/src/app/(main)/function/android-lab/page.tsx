@@ -1,7 +1,7 @@
 "use client";
 
-import * as React from "react";
 import Link from "next/link";
+
 import { Settings2Icon, SmartphoneIcon } from "lucide-react";
 
 import { AndroidLiveConsole } from "@/components/android-live-console";
@@ -17,7 +17,8 @@ export default function AndroidLabPage() {
             Android 靶机实时测试与学习台（AOSP x86_64 AVD）
           </h1>
           <p className="text-muted-foreground text-sm">
-            实时观摩 Agent 动态测试全过程（原理解析 + 可复制命令 + Frida + Logcat），随时切换「接管控制」登录 Play Store、保存快照或一键实操导出组件。
+            实时观摩 Agent 动态测试全过程（原理解析 + 可复制命令 + Frida + Logcat），随时切换「接管控制」登录 Play
+            Store、保存快照或一键实操导出组件。
           </p>
         </div>
         <Button asChild size="sm" variant="outline">
