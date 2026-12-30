@@ -3263,41 +3263,116 @@ func classifyBurpIssueForGraph(issName, issURL string) (PrimitiveClass, []Capabi
 	pClass := ClassInfoLeak
 	yields := []Capability{{Type: "VULNERABILITY", Key: issName, Value: issURL}}
 	var requires []Requirement
+	isAuthScoped := strings.Contains(lowerName, "authenticated") ||
+		strings.Contains(lowerName, "post-auth") ||
+		strings.Contains(lowerName, "admin only") ||
+		strings.Contains(lowerName, "privileged")
+	isInternalPivot := strings.Contains(lowerName, "internal") ||
+		strings.Contains(lowerName, "vpc") ||
+		strings.Contains(lowerName, "metadata") ||
+		strings.Contains(lowerName, "second-order")
 
 	switch {
 	case strings.Contains(lowerName, "sql") || strings.Contains(lowerName, "command") || strings.Contains(lowerName, "code") || strings.Contains(lowerName, "ssti") || strings.Contains(lowerName, "template"):
 		pClass = ClassCodeExecution
-		yields = append(yields, Capability{Type: "RCE", Key: "SERVER_EXECUTION", Value: issURL})
+		yields = append(yields,
+			Capability{Type: "RCE", Key: "SERVER_EXECUTION", Value: issURL},
+			Capability{Type: "EXECUTION", Key: "REMOTE_CODE_EXECUTION", Value: issURL},
+		)
+		if isInternalPivot {
+			requires = append(requires, Requirement{Type: "INTERNAL_ACCESS", Key: "INTERNAL_NETWORK"})
+		} else if isAuthScoped {
+			requires = append(requires, Requirement{Type: "TOKEN", Key: "ADMIN_SESSION"})
+		}
 	case strings.Contains(lowerName, "ssrf"):
 		pClass = ClassSSRFPivot
-		yields = append(yields, Capability{Type: "INTERNAL_ACCESS", Key: "VPC_HTTP_PIVOT", Value: issURL})
+		yields = append(yields,
+			Capability{Type: "INTERNAL_ACCESS", Key: "VPC_HTTP_PIVOT", Value: issURL},
+			Capability{Type: "INTERNAL_ACCESS", Key: "INTERNAL_NETWORK", Value: issURL},
+		)
+		if isAuthScoped {
+			requires = append(requires, Requirement{Type: "TOKEN", Key: "ADMIN_SESSION"})
+		}
 	case strings.Contains(lowerName, "cors") || strings.Contains(lowerName, "cross-origin"):
 		pClass = ClassAuthBypass
-		yields = append(yields, Capability{Type: "CROSS_ORIGIN", Key: "CREDENTIALED_READ", Value: issURL})
+		yields = append(yields,
+			Capability{Type: "CROSS_ORIGIN", Key: "CREDENTIALED_READ", Value: issURL},
+			Capability{Type: "AUTH_ACCESS", Key: "SESSION_PIVOT", Value: issURL},
+			Capability{Type: "TOKEN", Key: "OAUTH_OR_CROSS_ORIGIN_TOKEN", Value: issURL},
+		)
 	case strings.Contains(lowerName, "xss") || strings.Contains(lowerName, "cross-site scripting"):
 		pClass = ClassXSS
-		yields = append(yields, Capability{Type: "SESSION", Key: "VICTIM_DOM_ACCESS", Value: issURL})
-	case strings.Contains(lowerName, "csrf") || strings.Contains(lowerName, "idor") || strings.Contains(lowerName, "bola") || strings.Contains(lowerName, "jwt") || strings.Contains(lowerName, "auth"):
+		yields = append(yields,
+			Capability{Type: "SESSION", Key: "VICTIM_DOM_ACCESS", Value: issURL},
+			Capability{Type: "CLIENT_EXECUTION", Key: "DOM_SCRIPT_EXECUTION", Value: issURL},
+			Capability{Type: "TOKEN", Key: "SESSION_HIJACK", Value: issURL},
+		)
+		if isAuthScoped {
+			requires = append(requires, Requirement{Type: "TOKEN", Key: "ADMIN_SESSION"})
+		}
+	case strings.Contains(lowerName, "csrf"):
 		pClass = ClassAuthBypass
-		yields = append(yields, Capability{Type: "ADMIN_SESSION", Key: "PRIVILEGED_API_ACCESS", Value: issURL})
+		yields = append(yields,
+			Capability{Type: "ADMIN_SESSION", Key: "PRIVILEGED_API_ACCESS", Value: issURL},
+			Capability{Type: "TOKEN", Key: "ADMIN_SESSION", Value: issURL},
+		)
+		requires = append(requires, Requirement{Type: "AUTH_ACCESS", Key: "SESSION_PIVOT"})
+	case strings.Contains(lowerName, "idor") || strings.Contains(lowerName, "bola") || strings.Contains(lowerName, "jwt") || strings.Contains(lowerName, "auth"):
+		pClass = ClassAuthBypass
+		yields = append(yields,
+			Capability{Type: "ADMIN_SESSION", Key: "PRIVILEGED_API_ACCESS", Value: issURL},
+			Capability{Type: "TOKEN", Key: "ADMIN_SESSION", Value: issURL},
+		)
+		if strings.Contains(lowerName, "jwt") && !strings.Contains(lowerName, "none") && !strings.Contains(lowerName, "weak") {
+			requires = append(requires, Requirement{Type: "SECRET", Key: "LEAKED_CREDENTIAL"})
+		} else if isInternalPivot {
+			requires = append(requires, Requirement{Type: "INTERNAL_ACCESS", Key: "INTERNAL_NETWORK"})
+		}
 	case strings.Contains(lowerName, "file") || strings.Contains(lowerName, "traversal") || strings.Contains(lowerName, "xxe"):
 		pClass = ClassArbitraryRead
-		yields = append(yields, Capability{Type: "FILE_READ", Key: "ARBITRARY_FILE_DISCLOSURE", Value: issURL})
+		yields = append(yields,
+			Capability{Type: "FILE_READ", Key: "ARBITRARY_FILE_DISCLOSURE", Value: issURL},
+			Capability{Type: "FILE_READ", Key: "SENSITIVE_FILE", Value: issURL},
+		)
+		if isInternalPivot {
+			requires = append(requires, Requirement{Type: "INTERNAL_ACCESS", Key: "INTERNAL_NETWORK"})
+		} else if isAuthScoped {
+			requires = append(requires, Requirement{Type: "TOKEN", Key: "ADMIN_SESSION"})
+		}
 	case strings.Contains(lowerName, "secret") || strings.Contains(lowerName, "token") || strings.Contains(lowerName, "disclosure") || strings.Contains(lowerName, "source") || strings.Contains(lowerName, "introspection"):
 		pClass = ClassInfoLeak
-		yields = append(yields, Capability{Type: "SECRET", Key: "SIGNING_OR_API_KEY", Value: issURL})
+		yields = append(yields,
+			Capability{Type: "SECRET", Key: "SIGNING_OR_API_KEY", Value: issURL},
+			Capability{Type: "SECRET", Key: "LEAKED_CREDENTIAL", Value: issURL},
+		)
 	case strings.Contains(lowerName, "cache"):
 		pClass = ClassCachePoisoning
-		yields = append(yields, Capability{Type: "DELIVERY", Key: "CACHE_POISONING", Value: issURL})
+		yields = append(yields,
+			Capability{Type: "DELIVERY", Key: "CACHE_POISONING", Value: issURL},
+			Capability{Type: "CACHE_POISON", Key: "POISONED_SHARED_RESPONSE", Value: issURL},
+		)
+		requires = append(requires, Requirement{Type: "CLIENT_EXECUTION", Key: "DOM_SCRIPT_EXECUTION"})
 	case strings.Contains(lowerName, "smuggl") || strings.Contains(lowerName, "desync") || strings.Contains(lowerName, "crlf"):
 		pClass = ClassSmugglingDesync
-		yields = append(yields, Capability{Type: "DELIVERY", Key: "REQUEST_SMUGGLING_DESYNC", Value: issURL})
+		yields = append(yields,
+			Capability{Type: "DELIVERY", Key: "REQUEST_SMUGGLING_DESYNC", Value: issURL},
+			Capability{Type: "HTTP_DESYNC", Key: "REQUEST_SMUGGLE", Value: issURL},
+		)
 	case strings.Contains(lowerName, "race") || strings.Contains(lowerName, "toctou"):
 		pClass = ClassRaceCondition
-		yields = append(yields, Capability{Type: "RACE_CONDITION", Key: "LIMIT_OVERRUN", Value: issURL})
+		yields = append(yields,
+			Capability{Type: "RACE_CONDITION", Key: "LIMIT_OVERRUN", Value: issURL},
+			Capability{Type: "RACE_WINDOW", Key: "TOCTOU_CONCURRENCY", Value: issURL},
+		)
+		if isAuthScoped {
+			requires = append(requires, Requirement{Type: "AUTH_ACCESS", Key: "PRIVILEGED_SESSION"})
+		}
 	case strings.Contains(lowerName, "redirect"):
 		pClass = ClassAuthBypass
-		yields = append(yields, Capability{Type: "DELIVERY", Key: "OPEN_REDIRECT_PIVOT", Value: issURL})
+		yields = append(yields,
+			Capability{Type: "DELIVERY", Key: "OPEN_REDIRECT_PIVOT", Value: issURL},
+			Capability{Type: "AUTH_ACCESS", Key: "SESSION_PIVOT", Value: issURL},
+		)
 	}
 	return pClass, yields, requires
 }

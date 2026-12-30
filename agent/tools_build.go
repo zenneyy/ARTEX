@@ -903,6 +903,27 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 			if viabilityErr != "" {
 				outPayload["viability_error"] = viabilityErr
 			}
+			isViable := loopRes.Status == "success" && strings.TrimSpace(loopRes.HarnessBinary) != ""
+			if doVerify {
+				if iv, ok := viabilityRes["is_viable"].(bool); ok {
+					isViable = isViable && iv
+				} else if st, _ := viabilityRes["status"].(string); st != "" && st != "success" {
+					isViable = false
+				}
+			}
+			if isViable {
+				if rt := t.CRSRuntime(); rt != nil {
+					queued := rt.QueueBinaryTarget(CRSBinaryTarget{
+						Path:   loopRes.HarnessBinary,
+						Kind:   detectBinaryTargetKind(loopRes.HarnessBinary),
+						Source: "build_synthesize_viable_harness",
+					})
+					outPayload["queued_to_crs"] = queued
+					if queued {
+						outPayload["recommended_next"] = "fuzz_start_daemon"
+					}
+				}
+			}
 			return jsonResult(outPayload)
 		},
 	)

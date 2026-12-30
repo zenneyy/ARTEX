@@ -62,6 +62,8 @@ export function CRSTab({ taskId }: { taskId: string }) {
   const [outOfScopeDomains, setOutOfScopeDomains] = React.useState("");
   const [outOfScopePatterns, setOutOfScopePatterns] = React.useState("");
   const [disallowPrivateIPs, setDisallowPrivateIPs] = React.useState(true);
+  const [allowPrivateLab, setAllowPrivateLab] = React.useState(false);
+  const [strictDNS, setStrictDNS] = React.useState(true);
   const [enforceRateLimit, setEnforceRateLimit] = React.useState(false);
   const [maxRps, setMaxRps] = React.useState("10");
 
@@ -82,15 +84,22 @@ export function CRSTab({ taskId }: { taskId: string }) {
       if (pw?.saved_states) {
         setSavedStates(pw.saved_states);
       }
-      const p = crs.bounty_policy;
+      const p = crs.bounty_policy as
+        | (CRSBountyPolicy & { allow_private_lab?: boolean; strict_dns?: boolean })
+        | undefined;
       if (p) {
+        const disallowPriv = Boolean(p.disallow_private_ips);
+        const allowLab = typeof p.allow_private_lab === "boolean" ? p.allow_private_lab : !disallowPriv;
+        const strictDnsVal = typeof p.strict_dns === "boolean" ? p.strict_dns : !allowLab;
         setProgramName(p.program_name || "");
         setInScopeDomains((p.in_scope_domains ?? []).join(", "));
         setInScopeCidrs((p.in_scope_cidrs ?? []).join(", "));
         setInScopePorts((p.in_scope_ports ?? []).join(", "));
         setOutOfScopeDomains((p.out_of_scope_domains ?? []).join(", "));
         setOutOfScopePatterns((p.out_of_scope_patterns ?? []).join(", "));
-        setDisallowPrivateIPs(Boolean(p.disallow_private_ips));
+        setDisallowPrivateIPs(disallowPriv);
+        setAllowPrivateLab(allowLab);
+        setStrictDNS(strictDnsVal);
         setEnforceRateLimit(Boolean(p.enforce_rate_limit));
         setMaxRps(String(p.max_requests_per_sec ?? 10));
       }
@@ -249,7 +258,7 @@ export function CRSTab({ taskId }: { taskId: string }) {
       const parsedPorts = splitCSV(inScopePorts)
         .map((p) => Number(p))
         .filter((p) => Number.isInteger(p) && p > 0 && p <= 65535);
-      const policy: CRSBountyPolicy = {
+      const policy: CRSBountyPolicy & { allow_private_lab: boolean; strict_dns: boolean } = {
         program_name: programName.trim() || `Task-${taskId}`,
         in_scope_domains: splitCSV(inScopeDomains),
         in_scope_cidrs: splitCSV(inScopeCidrs),
@@ -257,6 +266,8 @@ export function CRSTab({ taskId }: { taskId: string }) {
         out_of_scope_domains: splitCSV(outOfScopeDomains),
         out_of_scope_patterns: splitCSV(outOfScopePatterns),
         disallow_private_ips: disallowPrivateIPs,
+        allow_private_lab: allowPrivateLab,
+        strict_dns: strictDNS,
         max_requests_per_sec: Number.isFinite(parsedRps) && parsedRps >= 0 ? parsedRps : 10,
         enforce_rate_limit: enforceRateLimit,
       };
@@ -1170,10 +1181,36 @@ export function CRSTab({ taskId }: { taskId: string }) {
                 <Switch
                   id="crs-disallow-private"
                   checked={disallowPrivateIPs}
-                  onCheckedChange={setDisallowPrivateIPs}
+                  onCheckedChange={(checked) => {
+                    setDisallowPrivateIPs(checked);
+                    if (!checked) {
+                      setAllowPrivateLab(true);
+                    }
+                  }}
                 />
                 <Label htmlFor="crs-disallow-private" className="cursor-pointer font-normal text-xs">
                   拦截 RFC1918 私网 / 云元数据 IP
+                </Label>
+              </div>
+              <div className="flex items-center gap-2 text-xs">
+                <Switch
+                  id="crs-allow-private-lab"
+                  checked={allowPrivateLab}
+                  onCheckedChange={(checked) => {
+                    setAllowPrivateLab(checked);
+                    if (checked) {
+                      setDisallowPrivateIPs(false);
+                    }
+                  }}
+                />
+                <Label htmlFor="crs-allow-private-lab" className="cursor-pointer font-normal text-xs">
+                  允许授权内网/靶场目标 (allow_private_lab)
+                </Label>
+              </div>
+              <div className="flex items-center gap-2 text-xs">
+                <Switch id="crs-strict-dns" checked={strictDNS} onCheckedChange={setStrictDNS} />
+                <Label htmlFor="crs-strict-dns" className="cursor-pointer font-normal text-xs">
+                  严格 DNS 解析校检 (strict_dns)
                 </Label>
               </div>
               <div className="flex items-center gap-2 text-xs">

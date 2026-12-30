@@ -41,42 +41,47 @@ type FuzzCheckpointSpec struct {
 
 // APIFuzzCheckpointSpec stores credential-free parameters to restart an interrupted API FuzzBrain daemon.
 type APIFuzzCheckpointSpec struct {
-	SessionID         string  `json:"session_id"`
-	HarnessPath       string  `json:"harness_path"`
-	BaseURL           string  `json:"base_url,omitempty"`
-	MaxRequests       int     `json:"max_requests"`
-	MaxTimeSec        int     `json:"max_time_sec"`
-	PlateauSec        int     `json:"plateau_sec"`
-	Workers           int     `json:"workers"`
-	RPSLimit          float64 `json:"rps_limit"`
-	DryRun            bool    `json:"dry_run"`
-	AllowDestructive  bool    `json:"allow_destructive"`
-	DisableRace       bool    `json:"disable_race,omitempty"`
-	RouteThroughBurp  *bool   `json:"route_through_burp,omitempty"`
-	StartedAtUnix     int64   `json:"started_at_unix"`
-	PausedDurationSec int64   `json:"paused_duration_sec,omitempty"`
+	SessionID         string             `json:"session_id"`
+	HarnessPath       string             `json:"harness_path"`
+	BaseURL           string             `json:"base_url,omitempty"`
+	MaxRequests       int                `json:"max_requests"`
+	ConsumedRequests  int64              `json:"consumed_requests,omitempty"`
+	MaxTimeSec        int                `json:"max_time_sec"`
+	PlateauSec        int                `json:"plateau_sec"`
+	Workers           int                `json:"workers"`
+	RPSLimit          float64            `json:"rps_limit"`
+	DryRun            bool               `json:"dry_run"`
+	AllowDestructive  bool               `json:"allow_destructive"`
+	DisableRace       bool               `json:"disable_race,omitempty"`
+	RouteThroughBurp  *bool              `json:"route_through_burp,omitempty"`
+	StartedAtUnix     int64              `json:"started_at_unix"`
+	PausedDurationSec int64              `json:"paused_duration_sec,omitempty"`
+	BrainState        *APIFuzzBrainState `json:"brain_state,omitempty"`
+	Anomalies         []APIFuzzAnomaly   `json:"anomalies,omitempty"`
 }
 
 // CRSCheckpoint persists active continuous discovery state across task pauses and server restarts
 // without ever writing raw passwords, cookies, or API tokens to disk.
 type CRSCheckpoint struct {
-	TaskID             int64                   `json:"task_id"`
-	UpdatedAtUnix      int64                   `json:"updated_at_unix"`
-	MarkerHMACKey      string                  `json:"marker_hmac_key,omitempty"`
-	FuzzSpecs          []FuzzCheckpointSpec    `json:"fuzz_specs,omitempty"`
-	APIFuzzSpecs       []APIFuzzCheckpointSpec `json:"api_fuzz_specs,omitempty"`
-	AuthProfileRefs    []string                `json:"auth_profile_refs,omitempty"`
-	PendingEndpoints     []CRSSeedEndpoint       `json:"pending_endpoints,omitempty"`
-	PendingBinarySeeds   []CRSSeedPayload        `json:"pending_binary_seeds,omitempty"`
-	PendingBinaryTargets []CRSBinaryTarget       `json:"pending_binary_targets,omitempty"`
-	PendingHTTPSeeds     []CRSSeedPayload        `json:"pending_http_seeds,omitempty"`
+	TaskID                  int64                   `json:"task_id"`
+	UpdatedAtUnix           int64                   `json:"updated_at_unix"`
+	MarkerHMACKey           string                  `json:"marker_hmac_key,omitempty"`
+	TargetSinksJSON         string                  `json:"target_sinks_json,omitempty"`
+	FuzzSpecs               []FuzzCheckpointSpec    `json:"fuzz_specs,omitempty"`
+	APIFuzzSpecs            []APIFuzzCheckpointSpec `json:"api_fuzz_specs,omitempty"`
+	CrashClusters           []*CrashCluster         `json:"crash_clusters,omitempty"`
+	AuthProfileRefs         []string                `json:"auth_profile_refs,omitempty"`
+	PendingEndpoints        []CRSSeedEndpoint       `json:"pending_endpoints,omitempty"`
+	PendingBinarySeeds      []CRSSeedPayload        `json:"pending_binary_seeds,omitempty"`
+	PendingBinaryTargets    []CRSBinaryTarget       `json:"pending_binary_targets,omitempty"`
+	PendingHTTPSeeds        []CRSSeedPayload        `json:"pending_http_seeds,omitempty"`
 	PendingMobileTargets    []CRSMobileTarget       `json:"pending_mobile_targets,omitempty"`
 	PendingExtensionTargets []CRSExtensionTarget    `json:"pending_extension_targets,omitempty"`
 	PendingCloudSurfaces    []CRSCloudSurface       `json:"pending_cloud_surfaces,omitempty"`
-	BurpHistoryOffset    int                     `json:"burp_history_offset,omitempty"`
-	BurpScanIDs          []string                `json:"burp_scan_ids,omitempty"`
-	BurpCollabIDs        []string                `json:"burp_collab_ids,omitempty"`
-	BurpSeenIssues       []string                `json:"burp_seen_issues,omitempty"`
+	BurpHistoryOffset       int                     `json:"burp_history_offset,omitempty"`
+	BurpScanIDs             []string                `json:"burp_scan_ids,omitempty"`
+	BurpCollabIDs           []string                `json:"burp_collab_ids,omitempty"`
+	BurpSeenIssues          []string                `json:"burp_seen_issues,omitempty"`
 }
 
 // SetWorkRoot records the task workspace root (<workDir>/tasks/<taskID>) for checkpoint storage.
@@ -170,6 +175,9 @@ func (r *CRSRuntime) writeCheckpointLockedSafe() error {
 	if path == "" {
 		return nil
 	}
+	if r.APIFuzzMgr != nil {
+		r.APIFuzzMgr.RefreshSnapshots(250 * time.Millisecond)
+	}
 	sharedDir := filepath.Dir(path)
 	if taskDir := filepath.Dir(sharedDir); taskDir != "" && taskDir != "." && taskDir != sharedDir {
 		_ = ensureSharedTaskDir(taskDir)
@@ -195,8 +203,14 @@ func (r *CRSRuntime) snapshotCheckpoint() CRSCheckpoint {
 	defer r.reconMu.Unlock()
 
 	cp := CRSCheckpoint{
-		TaskID:        r.TaskID,
-		UpdatedAtUnix: time.Now().Unix(),
+		TaskID:          r.TaskID,
+		UpdatedAtUnix:   time.Now().Unix(),
+		TargetSinksJSON: r.targetSinksJSON,
+	}
+	if r.TaskID > 0 {
+		if clusters := TaskCrashRegistry(r.TaskID).GetClusters(); len(clusters) > 0 {
+			cp.CrashClusters = clusters
+		}
 	}
 	for _, ep := range r.pendingEndpoints {
 		ep.URL = config.RedactSecrets(ep.URL)
@@ -227,6 +241,23 @@ func (r *CRSRuntime) snapshotCheckpoint() CRSCheckpoint {
 	}
 	for _, as := range r.apiCheckpoints {
 		as.BaseURL = config.RedactSecrets(as.BaseURL)
+		if r.APIFuzzMgr != nil {
+			if st, anoms, consumed, ok := r.APIFuzzMgr.CachedSessionSnapshot(as.SessionID); ok {
+				if st != nil {
+					as.BrainState = st
+				}
+				if len(anoms) > 0 {
+					for i := range anoms {
+						anoms[i].BodyExcerpt = config.RedactSecrets(anoms[i].BodyExcerpt)
+						anoms[i].URL = config.RedactSecrets(anoms[i].URL)
+					}
+					as.Anomalies = anoms
+				}
+				if consumed > as.ConsumedRequests {
+					as.ConsumedRequests = consumed
+				}
+			}
+		}
 		cp.APIFuzzSpecs = append(cp.APIFuzzSpecs, as)
 	}
 	seenRef := map[string]bool{}
@@ -295,6 +326,16 @@ func (r *CRSRuntime) RestoreFromCheckpoint(authFn APIFuzzAuthFunc, oastFn APIFuz
 		_ = r.writeCheckpointLockedSafe()
 	} else {
 		_ = GetOrCreateTaskMarkerHMACKey(r.TaskID)
+	}
+	if cp.TargetSinksJSON != "" {
+		r.reconMu.Lock()
+		if r.targetSinksJSON == "" {
+			r.targetSinksJSON = cp.TargetSinksJSON
+		}
+		r.reconMu.Unlock()
+	}
+	if r.TaskID > 0 && len(cp.CrashClusters) > 0 {
+		TaskCrashRegistry(r.TaskID).RestoreClusters(cp.CrashClusters)
 	}
 	for _, ep := range cp.PendingEndpoints {
 		r.QueueEndpoint(ep)
@@ -386,8 +427,8 @@ func (r *CRSRuntime) RestoreFromCheckpoint(authFn APIFuzzAuthFunc, oastFn APIFuz
 		}
 	}
 
-	if r.APIFuzzMgr != nil && authFn != nil {
-		if len(cp.AuthProfileRefs) > 0 || len(cp.APIFuzzSpecs) > 0 {
+	if r.APIFuzzMgr != nil {
+		if authFn != nil && (len(cp.AuthProfileRefs) > 0 || len(cp.APIFuzzSpecs) > 0) {
 			checkpointAuthMu.RLock()
 			arHook := checkpointAuthRefreshHook
 			checkpointAuthMu.RUnlock()
@@ -402,7 +443,7 @@ func (r *CRSRuntime) RestoreFromCheckpoint(authFn APIFuzzAuthFunc, oastFn APIFuz
 			}
 		}
 		for _, spec := range cp.APIFuzzSpecs {
-			if running[spec.SessionID] || spec.HarnessPath == "" {
+			if running[spec.SessionID] {
 				continue
 			}
 			rem := spec.MaxTimeSec
@@ -412,8 +453,14 @@ func (r *CRSRuntime) RestoreFromCheckpoint(authFn APIFuzzAuthFunc, oastFn APIFuz
 					elapsed = 0
 				}
 				rem -= elapsed
-				if rem <= 5 {
-					continue
+			}
+			remRequests := spec.MaxRequests
+			budgetExhausted := false
+			if spec.MaxRequests > 0 {
+				remRequests = spec.MaxRequests - int(spec.ConsumedRequests)
+				if remRequests <= 0 {
+					remRequests = 0
+					budgetExhausted = true
 				}
 			}
 			dryRun := spec.DryRun
@@ -440,23 +487,34 @@ func (r *CRSRuntime) RestoreFromCheckpoint(authFn APIFuzzAuthFunc, oastFn APIFuz
 				}
 			}
 			req := APIFuzzStartRequest{
-				SessionID:        spec.SessionID,
-				TaskID:           r.TaskID,
-				RunDir:           r.WorkRoot(),
-				HarnessPath:      spec.HarnessPath,
-				BaseURL:          spec.BaseURL,
-				MaxRequests:      spec.MaxRequests,
-				MaxTimeSec:       rem,
-				PlateauSec:       spec.PlateauSec,
-				Workers:          spec.Workers,
-				RPSLimit:         spec.RPSLimit,
-				DryRun:           dryRun,
-				DisableRace:      disableRace,
-				AllowDestructive: allowDestructive,
-				RouteThroughBurp: spec.RouteThroughBurp,
+				SessionID:         spec.SessionID,
+				TaskID:            r.TaskID,
+				RunDir:            r.WorkRoot(),
+				HarnessPath:       spec.HarnessPath,
+				BaseURL:           spec.BaseURL,
+				MaxRequests:       remRequests,
+				MaxTimeSec:        rem,
+				PlateauSec:        spec.PlateauSec,
+				Workers:           spec.Workers,
+				RPSLimit:          spec.RPSLimit,
+				DryRun:            dryRun,
+				DisableRace:       disableRace,
+				AllowDestructive:  allowDestructive,
+				RouteThroughBurp:  spec.RouteThroughBurp,
+				InitialState:      spec.BrainState,
+				RestoredAnomalies: spec.Anomalies,
+				ConsumedRequests:  spec.ConsumedRequests,
+			}
+			if authFn == nil || spec.HarnessPath == "" || budgetExhausted || (spec.MaxTimeSec > 0 && rem <= 5) {
+				if len(spec.Anomalies) > 0 || spec.BrainState != nil || spec.ConsumedRequests > 0 {
+					r.APIFuzzMgr.RestoreArchivedSession(req, spec.BrainState, spec.Anomalies, spec.ConsumedRequests)
+				}
+				continue
 			}
 			if _, serr := r.APIFuzzMgr.StartSession(r.Context(), req, authFn, oastFn); serr == nil {
 				restoredAPI++
+				// Preserve spec.MaxRequests as the original total budget and spec.ConsumedRequests as the
+				// cumulative baseline so subsequent pause/restore cycles never double-subtract prior requests.
 				r.SaveAPIFuzzCheckpoint(spec)
 			}
 		}

@@ -33,6 +33,7 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 		"Run a controlled token/character/transport differential probe grid — or execute caller-authored custom_probes across any protocol/vulnerability class — against a WAF, sanitizer, method guard, or cloud/API filter. Determines exact blocked vs surviving delimiters, HTTP transport framings (query/form/json/multipart/hpp/cookie/path_param/xml), and dynamic transforms without relying on static attack tables or PayloadsAllTheThings. Automatically records confirmed bypasses & blocked tokens to TaskBlackboard.",
 		obj(map[string]any{
 			"url":                str("Target authorized HTTP/HTTPS URL (required for live differential probing)"),
+			"method":             str("HTTP method to preserve across baseline, probes, and adaptive waves (e.g. GET, POST, PUT, PATCH, DELETE; defaults from param_in or GET)"),
 			"param_name":         str("Target query/form/JSON parameter name to test"),
 			"param_in":           str("Parameter placement hint: query|form|json|multipart|hpp|cookie|path_param|xml|header (default auto from probe grid)"),
 			"probe_mode":         str("Probing mode: differential (default) | atomic_profile (measures surviving chars & HTTP framings cleanly) | custom (runs caller-authored custom_probes only)"),
@@ -56,6 +57,7 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var args struct {
 				URL               string                      `json:"url"`
+				Method            string                      `json:"method"`
 				ParamName         string                      `json:"param_name"`
 				ParamIn           string                      `json:"param_in"`
 				ProbeMode         string                      `json:"probe_mode"`
@@ -133,6 +135,16 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 				}
 				state := getTaskSessionClientWithProxy(t.taskID, args.Session, 12*time.Second, proxyURL)
 				nonce := shortProbeNonce()
+				callerMethod := strings.ToUpper(strings.TrimSpace(args.Method))
+				defaultMethod := callerMethod
+				if defaultMethod == "" {
+					switch strings.ToLower(strings.TrimSpace(args.ParamIn)) {
+					case "json", "form", "xml", "multipart":
+						defaultMethod = http.MethodPost
+					default:
+						defaultMethod = http.MethodGet
+					}
+				}
 				probeMode := strings.ToLower(strings.TrimSpace(args.ProbeMode))
 				var probes []payload.DifferentialProbe
 				switch probeMode {
@@ -142,12 +154,19 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 					}
 					probes = append(probes, payload.DifferentialProbe{
 						ID: "base", Label: "Baseline clean canary", Layer: "baseline",
-						Method: http.MethodGet, ParamIn: "query", Payload: "axbase_" + nonce, TokenTested: "baseline",
+						Method: defaultMethod, ParamIn: "query", Payload: "axbase_" + nonce, TokenTested: "baseline",
 					})
 				case "atomic_profile":
 					probes = payload.BuildAtomicConstraintProbes(args.BaseValue, nonce)
 				default:
 					probes = payload.BuildDifferentialProbeSet(domain, cls, args.BaseValue, nonce)
+				}
+				if callerMethod != "" {
+					for i := range probes {
+						if probes[i].Layer == "baseline" || (probes[i].Layer != "transport" && probes[i].Layer != "header_override") {
+							probes[i].Method = callerMethod
+						}
+					}
 				}
 				for i, cp := range args.CustomProbes {
 					if cp.ID == "" {
@@ -160,7 +179,7 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 						cp.TokenTested = cp.ID
 					}
 					if cp.Method == "" {
-						cp.Method = http.MethodGet
+						cp.Method = defaultMethod
 					}
 					probes = append(probes, cp)
 				}
@@ -389,7 +408,7 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 						if mut == "" {
 							mut = c.Payload
 						}
-						method := http.MethodGet
+						method := defaultMethod
 						paramIn := args.ParamIn
 						contentType := ""
 						headers := map[string]string(nil)
@@ -397,20 +416,26 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 							switch wave % 4 {
 							case 0:
 								paramIn = "json"
-								method = http.MethodPost
+								if callerMethod == "" {
+									method = http.MethodPost
+								}
 								contentType = "application/json"
 							case 1:
 								paramIn = "multipart"
-								method = http.MethodPost
+								if callerMethod == "" {
+									method = http.MethodPost
+								}
 								contentType = "multipart/form-data"
 							case 2:
 								paramIn = "form"
-								method = http.MethodPost
+								if callerMethod == "" {
+									method = http.MethodPost
+								}
 								contentType = "application/x-www-form-urlencoded"
 								headers = map[string]string{"X-HTTP-Method-Override": "PUT"}
 							default:
 								paramIn = "hpp"
-								method = http.MethodGet
+								method = defaultMethod
 							}
 						}
 						key := method + "|" + paramIn + "|" + mut

@@ -263,7 +263,7 @@ func (t *ToolSet) PlanReviewTools() []actool.CoreTool {
 		t.expandDigest(), t.listWorkerTraces(), t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(),
 		t.listGoals(),
 		t.listAssets(), t.listUntestedAssets(), t.listCompanies(),
-		t.blackboardGetState(), t.resolveChains(), t.lookupPlatformTaxonomy(),
+		t.blackboardGetState(), t.resolveChains(), t.lookupPlatformTaxonomy(), t.searchExperience(),
 		t.addHint(),
 		t.setIntentPriorityTool(), t.pauseIntentTool(), t.resumeIntentTool(),
 		t.steerWorkTool(), t.killWorkTool(),

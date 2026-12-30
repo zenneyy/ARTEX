@@ -28,6 +28,7 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/resource"
@@ -175,14 +176,18 @@ func (t *ToolSet) getVuln() actool.CoreTool {
 			"配套 versionEndExcluding / versionStartIncluding 等区间字段表达影响范围）、"+
 			"references（利用/公告/补丁链接）。用它判断目标版本是否命中、以及去哪找现成利用。",
 		obj(map[string]any{
-			"cve_id": str("CVE 编号，如 CVE-2021-41773"),
+			"cve_id":  str("CVE 或 GHSA/OSV 编号，如 CVE-2021-41773 或 GHSA-xxxx-xxxx-xxxx"),
+			"product": str("可选组件名，配合 version 用 GHSA/OSV 区间判定受影响状态"),
+			"version": str("可选目标版本号，用 GhsaVersionAffected 评估是否落在受影响区间内"),
 		}, "cve_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if vulnintelStore == nil {
 				return actool.Errorf("get_vuln 未启用: 漏洞情报库未初始化"), nil
 			}
 			var a struct {
-				CVEID string `json:"cve_id"`
+				CVEID   string `json:"cve_id"`
+				Product string `json:"product"`
+				Version string `json:"version"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("参数解析失败: " + err.Error()), nil
@@ -195,12 +200,56 @@ func (t *ToolSet) getVuln() actool.CoreTool {
 				return actool.Errorf("查询漏洞失败: " + err.Error()), nil
 			}
 			if d == nil {
-				if live := lookupLiveNVDCVEWithToolSet(ctx, t, a.CVEID); live != nil {
-					return jsonResult(live)
+				idUp := strings.ToUpper(strings.TrimSpace(a.CVEID))
+				if strings.HasPrefix(idUp, "CVE-") {
+					if live := lookupLiveNVDCVEWithToolSet(ctx, t, a.CVEID); live != nil {
+						if osv := lookupLiveOSVVulnWithToolSet(ctx, t, a.CVEID); osv != nil {
+							live["osv_packages"] = osv.Packages
+							if checks := evaluateGhsaPackagesAffected(osv.Packages, a.Product, a.Version); len(checks) > 0 {
+								live["version_checks"] = checks
+							}
+						}
+						return jsonResult(live)
+					}
+				}
+				if osv := lookupLiveOSVVulnWithToolSet(ctx, t, a.CVEID); osv != nil {
+					return jsonResult(buildOSVVulnResponse(osv, a.Product, a.Version))
 				}
 				return actool.Errorf(a.CVEID + " 不在情报库中（库只收录公开同步的数据源）"), nil
 			}
-			if skills := relatedSkillsFor(d.Cwes); len(skills) > 0 {
+			var checks []vulnintel.GhsaAffected
+			if strings.TrimSpace(a.Version) != "" {
+				var pkgs []vulnintel.GhsaPackage
+				for _, cr := range d.Criteria {
+					if pkg, ok := parseGHSACriteriaPackage(cr); ok {
+						pkgs = append(pkgs, pkg)
+					}
+				}
+				for _, vr := range d.VersionRanges {
+					if vr.Raw != "" {
+						pkgs = append(pkgs, vulnintel.GhsaPackage{
+							Ecosystem:      vr.Source,
+							Name:           vr.Product,
+							Range:          vr.Raw,
+							PatchedVersion: vr.EndExcluding,
+						})
+					}
+				}
+				checks = evaluateGhsaPackagesAffected(pkgs, a.Product, a.Version)
+			}
+			skills := relatedSkillsFor(d.Cwes)
+			if len(checks) > 0 {
+				out := map[string]any{
+					"detail":         d,
+					"version_checks": checks,
+				}
+				if len(skills) > 0 {
+					out["related_skills"] = skills
+					out["skill_note"] = "这些方法论 skill 打标了该漏洞的 CWE 编号——深挖验证前可用 Skill 工具加载对应维度（越权/注入/竞态等的验证步骤与证据要求）"
+				}
+				return jsonResult(out)
+			}
+			if len(skills) > 0 {
 				return jsonResult(vulnDetailWithSkills{
 					VulnDetail:    d,
 					RelatedSkills: skills,
@@ -342,7 +391,7 @@ func vulnIntelHTTPClient(ctx context.Context, t *ToolSet, rawURL string) (*http.
 	host := extractHostFromRawURL(rawURL)
 	prof := opsec.ActiveProfileForTarget(taskID, host)
 	tr := &http.Transport{
-		DialContext: sandbox.SSRFProtectedDialContext(true),
+		DialContext: sandbox.SSRFProtectedDialContext(!config.AllowInternalTargets()),
 	}
 	if proxyRaw != "" {
 		if !strings.Contains(proxyRaw, "://") {
@@ -387,6 +436,99 @@ func extractCWEsFromNVDObject(cveObj map[string]any) []string {
 		}
 	}
 	return out
+}
+
+var osvVulnIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$`)
+
+func evaluateGhsaPackagesAffected(pkgs []vulnintel.GhsaPackage, product, version string) []vulnintel.GhsaAffected {
+	ver := strings.TrimSpace(version)
+	if ver == "" || len(pkgs) == 0 {
+		return nil
+	}
+	prod := strings.TrimSpace(product)
+	var out []vulnintel.GhsaAffected
+	for _, pkg := range pkgs {
+		if prod != "" && !productMatchesAlias(pkg.Name, prod) && !strings.Contains(strings.ToLower(pkg.Name), strings.ToLower(prod)) {
+			continue
+		}
+		out = append(out, vulnintel.GhsaVersionAffected(pkg, ver))
+	}
+	return out
+}
+
+func buildOSVVulnResponse(f *vulnintel.GhsaFinding, product, version string) map[string]any {
+	if f == nil {
+		return nil
+	}
+	ranges := make([]vulnintel.VulnVersionRange, 0, len(f.Packages))
+	for _, pkg := range f.Packages {
+		ranges = append(ranges, vulnintel.VulnVersionRange{
+			Vendor:       pkg.Ecosystem,
+			Product:      pkg.Name,
+			EndExcluding: pkg.PatchedVersion,
+			Source:       "osv",
+			Raw:          pkg.Range,
+		})
+	}
+	out := map[string]any{
+		"cve_id":         f.ID,
+		"ghsa_id":        f.GHSID,
+		"title":          f.Title,
+		"severity":       f.Severity,
+		"references":     f.Refs,
+		"cwes":           f.Cwes,
+		"packages":       f.Packages,
+		"version_ranges": ranges,
+		"source":         "osv_live_fallback",
+	}
+	if checks := evaluateGhsaPackagesAffected(f.Packages, product, version); len(checks) > 0 {
+		out["version_checks"] = checks
+	}
+	if skills := relatedSkillsFor(f.Cwes); len(skills) > 0 {
+		out["related_skills"] = skills
+		out["skill_note"] = "这些方法论 skill 打标了该漏洞的 CWE 编号——深挖验证前可用 Skill 工具加载对应维度（越权/注入/竞态等的验证步骤与证据要求）"
+	}
+	return out
+}
+
+func lookupLiveOSVVulnWithToolSet(ctx context.Context, t *ToolSet, vulnID string) *vulnintel.GhsaFinding {
+	if strings.TrimSpace(os.Getenv("ARTEX_VULNINTEL_NO_LIVE")) == "1" {
+		return nil
+	}
+	id := strings.TrimSpace(vulnID)
+	if !osvVulnIDRE.MatchString(id) {
+		return nil
+	}
+	base := strings.TrimRight(strings.TrimSpace(config.Snapshot().Config.VulnIntel.OSVURL), "/")
+	if base == "" {
+		base = "https://api.osv.dev"
+	}
+	targetURL := base + "/v1/vulns/" + url.PathEscape(id)
+	blockPrivate := !config.AllowInternalTargets()
+	if err := sandbox.ValidateExternalURL(ctx, targetURL, false, blockPrivate); err != nil {
+		return nil
+	}
+	var proxyRaw string
+	if t != nil {
+		proxyRaw = strings.TrimSpace(t.egressProxy)
+	}
+	allowDirect := true
+	cli, err := vulnintel.NewOSVClientWithConfig(proxyRaw, vulnintel.Config{
+		OSVURL:              base,
+		AllowDirectFallback: &allowDirect,
+	})
+	if err != nil || cli == nil {
+		return nil
+	}
+	hc, _ := vulnIntelHTTPClient(ctx, t, targetURL)
+	cli.HTTP = hc
+	c, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	f, err := cli.FetchOSVVuln(c, id)
+	if err != nil || f == nil {
+		return nil
+	}
+	return f
 }
 
 // lookupLiveNVDCVE performs a bounded read-only NVD API v2 lookup when local vulnintelStore

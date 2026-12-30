@@ -802,6 +802,12 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	for k, v := range tb.settledChains {
 		settledSnap[k] = v
 	}
+	promotedSnap := make(map[string]bool, len(tb.promotedChains))
+	for k, iid := range tb.promotedChains {
+		if iid > 0 {
+			promotedSnap[k] = true
+		}
+	}
 	stagnation := tb.stagnationInfoLocked()
 	recentFailures := append([]FailureClassification(nil), tb.recentFailures...)
 	adaptationDirectives := append([]string(nil), tb.adaptationDirectives...)
@@ -912,6 +918,9 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 				sat = append(sat, branchSat...)
 			} else if len(branchSat) > 0 {
 				sat = append(sat, branchSat...)
+			} else {
+				unsat = append(unsat, req)
+				missingSet[key] = true
 			}
 		}
 		return sat, unsat
@@ -1520,7 +1529,8 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		evalGoalClass(goal)
 	}
 
-	// Rank ReadyChains deterministically by confidence reliability (verified/confirmed/certain > observed/firm > inferred/tentative) & hop count
+	// Rank ReadyChains deterministically: unpromoted chains first (avoiding stalls behind already-dispatched
+	// single-step primitives), then by confidence reliability (verified/confirmed/certain > observed/firm > inferred/tentative) & hop count.
 	confRank := func(c string) int {
 		switch strings.ToLower(strings.TrimSpace(c)) {
 		case "verified", "confirmed", "certain":
@@ -1532,6 +1542,10 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		}
 	}
 	sort.SliceStable(readyChains, func(i, j int) bool {
+		pi, pj := promotedSnap[readyChains[i].GoalPrimitive.ID], promotedSnap[readyChains[j].GoalPrimitive.ID]
+		if pi != pj {
+			return !pi
+		}
 		ci, cj := confRank(readyChains[i].GoalPrimitive.Confidence), confRank(readyChains[j].GoalPrimitive.Confidence)
 		if ci != cj {
 			return ci > cj

@@ -149,10 +149,11 @@ func TestRecentCriticalFiltersBySeverityAndKEV(t *testing.T) {
 	}{
 		{f64(9.8), false, true},
 		{f64(9.0), false, true},
-		{f64(8.9), false, false},
+		{f64(8.9), false, true},
+		{f64(7.0), false, true},
 		{f64(7.5), true, true}, // KEV 优先：已在野利用
+		{f64(6.9), false, false},
 		{f64(5.0), false, false},
-		{f64(8.5), false, false}, // 分数不够
 	}
 	for _, c := range cases {
 		if got := isRecentCritical(c.score, c.kev); got != c.wantOK {
@@ -171,8 +172,8 @@ func TestIsRecentCriticalHandlesMissingScore(t *testing.T) {
 
 // isRecentCritical 的返回值必须是「能进快通道」而不是「一定严重」。
 func TestRecentCriticalThresholdIsDocumented(t *testing.T) {
-	if recentCriticalScoreThreshold != 9.0 {
-		t.Errorf("快通道的分数门槛=%v，应为 9.0", recentCriticalScoreThreshold)
+	if recentCriticalScoreThreshold != 7.0 {
+		t.Errorf("快通道的分数门槛=%v，应为 7.0", recentCriticalScoreThreshold)
 	}
 }
 

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
@@ -167,6 +169,14 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 					"type":        "string",
 					"description": "Output path for the generated taint_candidates.json.",
 				},
+				"binary": map[string]any{
+					"type":        "string",
+					"description": "Optional compiled ELF binary path to resolve PIE-rebased sink RVAs into target_sinks.json.",
+				},
+				"target_sinks_json": map[string]any{
+					"type":        "string",
+					"description": "Optional output path for concolic-ready target_sinks.json (auto-defaults alongside out_json when binary is supplied).",
+				},
 				"asset_id": map[string]any{
 					"type":        "integer",
 					"description": "Associated asset ID for registering discovered primitives.",
@@ -176,10 +186,12 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
-				CallGraph string `json:"call_graph"`
-				SinkClass string `json:"sink_class"`
-				OutJSON   string `json:"out_json"`
-				AssetID   int64  `json:"asset_id"`
+				CallGraph       string `json:"call_graph"`
+				SinkClass       string `json:"sink_class"`
+				OutJSON         string `json:"out_json"`
+				Binary          string `json:"binary"`
+				TargetSinksJSON string `json:"target_sinks_json"`
+				AssetID         int64  `json:"asset_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
@@ -195,15 +207,47 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 			if in.OutJSON, pErr = t.resolveConfinedBinToolPath(ctx, in.OutJSON, "", true); pErr != nil {
 				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
+			if in.Binary != "" {
+				if in.Binary, pErr = t.resolveConfinedBinToolPath(ctx, in.Binary, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+				if strings.TrimSpace(in.TargetSinksJSON) == "" {
+					in.TargetSinksJSON = filepath.Join(filepath.Dir(in.OutJSON), "target_sinks.json")
+				}
+			}
+			if in.TargetSinksJSON != "" {
+				if in.TargetSinksJSON, pErr = t.resolveConfinedBinToolPath(ctx, in.TargetSinksJSON, "", true); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			// Step A: Run interprocedural taint propagation
 			taintScript := resolveSkillScript("skills", "cpg-taint", "scripts", "interprocedural_taint.py")
-			args := []string{taintScript, "--call-graph", in.CallGraph, "--out-json", in.OutJSON}
+			useWSL := in.Binary != "" && shouldUseWSLForTarget(in.Binary)
+			conv := func(p string) string {
+				if useWSL && p != "" {
+					return toWSLPath(p)
+				}
+				return p
+			}
+			args := []string{conv(taintScript), "--call-graph", conv(in.CallGraph), "--out-json", conv(in.OutJSON)}
 			if in.SinkClass != "" {
 				args = append(args, "--sink-class", in.SinkClass)
 			}
+			if in.Binary != "" {
+				args = append(args, "--binary", conv(in.Binary))
+			}
+			if in.TargetSinksJSON != "" {
+				args = append(args, "--target-sinks-json", conv(in.TargetSinksJSON))
+			}
 
-			out, err := t.runTaskPythonTool(ctx, filepath.Dir(in.OutJSON), args, nil)
+			var out []byte
+			var err error
+			if useWSL {
+				out, err = t.runWSLPythonTool(ctx, args, nil, 120*time.Second)
+			} else {
+				out, err = t.runTaskPythonTool(ctx, filepath.Dir(in.OutJSON), args, nil)
+			}
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Interprocedural taint engine failed: %v", err),
@@ -216,6 +260,7 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 				TotalCandidates  int    `json:"total_candidates"`
 				UnmitigatedCount int    `json:"unmitigated_count"`
 				SanitizedCount   int    `json:"sanitized_count"`
+				TargetSinksJSON  string `json:"target_sinks_json"`
 				Candidates       []struct {
 					CandidateID  string   `json:"candidate_id"`
 					VulnClass    string   `json:"vuln_class"`
@@ -234,6 +279,17 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 
 			if parseErr := json.Unmarshal(out, &taintRes); parseErr != nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
+			}
+			resolvedTargetSinks := fromWSLPath(taintRes.TargetSinksJSON)
+			if resolvedTargetSinks == "" && in.TargetSinksJSON != "" {
+				if fi, sErr := os.Stat(in.TargetSinksJSON); sErr == nil && fi.Mode().IsRegular() {
+					resolvedTargetSinks = in.TargetSinksJSON
+				}
+			}
+			if resolvedTargetSinks != "" {
+				if rt := t.CRSRuntime(); rt != nil {
+					rt.SetTargetSinksJSON(resolvedTargetSinks)
+				}
 			}
 
 			// Step B: Rank and extract source slices
@@ -311,9 +367,14 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 				}, false)
 				registeredPrimitives = append(registeredPrimitives, prim)
 			}
-			forwarded := forwardStaticSinksToFuzzers(t, "cpg_find_interprocedural_taint", nil, sinkCalls, collectCPGEndpoints(t, routeCands...))
+			lang := inferNativeLangFromFiles(sinkFiles...)
+			var binTargets []string
+			if in.Binary != "" && len(sinkCalls) > 0 {
+				binTargets = append(binTargets, in.Binary)
+			}
+			forwarded := forwardStaticSinksToFuzzersWithLang(t, "cpg_find_interprocedural_taint", lang, nil, sinkCalls, collectCPGEndpoints(t, routeCands...), binTargets...)
 
-			return jsonResult(map[string]any{
+			outMap := map[string]any{
 				"status":                "success",
 				"total_candidates":      taintRes.TotalCandidates,
 				"unmitigated_count":     taintRes.UnmitigatedCount,
@@ -323,7 +384,11 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 				"candidates":            taintRes.Candidates,
 				"registered_primitives": registeredPrimitives,
 				"forwarded_to_fuzzers":  forwarded,
-			})
+			}
+			if resolvedTargetSinks != "" {
+				outMap["target_sinks_json"] = resolvedTargetSinks
+			}
+			return jsonResult(outMap)
 		},
 	)
 }
@@ -457,6 +522,7 @@ func (t *ToolSet) cpgScanTaintPaths() actool.CoreTool {
 			}
 
 			var sinkTokens []string
+			var sinkFiles []string
 			var endpoints []string
 			for _, path := range res.UnmitigatedPaths {
 				if path.TaintedVar != "" {
@@ -465,11 +531,14 @@ func (t *ToolSet) cpgScanTaintPaths() actool.CoreTool {
 				if path.Sink != "" {
 					sinkTokens = append(sinkTokens, path.Sink)
 				}
+				if path.File != "" {
+					sinkFiles = append(sinkFiles, path.File)
+				}
 				if strings.HasPrefix(path.Source, "/") {
 					endpoints = append(endpoints, path.Source)
 				}
 			}
-			forwarded := forwardStaticSinksToFuzzers(t, "cpg_scan_taint_paths", nil, sinkTokens, collectCPGEndpoints(t, endpoints...))
+			forwarded := forwardStaticSinksToFuzzersWithLang(t, "cpg_scan_taint_paths", inferNativeLangFromFiles(sinkFiles...), nil, sinkTokens, collectCPGEndpoints(t, endpoints...))
 
 			outMap := map[string]any{
 				"status":                "success",
@@ -770,9 +839,15 @@ func (t *ToolSet) cpgGenerateVulnerabilityHypotheses() actool.CoreTool {
 				registeredPrimitives = append(registeredPrimitives, prim)
 			}
 			var routeCands []string
+			var hypFiles []string
+			for _, hyp := range rankRes.RankedHypotheses {
+				if hyp.TargetFile != "" {
+					hypFiles = append(hypFiles, hyp.TargetFile)
+				}
+			}
 			routeCands = append(routeCands, hypOps...)
 			routeCands = append(routeCands, hypFuncs...)
-			forwarded := forwardStaticSinksToFuzzers(t, "cpg_hypotheses", hypOps, hypFuncs, collectCPGEndpoints(t, routeCands...))
+			forwarded := forwardStaticSinksToFuzzersWithLang(t, "cpg_hypotheses", inferNativeLangFromFiles(hypFiles...), hypOps, hypFuncs, collectCPGEndpoints(t, routeCands...))
 
 			recommendedFollowups := make([]map[string]any, 0, minInt(len(rankRes.RankedHypotheses), 8))
 			for _, hyp := range rankRes.RankedHypotheses {
@@ -850,7 +925,11 @@ func (t *ToolSet) cpgAnalyzeRootCause() actool.CoreTool {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 
-			report, err := t.CrashRegistry().AnalyzeRootCause(ctx, in.SourceFile, in.Line, in.VulnClass, in.Variable)
+			var pErr error
+			if in.SourceFile, pErr = t.resolveConfinedBinToolPath(ctx, in.SourceFile, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			report, err := t.CrashRegistry().analyzeRootCauseWithToolSet(ctx, t, in.SourceFile, in.Line, in.VulnClass, in.Variable)
 			if err != nil {
 				return jsonResult(map[string]any{"error": err.Error()})
 			}

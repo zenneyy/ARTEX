@@ -11,9 +11,13 @@ import (
 	"github.com/Autumn-27/artex/sandbox"
 )
 
-// DefaultBenchmarkIterations is the shared fallback iteration count across
-// BenchmarkRequest and VerifyDualCriteria's Criterion 3 benchmark gate.
-const DefaultBenchmarkIterations = 5
+// DefaultBenchmarkIterations, DefaultBenchmarkCPUPct, and DefaultBenchmarkRSSPct
+// are the shared fallback thresholds across BenchmarkRequest and VerifyDualCriteria.
+const (
+	DefaultBenchmarkIterations = 10
+	DefaultBenchmarkCPUPct     = 5.0
+	DefaultBenchmarkRSSPct     = 10.0
+)
 
 // BenchmarkRequest specifies inputs for micro-benchmark overhead profiling.
 type BenchmarkRequest struct {
@@ -38,6 +42,7 @@ type BenchmarkReceipt struct {
 	UnpatchedRSSKB  int64   `json:"unpatched_rss_kb"`
 	PatchedRSSKB    int64   `json:"patched_rss_kb"`
 	RSSDeltaPct     float64 `json:"rss_delta_pct"`
+	RSSMeasured     bool    `json:"rss_measured"`
 	ThresholdCPUPct float64 `json:"threshold_cpu_pct"`
 	ThresholdRSSPct float64 `json:"threshold_rss_pct"`
 	Iterations      int     `json:"iterations"`
@@ -61,12 +66,16 @@ func buildBenchmarkArgs(scriptPath string, req BenchmarkRequest) []string {
 		iters = DefaultBenchmarkIterations
 	}
 	args = append(args, "--iterations", strconv.Itoa(iters))
-	if req.CPUThresholdPct > 0 {
-		args = append(args, "--cpu-threshold", fmt.Sprintf("%.2f", req.CPUThresholdPct))
+	cpuThr := req.CPUThresholdPct
+	if cpuThr <= 0 {
+		cpuThr = DefaultBenchmarkCPUPct
 	}
-	if req.RSSThresholdPct > 0 {
-		args = append(args, "--rss-threshold", fmt.Sprintf("%.2f", req.RSSThresholdPct))
+	args = append(args, "--cpu-threshold", fmt.Sprintf("%.2f", cpuThr))
+	rssThr := req.RSSThresholdPct
+	if rssThr <= 0 {
+		rssThr = DefaultBenchmarkRSSPct
 	}
+	args = append(args, "--rss-threshold", fmt.Sprintf("%.2f", rssThr))
 	return args
 }
 

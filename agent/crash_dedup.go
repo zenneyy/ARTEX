@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/guard"
 )
 
 // ─── Crash Data Structures ───────────────────────────────────────────────
@@ -45,19 +47,23 @@ type NormalizedTrace struct {
 
 // CrashCluster groups duplicate crashes sharing an identical canonical signature.
 type CrashCluster struct {
-	ClusterID       string           `json:"cluster_id"`
-	Signature       string           `json:"signature"`
-	CrashType       string           `json:"crash_type"`
-	PrimitiveClass  string           `json:"primitive_class"`
-	Exploitability  string           `json:"exploitability"`
-	FaultSite       string           `json:"fault_site"`
-	PrimarySeedPath string           `json:"primary_seed_path"`
-	PrimarySeedSize int64            `json:"primary_seed_size"`
-	DuplicateSeeds  []string         `json:"duplicate_seeds"`
-	HitCount        int              `json:"hit_count"`
-	Trace           *NormalizedTrace `json:"trace"`
-	FirstSeen       time.Time        `json:"first_seen"`
-	LastSeen        time.Time        `json:"last_seen"`
+	ClusterID       string                   `json:"cluster_id"`
+	Signature       string                   `json:"signature"`
+	CrashType       string                   `json:"crash_type"`
+	PrimitiveClass  string                   `json:"primitive_class"`
+	Exploitability  string                   `json:"exploitability"`
+	FaultSite       string                   `json:"fault_site"`
+	FaultPC         string                   `json:"fault_pc,omitempty"`
+	Controllability string                   `json:"controllability,omitempty"`
+	CyclicOffset    *int                     `json:"cyclic_offset,omitempty"`
+	RootCause       *FaultLocalizationReport `json:"root_cause,omitempty"`
+	PrimarySeedPath string                   `json:"primary_seed_path"`
+	PrimarySeedSize int64                    `json:"primary_seed_size"`
+	DuplicateSeeds  []string                 `json:"duplicate_seeds"`
+	HitCount        int                      `json:"hit_count"`
+	Trace           *NormalizedTrace         `json:"trace"`
+	FirstSeen       time.Time                `json:"first_seen"`
+	LastSeen        time.Time                `json:"last_seen"`
 }
 
 // FaultLocationSite identifies a specific code location with statement.
@@ -90,6 +96,7 @@ const (
 
 // CrashBucketRegistry provides thread-safe clustering and deduplication of crash dumps.
 type CrashBucketRegistry struct {
+	taskID   int64
 	clusters map[string]*CrashCluster
 	mu       sync.RWMutex
 }
@@ -125,7 +132,10 @@ func TaskCrashRegistry(taskID int64) *CrashBucketRegistry {
 		taskCrashOrder = taskCrashOrder[1:]
 		delete(taskCrashRegistries, oldest)
 	}
-	r := NewCrashBucketRegistry()
+	r := &CrashBucketRegistry{
+		taskID:   taskID,
+		clusters: make(map[string]*CrashCluster),
+	}
 	taskCrashRegistries[taskID] = r
 	taskCrashOrder = append(taskCrashOrder, taskID)
 	return r
@@ -137,6 +147,16 @@ func cloneCrashCluster(c *CrashCluster) *CrashCluster {
 	}
 	cp := *c
 	cp.DuplicateSeeds = append([]string(nil), c.DuplicateSeeds...)
+	if c.CyclicOffset != nil {
+		off := *c.CyclicOffset
+		cp.CyclicOffset = &off
+	}
+	if c.RootCause != nil {
+		rc := *c.RootCause
+		rc.TaintedVariables = append([]string(nil), c.RootCause.TaintedVariables...)
+		rc.SliceLines = append([]int(nil), c.RootCause.SliceLines...)
+		cp.RootCause = &rc
+	}
 	if c.Trace != nil {
 		tr := *c.Trace
 		if c.Trace.PrimaryStack != nil {
@@ -465,15 +485,109 @@ func (r *CrashBucketRegistry) Reset() {
 	r.clusters = make(map[string]*CrashCluster)
 }
 
+// AttachTriageAndRootCause enriches an existing crash cluster with debugger triage and CPG root-cause data.
+func (r *CrashBucketRegistry) AttachTriageAndRootCause(sig, faultPC, controllability string, offset *int, rc *FaultLocalizationReport) {
+	if r == nil || strings.TrimSpace(sig) == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.clusters[sig]
+	if !ok || c == nil {
+		return
+	}
+	if strings.TrimSpace(faultPC) != "" {
+		c.FaultPC = strings.TrimSpace(faultPC)
+	}
+	if strings.TrimSpace(controllability) != "" {
+		c.Controllability = strings.TrimSpace(controllability)
+	}
+	if offset != nil {
+		v := *offset
+		c.CyclicOffset = &v
+	}
+	if rc != nil {
+		cp := *rc
+		cp.TaintedVariables = append([]string(nil), rc.TaintedVariables...)
+		cp.SliceLines = append([]int(nil), rc.SliceLines...)
+		c.RootCause = &cp
+	}
+}
+
+// RestoreClusters merges persisted crash clusters from crs_checkpoint.json without overwriting newer entries.
+func (r *CrashBucketRegistry) RestoreClusters(clusters []*CrashCluster) int {
+	if r == nil || len(clusters) == 0 {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.clusters == nil {
+		r.clusters = make(map[string]*CrashCluster)
+	}
+	restored := 0
+	for _, cl := range clusters {
+		if cl == nil {
+			continue
+		}
+		sig := strings.TrimSpace(cl.Signature)
+		if sig == "" {
+			sig = strings.TrimSpace(cl.ClusterID)
+		}
+		if sig == "" {
+			continue
+		}
+		if _, exists := r.clusters[sig]; exists {
+			continue
+		}
+		evictOldestCrashClusterLocked(r.clusters)
+		cp := cloneCrashCluster(cl)
+		cp.Signature = sig
+		if cp.ClusterID == "" {
+			cp.ClusterID = sig
+		}
+		if cp.DuplicateSeeds == nil {
+			cp.DuplicateSeeds = make([]string, 0)
+		}
+		r.clusters[sig] = cp
+		restored++
+	}
+	return restored
+}
+
 // AnalyzeRootCause performs AST/CPG backward slicing to pinpoint the introducing root cause site.
 func (r *CrashBucketRegistry) AnalyzeRootCause(ctx context.Context, sourceFile string, line int, vulnClass string, faultVar string) (*FaultLocalizationReport, error) {
+	return r.analyzeRootCauseWithToolSet(ctx, nil, sourceFile, line, vulnClass, faultVar)
+}
+
+func (r *CrashBucketRegistry) analyzeRootCauseWithToolSet(ctx context.Context, t *ToolSet, sourceFile string, line int, vulnClass string, faultVar string) (*FaultLocalizationReport, error) {
 	trimmedSrc := strings.TrimSpace(sourceFile)
 	if trimmedSrc == "" || line <= 0 {
 		return nil, fmt.Errorf("valid source_file and positive line are required")
 	}
-	resolvedSrc, err := filepath.EvalSymlinks(filepath.Clean(trimmedSrc))
+	if guard.IsUnsafePartialOrRootedPath(trimmedSrc) {
+		return nil, fmt.Errorf("unsafe source_file path %q", trimmedSrc)
+	}
+	baseDir := ""
+	if t != nil {
+		baseDir = strings.TrimSpace(t.runDir)
+	}
+	if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+		if reason, blocked := pp.ValidatePath(trimmedSrc, baseDir, false); blocked {
+			return nil, fmt.Errorf("%s", reason)
+		}
+	}
+	cand := trimmedSrc
+	if !filepath.IsAbs(cand) && baseDir != "" {
+		cand = filepath.Join(baseDir, cand)
+	}
+	resolvedSrc, err := filepath.EvalSymlinks(filepath.Clean(cand))
 	if err != nil {
 		return nil, fmt.Errorf("invalid source_file %q: %w", trimmedSrc, err)
+	}
+	if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+		if reason, blocked := pp.ValidatePath(resolvedSrc, baseDir, false); blocked {
+			return nil, fmt.Errorf("%s", reason)
+		}
 	}
 	fi, serr := os.Stat(resolvedSrc)
 	if serr != nil || !fi.Mode().IsRegular() {
@@ -492,7 +606,15 @@ func (r *CrashBucketRegistry) AnalyzeRootCause(ctx context.Context, sourceFile s
 		args = append(args, "--variable", faultVar)
 	}
 
-	out, err := runPythonTool(ctx, "", args, nil)
+	runnerTS := t
+	if runnerTS == nil {
+		var tid int64
+		if r != nil {
+			tid = r.taskID
+		}
+		runnerTS = &ToolSet{taskID: tid}
+	}
+	out, err := runnerTS.runTaskPythonTool(ctx, filepath.Dir(resolvedSrc), args, nil)
 	if err != nil {
 		return nil, fmt.Errorf("root cause analyzer failed: %w, out: %s", err, string(out))
 	}

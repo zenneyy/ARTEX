@@ -164,13 +164,22 @@ func (t *ToolSet) forgeSynthesizePoV() actool.CoreTool {
 				for _, p := range pg.List() {
 					srcTool, _ := p.Context["source_tool"].(string)
 					switch srcTool {
-					case "forge_dissect_binary_crash", "forge_find_gadgets", "forge_model_heap_layout":
+					case "forge_dissect_binary_crash", "forge_find_gadgets", "forge_model_heap_layout", "debugger_triage_binary":
 						upstreamForgeCtx = append(upstreamForgeCtx, map[string]any{
 							"primitive_id": p.ID,
 							"source_tool":  srcTool,
 							"name":         p.Name,
 							"context":      p.Context,
 						})
+					case "fuzz_start_daemon":
+						if _, hasPC := p.Context["fault_pc"]; hasPC || p.Context["root_cause_file"] != nil {
+							upstreamForgeCtx = append(upstreamForgeCtx, map[string]any{
+								"primitive_id": p.ID,
+								"source_tool":  srcTool,
+								"name":         p.Name,
+								"context":      p.Context,
+							})
+						}
 					}
 				}
 			}
@@ -322,10 +331,13 @@ func (t *ToolSet) forgeFindGadgets() actool.CoreTool {
 							Value: filepath.Base(in.Binary),
 						}},
 						Context: map[string]any{
-							"source_tool": "forge_find_gadgets",
-							"binary":      in.Binary,
-							"offset":      res["offset"],
-							"find_offset": in.FindOffset,
+							"source_tool":  "forge_find_gadgets",
+							"binary":       in.Binary,
+							"offset":       res["offset"],
+							"find_offset":  in.FindOffset,
+							"gadget_count": res["gadget_count"],
+							"gadgets":      res["gadgets"],
+							"chains":       res["chains"],
 						},
 					}, false)
 				}

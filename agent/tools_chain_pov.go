@@ -533,6 +533,20 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 			}
 
 			// Evaluate final-step deterministic oracle.
+			hasOracleAssertion := len(in.Oracle.ExpectStatus) > 0 ||
+				strings.TrimSpace(in.Oracle.BodyContains) != "" ||
+				strings.TrimSpace(in.Oracle.JSONPath) != "" ||
+				in.Oracle.DiffFromStep > 0 ||
+				strings.TrimSpace(in.Oracle.HeaderContains) != "" ||
+				in.Oracle.ExitCode != nil ||
+				in.Oracle.MinBodyBytes > 0
+			if !hasOracleAssertion {
+				return jsonResult(map[string]any{
+					"verified": false,
+					"reason":   "oracle 断言不能为空：至少需要提供 expect_status、body_contains、json_path、diff_from_step、header_contains、exit_code 或 min_body_bytes 中的一项",
+					"steps":    stepResults,
+				})
+			}
 			if len(in.Oracle.ExpectStatus) > 0 && !intInSlice(lastStatus, in.Oracle.ExpectStatus) {
 				return jsonResult(map[string]any{
 					"verified": false,
@@ -641,7 +655,11 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 				}
 				if gid := strings.TrimSpace(in.ChainGoalPrimitiveID); gid != "" {
 					pg.UpdateConfidence(gid, "verified")
+					pg.UpdateState(gid, "consumed")
 				}
+			}
+			if gid := strings.TrimSpace(in.ChainGoalPrimitiveID); gid != "" {
+				GetTaskBlackboard(t.taskID).MarkChainSettled(gid)
 			}
 			if rt := t.CRSRuntime(); rt != nil {
 				rt.EmitEvent("crs_chain_pov_verified", in.Title, marker)

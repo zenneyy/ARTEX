@@ -111,6 +111,10 @@ func isChainEnablerDim(dim string) bool {
 // to avoid spending Reporter credits, it still dispatches one focused escalation intent to
 // hunt for the missing chain link (UUID leak, sibling APIs, privilege escalation) toward P1-P3.
 func (t *ToolSet) dispatchChainIntent(vulnclass, name, summary, severity string, assetIDs []int64, findingNodeID, intentID int64, missing []string) (int64, string) {
+	return t.dispatchChainIntentForPrimitive(vulnclass, name, summary, severity, assetIDs, findingNodeID, intentID, missing, "")
+}
+
+func (t *ToolSet) dispatchChainIntentForPrimitive(vulnclass, name, summary, severity string, assetIDs []int64, findingNodeID, intentID int64, missing []string, primID string) (int64, string) {
 	sev := strings.ToLower(strings.TrimSpace(severity))
 	if sev == "info" || sev == "informative" || sev == "p5" || sev == "none" {
 		return 0, ""
@@ -136,6 +140,63 @@ func (t *ToolSet) dispatchChainIntent(vulnclass, name, summary, severity string,
 			return 0, ""
 		}
 	}
+	// Resolve associated single-step primitive ID when not explicitly passed, so
+	// chain.go:dispatchChainIntent and Pass-1 ReadyChains / PromoteTaskExploitChain coordinate on one intent.
+	primID = strings.TrimSpace(primID)
+	if primID == "" && findingNodeID > 0 {
+		if pg := t.PrimitiveGraph(); pg != nil {
+			for _, p := range pg.List() {
+				if p.SourceNode == findingNodeID {
+					primID = p.ID
+					break
+				}
+			}
+		}
+	}
+	if primID != "" && t.taskID > 0 {
+		tb := GetTaskBlackboard(t.taskID)
+		if tb.IsChainSettled(primID) {
+			return 0, fmt.Sprintf("原语 %s 利用链已在黑板完成结算，跳过重复续跳。", primID)
+		}
+		if existingIID, promoted := tb.IsChainPromoted(primID); promoted && existingIID > 0 && t.ts != nil {
+			if n, nerr := t.ts.GetNode(existingIID); nerr == nil && n != nil {
+				switch n.State {
+				case "open", "running":
+					return existingIID, fmt.Sprintf("原语 %s 利用链已由意图 #%d 推进，跳过重复派发。", primID, existingIID)
+				case "done":
+					tb.MarkChainSettled(primID)
+					return 0, fmt.Sprintf("原语 %s 利用链意图 #%d 已完成，跳过重复派发。", primID, existingIID)
+				}
+			}
+		}
+	}
+	if t.ts != nil && primID != "" {
+		if existing, lerr := t.ts.ListByKind(db.KindIntent, 500); lerr == nil {
+			marker := "primitive " + primID
+			for _, n := range existing {
+				if n == nil || (n.State != "open" && n.State != "running" && n.State != "done") {
+					continue
+				}
+				var p struct {
+					GoalPrimitiveID string `json:"goal_primitive_id"`
+				}
+				_ = json.Unmarshal(n.Payload, &p)
+				if p.GoalPrimitiveID == primID || strings.Contains(string(n.Payload), marker) {
+					if n.State == "done" {
+						if t.taskID > 0 {
+							GetTaskBlackboard(t.taskID).MarkChainSettled(primID)
+						}
+						return 0, fmt.Sprintf("原语 %s 利用链意图 #%d 已完成，跳过重复派发。", primID, n.ID)
+					}
+					if t.taskID > 0 {
+						GetTaskBlackboard(t.taskID).MarkChainPromoted(primID, n.ID)
+					}
+					return n.ID, fmt.Sprintf("原语 %s 利用链已由意图 #%d 推进，跳过重复派发。", primID, n.ID)
+				}
+			}
+		}
+	}
+
 	// 证据缺口优先：高/危漏洞只有“存在性”时，续跳第一目标是把危害证明补齐。
 	if len(missing) > 0 {
 		goal = "补齐该漏洞的完整危害证据：" + strings.Join(missing, "、") +
@@ -165,7 +226,10 @@ func (t *ToolSet) dispatchChainIntent(vulnclass, name, summary, severity string,
 		label = trimForSummary(strings.TrimSpace(summary), 40)
 	}
 	sum := fmt.Sprintf("利用「%s」继续打穿：%s", trimForSummary(label, 40), goal)
-	it := intentItem{Summary: sum, Dimension: nextDim, Specialist: specialist, Priority: 8}
+	if primID != "" {
+		sum += fmt.Sprintf(" (primitive %s)", primID)
+	}
+	it := intentItem{Summary: sum, Dimension: nextDim, Specialist: specialist, Priority: 8, GoalPrimitiveID: primID}
 	for _, id := range assetIDs {
 		if raw, err := json.Marshal(id); err == nil {
 			it.AssetIDs = append(it.AssetIDs, raw)
@@ -179,6 +243,9 @@ func (t *ToolSet) dispatchChainIntent(vulnclass, name, summary, severity string,
 	id, err := t.addOneIntent(it)
 	if err != nil {
 		return 0, "攻击链续跳未派： " + err.Error()
+	}
+	if primID != "" && t.taskID > 0 {
+		GetTaskBlackboard(t.taskID).MarkChainPromoted(primID, id)
 	}
 	return id, fmt.Sprintf("已自动派继任意图 #%d（维度=%s）：从「漏洞存在」推进到「拿到影响」。", id, nextDim)
 }

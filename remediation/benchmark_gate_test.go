@@ -118,8 +118,11 @@ func TestBuildBenchmarkArgs_ConsistentDefaultIterations(t *testing.T) {
 		PatchedBinary:   "/tmp/p",
 	})
 	joined := strings.Join(args, " ")
-	want := "--iterations " + strings.TrimSpace("5")
-	if DefaultBenchmarkIterations != 5 || !strings.Contains(joined, want) {
+	want := "--iterations 10"
+	if DefaultBenchmarkIterations != 10 || !strings.Contains(joined, want) {
 		t.Fatalf("expected default iterations %d in args %v", DefaultBenchmarkIterations, args)
+	}
+	if !strings.Contains(joined, "--cpu-threshold 5.00") || !strings.Contains(joined, "--rss-threshold 10.00") {
+		t.Fatalf("expected default 5.00 CPU and 10.00 RSS thresholds in args %v", args)
 	}
 }

@@ -775,6 +775,23 @@ func (m *FuzzManager) maybeTriggerPlateauEscape(sess *managedFuzzSession, sessio
 	}()
 }
 
+// SessionBinary returns the binary path associated with sessionID if present.
+func (m *FuzzManager) SessionBinary(sessionID string) string {
+	if m == nil || sessionID == "" {
+		return ""
+	}
+	m.mu.RLock()
+	sess, ok := m.sessions[sessionID]
+	m.mu.RUnlock()
+	if !ok || sess == nil {
+		return ""
+	}
+	sess.mu.Lock()
+	bin := sess.binary
+	sess.mu.Unlock()
+	return bin
+}
+
 // GetStatus returns the latest telemetry for a session.
 func (m *FuzzManager) GetStatus(sessionID string) (*FuzzTelemetry, error) {
 	m.mu.RLock()

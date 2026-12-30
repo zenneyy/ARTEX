@@ -341,14 +341,22 @@ func collectNormalizedTreeFiles(rootDir string) map[string]string {
 	return out
 }
 
-// buildCompactUnifiedDiff produces a valid unified diff hunk for modified/added/removed files
+// buildCompactUnifiedDiff produces a valid 3-line-context unified diff for modified/added/removed files
 // purely in Go so Tier 2 & Tier 3 comparisons have zero external diff binary requirements.
 func buildCompactUnifiedDiff(relPath, oldText, newText string) string {
-	if oldText == newText {
+	oldNorm := strings.ReplaceAll(oldText, "\r\n", "\n")
+	newNorm := strings.ReplaceAll(newText, "\r\n", "\n")
+	if oldNorm == newNorm {
 		return ""
 	}
-	oldLines := strings.Split(strings.ReplaceAll(oldText, "\r\n", "\n"), "\n")
-	newLines := strings.Split(strings.ReplaceAll(newText, "\r\n", "\n"), "\n")
+	oldLines := strings.Split(oldNorm, "\n")
+	newLines := strings.Split(newNorm, "\n")
+	if len(oldLines) > 0 && oldLines[len(oldLines)-1] == "" {
+		oldLines = oldLines[:len(oldLines)-1]
+	}
+	if len(newLines) > 0 && newLines[len(newLines)-1] == "" {
+		newLines = newLines[:len(newLines)-1]
+	}
 	prefix := 0
 	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
 		prefix++
@@ -358,19 +366,55 @@ func buildCompactUnifiedDiff(relPath, oldText, newText string) string {
 		oldLines[len(oldLines)-1-suffix] == newLines[len(newLines)-1-suffix] {
 		suffix++
 	}
+
+	const ctxLines = 3
+	ctxBeforeStart := prefix - ctxLines
+	if ctxBeforeStart < 0 {
+		ctxBeforeStart = 0
+	}
+	oldChangeEnd := len(oldLines) - suffix
+	newChangeEnd := len(newLines) - suffix
+	ctxAfterEndOld := oldChangeEnd + ctxLines
+	if ctxAfterEndOld > len(oldLines) {
+		ctxAfterEndOld = len(oldLines)
+	}
+	ctxAfterEndNew := newChangeEnd + ctxLines
+	if ctxAfterEndNew > len(newLines) {
+		ctxAfterEndNew = len(newLines)
+	}
+
+	oldSpan := ctxAfterEndOld - ctxBeforeStart
+	newSpan := ctxAfterEndNew - ctxBeforeStart
+	oldStart := ctxBeforeStart + 1
+	newStart := ctxBeforeStart + 1
+	if oldSpan == 0 {
+		oldStart = ctxBeforeStart
+	}
+	if newSpan == 0 {
+		newStart = ctxBeforeStart
+	}
+
 	var b strings.Builder
 	fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", relPath, relPath)
-	oldChanged := oldLines[prefix : len(oldLines)-suffix]
-	newChanged := newLines[prefix : len(newLines)-suffix]
-	fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", prefix+1, len(oldChanged), prefix+1, len(newChanged))
-	for _, l := range oldChanged {
-		b.WriteByte('-')
-		b.WriteString(l)
+	fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", oldStart, oldSpan, newStart, newSpan)
+	for i := ctxBeforeStart; i < prefix; i++ {
+		b.WriteByte(' ')
+		b.WriteString(oldLines[i])
 		b.WriteByte('\n')
 	}
-	for _, l := range newChanged {
+	for i := prefix; i < oldChangeEnd; i++ {
+		b.WriteByte('-')
+		b.WriteString(oldLines[i])
+		b.WriteByte('\n')
+	}
+	for i := prefix; i < newChangeEnd; i++ {
 		b.WriteByte('+')
-		b.WriteString(l)
+		b.WriteString(newLines[i])
+		b.WriteByte('\n')
+	}
+	for i := oldChangeEnd; i < ctxAfterEndOld; i++ {
+		b.WriteByte(' ')
+		b.WriteString(oldLines[i])
 		b.WriteByte('\n')
 	}
 	return b.String()
@@ -1179,6 +1223,7 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 			"new_text":         str("可选（Tier3）：新版文本（schema/IaC/manifest/JS）"),
 			"old_file":         str("可选（Tier3）：任务目录或 uploads 内旧版文件路径（支持 .apk/.aab 自动提取 AndroidManifest.xml、.crx/.xpi 自动提取 manifest.json、OpenAPI/Swagger、K8s/IaC/JS 文件）"),
 			"new_file":         str("可选（Tier3）：任务目录或 uploads 内新版文件路径（与 old_file 配对对比）"),
+			"project_dir":      str("可选：本地完整源码根目录（用于 1-2 跳 caller/callee 调用链解析；省略时自动检测工作区源码）"),
 			"target_base_url":  str("可选：当前测试目标 URL（用于把生成的 DiffEvent 与目标关联）"),
 		}),
 		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
@@ -1194,6 +1239,7 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 				NewText         string   `json:"new_text"`
 				OldFile         string   `json:"old_file"`
 				NewFile         string   `json:"new_file"`
+				ProjectDir      string   `json:"project_dir"`
 				TargetBaseURL   string   `json:"target_base_url"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
@@ -1308,7 +1354,7 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 				candidates := ExtractPatchRefCandidates(rawRefs)
 				var combinedPatch strings.Builder
 				for _, pURL := range candidates {
-					if len(patchSources) >= 2 || combinedPatch.Len() >= maxUpstreamPatchBytes {
+					if combinedPatch.Len() >= maxUpstreamPatchBytes {
 						break
 					}
 					if b, ferr := fetchAllowlistedBytes(ctx, cli, pURL, int64(maxUpstreamPatchBytes-combinedPatch.Len()), "github.com", "gitlab.com", "bitbucket.org", "plugins.trac.wordpress.org"); ferr == nil && len(bytes.TrimSpace(b)) > 0 {
@@ -1394,7 +1440,8 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 				})
 			}
 
-			semRes, serr := t.runSemanticDiffEngine(ctx, domain, "", diffText, oldManifest, newManifest, oldSchema, newSchema, oldIaC, newIaC, "")
+			projectDir := resolveLocalProjectDirForPatchDiff(ctx, t, in.ProjectDir, in.OldFile, in.NewFile)
+			semRes, serr := t.runSemanticDiffEngine(ctx, domain, projectDir, diffText, oldManifest, newManifest, oldSchema, newSchema, oldIaC, newIaC, "")
 			if serr != nil {
 				return toolErrorf("语义差分分析失败: %v", serr), nil
 			}
@@ -1500,6 +1547,64 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 			})
 		},
 	)
+}
+
+func resolveLocalProjectDirForPatchDiff(ctx context.Context, t *ToolSet, explicitDir, oldFile, newFile string) string {
+	if t == nil {
+		return ""
+	}
+	if cand := strings.TrimSpace(explicitDir); cand != "" {
+		if resolved, err := t.resolveConfinedBinToolPath(ctx, cand, "", false); err == nil {
+			if fi, serr := os.Stat(resolved); serr == nil && fi.IsDir() {
+				return resolved
+			}
+		}
+	}
+	hasLocalSource := func(dir string) bool {
+		if dir == "" {
+			return false
+		}
+		for _, marker := range []string{".git", "go.mod", "package.json", "pyproject.toml", "Cargo.toml", "pom.xml", "CMakeLists.txt", "Makefile", "src"} {
+			if _, err := os.Stat(filepath.Join(dir, marker)); err == nil {
+				return true
+			}
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return false
+		}
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			if isAllowedPatchDiffFile(ent.Name()) {
+				return true
+			}
+		}
+		return false
+	}
+	workRoot := t.taskWorkRoot()
+	for _, f := range []string{oldFile, newFile} {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		if workRoot != "" {
+			if resolved, err := resolveConfinedTaskPath(ctx, workRoot, f, false); err == nil {
+				dir := filepath.Dir(resolved)
+				if hasLocalSource(dir) {
+					return dir
+				}
+			}
+		}
+	}
+	if workRoot != "" && hasLocalSource(workRoot) {
+		return workRoot
+	}
+	if t.runDir != "" && t.runDir != workRoot && hasLocalSource(t.runDir) {
+		return t.runDir
+	}
+	return ""
 }
 
 func normalizePatchWatchSourceType(eco, domain string) string {

@@ -274,7 +274,8 @@ func (g *PrimitiveGraph) Register(p Primitive) Primitive {
 	taskID := g.taskID
 	g.mu.RUnlock()
 
-	if p.State == "" {
+	stateExplicit := strings.TrimSpace(p.State) != ""
+	if !stateExplicit {
 		p.State = "active"
 	} else {
 		p.State = db.NormalizePrimitiveState(p.State)
@@ -291,12 +292,35 @@ func (g *PrimitiveGraph) Register(p Primitive) Primitive {
 	if ps != nil && taskID > 0 {
 		if existingID, isNumeric := parseDBPrimitiveID(p.ID); isNumeric {
 			insertedDBID = existingID
+			if !stateExplicit {
+				g.mu.RLock()
+				prev, hasPrev := g.primitives[p.ID]
+				g.mu.RUnlock()
+				if hasPrev && (strings.EqualFold(prev.State, "consumed") || strings.EqualFold(prev.State, "mitigated") || strings.EqualFold(prev.State, "superseded")) {
+					p.State = prev.State
+				}
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			if p.Confidence != "" {
 				_ = ps.UpdateConfidence(ctx, existingID, p.Confidence)
 			}
-			if p.State != "" {
+			if stateExplicit && p.State != "" {
 				_ = ps.UpdateState(ctx, existingID, p.State)
+			} else if !stateExplicit {
+				if row, gerr := ps.GetByID(ctx, existingID); gerr == nil && row != nil {
+					if strings.TrimSpace(row.State) != "" {
+						p.State = db.NormalizePrimitiveState(row.State)
+					}
+					if strings.TrimSpace(row.Confidence) != "" && p.Confidence == "" {
+						p.Confidence = db.NormalizePrimitiveConfidence(row.Confidence)
+					}
+					if len(row.Context) > 0 {
+						var dbCtx map[string]any
+						if json.Unmarshal(row.Context, &dbCtx) == nil && len(dbCtx) > 0 {
+							p.Context = sanitizePrimitiveContext(dbCtx)
+						}
+					}
+				}
 			}
 			cancel()
 		} else if p.ID == "" {
@@ -334,6 +358,24 @@ func (g *PrimitiveGraph) Register(p Primitive) Primitive {
 			if err == nil && row != nil {
 				insertedDBID = row.ID
 				p.ID = fmt.Sprintf("prim_%d", row.ID)
+				if strings.TrimSpace(row.State) != "" {
+					p.State = db.NormalizePrimitiveState(row.State)
+				}
+				if strings.TrimSpace(row.Confidence) != "" {
+					p.Confidence = db.NormalizePrimitiveConfidence(row.Confidence)
+				}
+				if len(row.Context) > 0 {
+					var mergedCtx map[string]any
+					if json.Unmarshal(row.Context, &mergedCtx) == nil && len(mergedCtx) > 0 {
+						p.Context = sanitizePrimitiveContext(mergedCtx)
+					}
+				}
+				if p.AssetID == 0 && row.AssetID != nil {
+					p.AssetID = *row.AssetID
+				}
+				if p.SourceNode == 0 && row.SourceNodeID != nil {
+					p.SourceNode = *row.SourceNodeID
+				}
 			}
 		}
 	}

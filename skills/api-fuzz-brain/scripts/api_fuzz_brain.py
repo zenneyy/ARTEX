@@ -1034,6 +1034,46 @@ class APIFuzzBrainEngine:
             }
         return None
 
+    def export_state(self) -> dict:
+        return {
+            "seen_shapes": [[e_id, st, sh] for (e_id, st, sh) in sorted(self.seen_shapes)],
+            "live_vars": copy.deepcopy(self.live_vars),
+            "solved_validations": sorted(self.solved_validations),
+            "total_emitted": self.total_emitted,
+            "total_results": self.total_results,
+        }
+
+    def restore_state(self, state: dict) -> None:
+        if not isinstance(state, dict):
+            return
+        for item in (state.get("seen_shapes") or []):
+            if isinstance(item, (list, tuple)) and len(item) == 3:
+                try:
+                    eid, st, sh = str(item[0]), int(item[1]), str(item[2])
+                    self.seen_shapes.add((eid, st, sh))
+                    if eid and st > 0:
+                        self.endpoints_covered.add(eid)
+                except Exception:
+                    continue
+        raw_vars = state.get("live_vars")
+        if isinstance(raw_vars, dict):
+            for k, vals in raw_vars.items():
+                if isinstance(vals, list):
+                    existing = self.live_vars.setdefault(str(k), [])
+                    seen_vals = {
+                        (str(x.get("val", "")), str(x.get("role", "")), str(x.get("producer_id", "")))
+                        for x in existing if isinstance(x, dict)
+                    }
+                    for v in vals:
+                        if isinstance(v, dict):
+                            sig = (str(v.get("val", "")), str(v.get("role", "")), str(v.get("producer_id", "")))
+                            if sig not in seen_vals:
+                                seen_vals.add(sig)
+                                existing.append(copy.deepcopy(v))
+        for sig in (state.get("solved_validations") or []):
+            if sig:
+                self.solved_validations.add(str(sig))
+
     def telemetry(self, is_running: bool = True) -> dict:
         runtime = max(0.001, time.monotonic() - self.started_ts)
         return {
@@ -1051,7 +1091,7 @@ class APIFuzzBrainEngine:
         }
 
 
-def run_oneshot(harness_path: str, max_requests: int, plateau_sec: int, has_oast_bridge: bool = False) -> int:
+def run_oneshot(harness_path: str, max_requests: int, plateau_sec: int, has_oast_bridge: bool = False, state_file: str = "") -> int:
     harness = json.loads(Path(harness_path).read_text(encoding="utf-8"))
     engine = APIFuzzBrainEngine(
         harness,
@@ -1059,6 +1099,13 @@ def run_oneshot(harness_path: str, max_requests: int, plateau_sec: int, has_oast
         plateau_sec=plateau_sec,
         has_oast_bridge=has_oast_bridge,
     )
+    if state_file:
+        try:
+            sf = Path(state_file)
+            if sf.is_file():
+                engine.restore_state(json.loads(sf.read_text(encoding="utf-8")))
+        except Exception:
+            pass
 
     def emit(obj: dict) -> None:
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
@@ -1070,7 +1117,7 @@ def run_oneshot(harness_path: str, max_requests: int, plateau_sec: int, has_oast
     emit(engine.telemetry(is_running=True))
 
     if not initial:
-        emit({"event": "BRAIN_DONE", **engine.telemetry(is_running=False)})
+        emit({"event": "BRAIN_DONE", **engine.telemetry(is_running=False), "state": engine.export_state()})
         return 0
 
     for raw_line in sys.stdin:
@@ -1083,8 +1130,14 @@ def run_oneshot(harness_path: str, max_requests: int, plateau_sec: int, has_oast
             continue
         ev = msg.get("event", "")
         if ev == "STOP":
-            emit({"event": "BRAIN_DONE", **engine.telemetry(is_running=False)})
+            emit({"event": "BRAIN_DONE", **engine.telemetry(is_running=False), "state": engine.export_state()})
             return 0
+        if ev == "SNAPSHOT":
+            emit({"event": "STATE_SNAPSHOT", "state": engine.export_state()})
+            continue
+        if ev == "RESTORE":
+            engine.restore_state(msg.get("state") or {})
+            continue
         if ev == "INJECT_SEED":
             seed = msg.get("seed")
             if isinstance(seed, dict):
@@ -1102,10 +1155,10 @@ def run_oneshot(harness_path: str, max_requests: int, plateau_sec: int, has_oast
         emit(engine.telemetry(is_running=True))
 
         if not nxt and not engine.pending and not engine.queue:
-            emit({"event": "BRAIN_DONE", **engine.telemetry(is_running=False)})
+            emit({"event": "BRAIN_DONE", **engine.telemetry(is_running=False), "state": engine.export_state()})
             return 0
 
-    emit({"event": "BRAIN_DONE", **engine.telemetry(is_running=False)})
+    emit({"event": "BRAIN_DONE", **engine.telemetry(is_running=False), "state": engine.export_state()})
     return 0
 
 
@@ -1117,9 +1170,10 @@ def main():
     p_one.add_argument("--session-id", default="")
     p_one.add_argument("--max-requests", type=int, default=1000)
     p_one.add_argument("--plateau-sec", type=int, default=60)
+    p_one.add_argument("--state-file", default="")
     args = ap.parse_args()
     if args.cmd == "oneshot":
-        sys.exit(run_oneshot(args.harness, args.max_requests, args.plateau_sec, has_oast_bridge=bool(args.session_id)))
+        sys.exit(run_oneshot(args.harness, args.max_requests, args.plateau_sec, has_oast_bridge=bool(args.session_id), state_file=args.state_file))
 
 
 if __name__ == "__main__":

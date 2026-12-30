@@ -69,6 +69,14 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 					"type":        "string",
 					"description": "Corpus directory to explore in Driller frontier mode when find_addr is omitted.",
 				},
+				"target_sinks": map[string]any{
+					"type":        "string",
+					"description": "Optional target_sinks.json path (from cpg_find_interprocedural_taint) or raw JSON for directed sink solving even without find_addr/corpus_dir.",
+				},
+				"coverage_bitmap": map[string]any{
+					"type":        "string",
+					"description": "Optional coverage_bitmap_engine JSON path providing covered_pcs and frontier_blocks to guide Driller frontier solving.",
+				},
 				"out_dir": map[string]any{
 					"type":        "string",
 					"description": "Separate output directory for Driller-synthesized frontier seeds.",
@@ -107,24 +115,31 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
-				Binary     string   `json:"binary"`
-				FindAddr   string   `json:"find_addr"`
-				AvoidAddrs []string `json:"avoid_addrs"`
-				CorpusDir  string   `json:"corpus_dir"`
-				OutDir     string   `json:"out_dir"`
-				MaxSeeds   int      `json:"max_seeds"`
-				SessionID  string   `json:"session_id"`
-				InputSize  int      `json:"input_size"`
-				Channel    string   `json:"channel"`
-				FuncName   string   `json:"func_name"`
-				Timeout    int      `json:"timeout"`
-				OutFile    string   `json:"out_file"`
+				Binary         string   `json:"binary"`
+				FindAddr       string   `json:"find_addr"`
+				AvoidAddrs     []string `json:"avoid_addrs"`
+				CorpusDir      string   `json:"corpus_dir"`
+				TargetSinks    string   `json:"target_sinks"`
+				CoverageBitmap string   `json:"coverage_bitmap"`
+				OutDir         string   `json:"out_dir"`
+				MaxSeeds       int      `json:"max_seeds"`
+				SessionID      string   `json:"session_id"`
+				InputSize      int      `json:"input_size"`
+				Channel        string   `json:"channel"`
+				FuncName       string   `json:"func_name"`
+				Timeout        int      `json:"timeout"`
+				OutFile        string   `json:"out_file"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-			if strings.TrimSpace(in.FindAddr) == "" && strings.TrimSpace(in.CorpusDir) == "" {
-				return jsonResult(map[string]any{"error": "must provide find_addr or corpus_dir"})
+			if strings.TrimSpace(in.FindAddr) == "" && strings.TrimSpace(in.CorpusDir) == "" && strings.TrimSpace(in.TargetSinks) == "" {
+				if rt := t.CRSRuntime(); rt != nil && rt.TargetSinksJSON() != "" {
+					in.TargetSinks = rt.TargetSinksJSON()
+				}
+			}
+			if strings.TrimSpace(in.FindAddr) == "" && strings.TrimSpace(in.CorpusDir) == "" && strings.TrimSpace(in.TargetSinks) == "" {
+				return jsonResult(map[string]any{"error": "must provide find_addr, corpus_dir, or target_sinks"})
 			}
 
 			if in.InputSize <= 0 {
@@ -162,6 +177,18 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 					return jsonResult(map[string]any{"error": pErr.Error()})
 				}
 			}
+			trimmedSinks := strings.TrimSpace(in.TargetSinks)
+			isInlineSinksJSON := strings.HasPrefix(trimmedSinks, "{") || strings.HasPrefix(trimmedSinks, "[")
+			if trimmedSinks != "" && !isInlineSinksJSON {
+				if in.TargetSinks, pErr = t.resolveConfinedBinToolPath(ctx, in.TargetSinks, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if strings.TrimSpace(in.CoverageBitmap) != "" {
+				if in.CoverageBitmap, pErr = t.resolveConfinedBinToolPath(ctx, in.CoverageBitmap, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			scriptPath := resolveSkillScript("skills", "forge", "scripts", "concolic_engine.py")
 			useWSL := shouldUseWSLForTarget(in.Binary)
@@ -187,18 +214,37 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 			if strings.TrimSpace(in.FuncName) != "" {
 				args = append(args, "--func-name", strings.TrimSpace(in.FuncName))
 			}
+			if strings.TrimSpace(in.CoverageBitmap) != "" {
+				args = append(args, "--coverage-bitmap", conv(in.CoverageBitmap))
+			}
+			if trimmedSinks != "" {
+				if isInlineSinksJSON {
+					args = append(args, "--target-sinks", trimmedSinks)
+				} else {
+					args = append(args, "--target-sinks", conv(in.TargetSinks))
+				}
+			}
 			if strings.TrimSpace(in.FindAddr) != "" {
 				args = append(args, "--find-addr", strings.TrimSpace(in.FindAddr), "--out-file", conv(in.OutFile))
 				if len(in.AvoidAddrs) > 0 {
 					args = append(args, "--avoid-addrs")
 					args = append(args, in.AvoidAddrs...)
 				}
-			} else {
+			} else if strings.TrimSpace(in.CorpusDir) != "" {
 				args = append(args,
 					"--corpus-dir", conv(in.CorpusDir),
 					"--out-dir", conv(in.OutDir),
 					"--max-seeds", fmt.Sprintf("%d", in.MaxSeeds),
 				)
+			} else {
+				args = append(args, "--out-file", conv(in.OutFile))
+				if in.OutDir != "" {
+					args = append(args, "--out-dir", conv(in.OutDir))
+				}
+				if len(in.AvoidAddrs) > 0 {
+					args = append(args, "--avoid-addrs")
+					args = append(args, in.AvoidAddrs...)
+				}
 			}
 
 			runWorkDir := filepath.Dir(in.OutFile)
@@ -230,9 +276,27 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 			}
 
 			var seeds [][]byte
-			if hexStr, ok := res["payload_hex"].(string); ok && hexStr != "" {
+			seenSeedHex := map[string]bool{}
+			addHexSeed := func(hexStr string) {
+				hexStr = strings.TrimSpace(hexStr)
+				if hexStr == "" || seenSeedHex[hexStr] {
+					return
+				}
 				if raw, decErr := hex.DecodeString(hexStr); decErr == nil && len(raw) > 0 {
+					seenSeedHex[hexStr] = true
 					seeds = append(seeds, raw)
+				}
+			}
+			if hexStr, ok := res["payload_hex"].(string); ok {
+				addHexSeed(hexStr)
+			}
+			if cands, ok := res["corpus_candidates"].([]any); ok {
+				for _, item := range cands {
+					if m, ok := item.(map[string]any); ok {
+						if hs, ok := m["payload_hex"].(string); ok {
+							addHexSeed(hs)
+						}
+					}
 				}
 			}
 			if in.CorpusDir != "" && in.OutDir != "" {
@@ -304,20 +368,25 @@ func (t *ToolSet) forgeDissectBinaryCrash() actool.CoreTool {
 				},
 				"address": map[string]any{
 					"type":        "string",
-					"description": "Target instruction or crash address in hex (e.g. '0x401234').",
+					"description": "Optional target instruction or crash address in hex (e.g. '0x401234'). Defaults to the ELF/PE entry point when omitted.",
 				},
 				"window": map[string]any{
 					"type":        "integer",
 					"description": "Number of instructions before and after address to inspect (defaults to 8).",
 				},
+				"asset_id": map[string]any{
+					"type":        "integer",
+					"description": "Optional associated asset ID for PrimitiveGraph registration.",
+				},
 			},
-			"required": []any{"binary", "address"},
+			"required": []any{"binary"},
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
 				Binary  string `json:"binary"`
 				Address string `json:"address"`
 				Window  int    `json:"window"`
+				AssetID int64  `json:"asset_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
@@ -338,16 +407,20 @@ func (t *ToolSet) forgeDissectBinaryCrash() actool.CoreTool {
 				wslArgs := []string{
 					toWSLPath(scriptPath),
 					"--binary", toWSLPath(in.Binary),
-					"--address", in.Address,
 					"--window", fmt.Sprintf("%d", in.Window),
+				}
+				if strings.TrimSpace(in.Address) != "" {
+					wslArgs = append(wslArgs, "--address", strings.TrimSpace(in.Address))
 				}
 				out, err = t.runWSLPythonTool(ctx, wslArgs, nil, 120*time.Second)
 			} else {
 				cmdArgs := []string{
 					scriptPath,
 					"--binary", in.Binary,
-					"--address", in.Address,
 					"--window", fmt.Sprintf("%d", in.Window),
+				}
+				if strings.TrimSpace(in.Address) != "" {
+					cmdArgs = append(cmdArgs, "--address", strings.TrimSpace(in.Address))
 				}
 				out, err = t.runTaskPythonTool(ctx, filepath.Dir(in.Binary), cmdArgs, nil)
 			}
@@ -362,22 +435,27 @@ func (t *ToolSet) forgeDissectBinaryCrash() actool.CoreTool {
 			if parseErr := json.Unmarshal(out, &res); parseErr != nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
 			}
+			resolvedAddr := strings.TrimSpace(in.Address)
+			if resolvedAddr == "" {
+				resolvedAddr, _ = res["target_address"].(string)
+			}
 			if pg := t.PrimitiveGraph(); pg != nil {
 				if st, _ := res["status"].(string); st == "success" {
-					t.persistPrimitive(0, Primitive{
+					t.persistPrimitive(in.AssetID, Primitive{
 						Class:      ClassMemoryCorruption,
-						Name:       fmt.Sprintf("Binary Dissection @ %s (%s)", in.Address, filepath.Base(in.Binary)),
+						Name:       fmt.Sprintf("Binary Dissection @ %s (%s)", resolvedAddr, filepath.Base(in.Binary)),
 						Confidence: "inferred",
 						SourceNode: t.ownerNode,
+						AssetID:    in.AssetID,
 						Yields: []Capability{{
 							Type:  "BINARY_DISSECT",
-							Key:   in.Address,
+							Key:   resolvedAddr,
 							Value: filepath.Base(in.Binary),
 						}},
 						Context: map[string]any{
 							"source_tool":        "forge_dissect_binary_crash",
 							"binary":             in.Binary,
-							"address":            in.Address,
+							"address":            resolvedAddr,
 							"instructions_count": res["instructions_count"],
 							"write_primitives":   res["write_primitives"],
 						},
@@ -424,6 +502,19 @@ func (t *ToolSet) forgeModelHeapLayout() actool.CoreTool {
 					"type":        "string",
 					"description": "Optional storage address in hex where the pointer will reside.",
 				},
+				"glibc_version": map[string]any{
+					"type":        "string",
+					"description": "Target glibc version (e.g. '2.35', supported 2.27-2.39).",
+				},
+				"bits": map[string]any{
+					"type":        "integer",
+					"enum":        []any{32, 64},
+					"description": "Pointer width in bits (32 or 64, defaults to 64).",
+				},
+				"solve_overflow": map[string]any{
+					"type":        "boolean",
+					"description": "Include Z3 integer-overflow sample calculation.",
+				},
 			},
 			"required": []any{"allocations"},
 		},
@@ -435,6 +526,9 @@ func (t *ToolSet) forgeModelHeapLayout() actool.CoreTool {
 				BaseAddr        string `json:"base_addr"`
 				SafeLinkTarget  string `json:"safe_link_target"`
 				SafeLinkStorage string `json:"safe_link_storage"`
+				GlibcVersion    string `json:"glibc_version"`
+				Bits            int    `json:"bits"`
+				SolveOverflow   bool   `json:"solve_overflow"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
@@ -447,6 +541,9 @@ func (t *ToolSet) forgeModelHeapLayout() actool.CoreTool {
 					return jsonResult(map[string]any{"error": fmt.Sprintf("allocations[%d] must be positive, got %d", i, alloc)})
 				}
 			}
+			if in.Bits != 0 && in.Bits != 32 && in.Bits != 64 {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("bits must be 32 or 64, got %d", in.Bits)})
+			}
 
 			if in.BaseAddr == "" {
 				in.BaseAddr = "0x55555555a000"
@@ -458,8 +555,17 @@ func (t *ToolSet) forgeModelHeapLayout() actool.CoreTool {
 				"--src-idx", fmt.Sprintf("%d", in.SrcIdx),
 				"--dst-idx", fmt.Sprintf("%d", in.DstIdx),
 				"--base-addr", in.BaseAddr,
-				"--allocations",
 			}
+			if strings.TrimSpace(in.GlibcVersion) != "" {
+				args = append(args, "--glibc-version", strings.TrimSpace(in.GlibcVersion))
+			}
+			if in.Bits == 32 || in.Bits == 64 {
+				args = append(args, "--bits", fmt.Sprintf("%d", in.Bits))
+			}
+			if in.SolveOverflow {
+				args = append(args, "--solve-overflow")
+			}
+			args = append(args, "--allocations")
 			for _, alloc := range in.Allocations {
 				args = append(args, fmt.Sprintf("%d", alloc))
 			}

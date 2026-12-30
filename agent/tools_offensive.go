@@ -3864,7 +3864,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 				if rt := t.CRSRuntime(); rt != nil {
 					rt.QueueHTTPSeed(CRSSeedPayload{
 						Kind:      "http",
-						SinkClass: "FUZZ_PARAM",
+						SinkClass: normalizeFuzzParamSinkClass(an.Clue, an.PayloadDescription),
 						Method:    method,
 						Path:      targetURL,
 						Param:     args.ParamName,
@@ -4426,4 +4426,56 @@ func (t *ToolSet) hostTools() actool.CoreTool {
 			})
 		},
 	)
+}
+
+func normalizeFuzzParamSinkClass(clue, payloadDesc string) string {
+	clLow := strings.ToLower(strings.TrimSpace(clue))
+	plLow := strings.ToLower(strings.TrimSpace(payloadDesc))
+	switch {
+	case strings.Contains(clLow, "ssti") || strings.Contains(clLow, "模板"):
+		return "SSTI"
+	case strings.Contains(clLow, "xss"):
+		return "XSS"
+	case strings.Contains(clLow, "crlf"):
+		return "CRLF"
+	case strings.Contains(clLow, "sql"):
+		return "SQLI"
+	case strings.Contains(clLow, "ssrf"):
+		return "SSRF"
+	case strings.Contains(clLow, "xxe"):
+		return "DESER_XXE"
+	case strings.Contains(clLow, "反序列化") || strings.Contains(clLow, "deser"):
+		return "DESER"
+	case strings.Contains(clLow, "鉴权") || strings.Contains(clLow, "auth") || strings.Contains(clLow, "idor"):
+		return "AUTH_BYPASS"
+	case strings.Contains(clLow, "敏感文件") || strings.Contains(clLow, "命令执行"):
+		if strings.Contains(plLow, "../") || strings.Contains(plLow, `..\`) || strings.Contains(plLow, "passwd") || strings.Contains(plLow, "win.ini") {
+			return "TRAVERSAL"
+		}
+		if strings.Contains(plLow, "uid=") || strings.Contains(plLow, ";") || strings.Contains(plLow, "|") || strings.Contains(plLow, "$(") || strings.Contains(plLow, "`") {
+			return "CMDI"
+		}
+		return "TRAVERSAL"
+	case strings.Contains(clLow, "traversal") || strings.Contains(clLow, "lfi"):
+		return "TRAVERSAL"
+	case strings.Contains(clLow, "时间盲注") || strings.Contains(clLow, "延时"):
+		if strings.Contains(plLow, ";") || strings.Contains(plLow, "|") || strings.Contains(plLow, "$(") || strings.Contains(plLow, "ping ") {
+			return "CMDI"
+		}
+		return "SQLI"
+	case strings.Contains(clLow, "500") || strings.Contains(clLow, "堆栈") || strings.Contains(clLow, "报错"):
+		switch {
+		case strings.Contains(plLow, "{{") || strings.Contains(plLow, "${") || strings.Contains(plLow, "<%"):
+			return "SSTI"
+		case strings.Contains(plLow, "<"):
+			return "XSS"
+		case strings.Contains(plLow, "../") || strings.Contains(plLow, `..\`):
+			return "TRAVERSAL"
+		case strings.Contains(plLow, "'") || strings.Contains(plLow, `"`) || strings.Contains(plLow, "union") || strings.Contains(plLow, "select "):
+			return "SQLI"
+		}
+		return "INFO_LEAK"
+	default:
+		return "INFO_LEAK"
+	}
 }

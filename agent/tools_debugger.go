@@ -13,6 +13,97 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+type debuggerTriageResult struct {
+	Status  string `json:"status"`
+	Message string `json:"message"`
+	Triage  struct {
+		Crashed         bool              `json:"crashed"`
+		Signal          string            `json:"signal"`
+		FaultPC         string            `json:"fault_pc"`
+		Registers       map[string]string `json:"registers"`
+		Instructions    []string          `json:"instructions"`
+		Backtrace       []string          `json:"backtrace"`
+		Controllability string            `json:"controllability"`
+		PrimitiveClass  string            `json:"primitive_class"`
+	} `json:"triage"`
+}
+
+func (t *ToolSet) runHeadlessDebuggerTriage(ctx context.Context, binary, payload, extraArgs, rawTrace string) (*debuggerTriageResult, []byte, error) {
+	if strings.TrimSpace(binary) == "" {
+		return nil, nil, fmt.Errorf("binary is required")
+	}
+	if _, hasPP := guard.PathPolicyFromContext(ctx); hasPP || strings.TrimSpace(rawTrace) == "" {
+		var pErr error
+		if binary, pErr = t.resolveConfinedBinToolPath(ctx, binary, "", false); pErr != nil {
+			return nil, nil, pErr
+		}
+	}
+	if payload != "" {
+		var pErr error
+		if payload, pErr = t.resolveConfinedBinToolPath(ctx, payload, "", false); pErr != nil {
+			return nil, nil, pErr
+		}
+	}
+
+	scriptPath := resolveSkillScript("skills", "debugger", "scripts", "headless_debugger.py")
+	useWSL := rawTrace == "" && shouldUseWSLForTarget(binary)
+	conv := func(p string) string {
+		if useWSL && p != "" {
+			return toWSLPath(p)
+		}
+		return p
+	}
+	cmdArgs := []string{conv(scriptPath), "--binary", conv(binary)}
+	if payload != "" {
+		cmdArgs = append(cmdArgs, "--payload", conv(payload))
+	}
+	if extraArgs != "" {
+		cmdArgs = append(cmdArgs, "--args", extraArgs)
+	}
+
+	if rawTrace != "" {
+		traceDir := t.sharedDir()
+		if traceDir == "" {
+			traceDir = t.defaultWorkPath("debugger_tmp")
+		} else {
+			traceDir = filepath.Join(traceDir, "debugger_tmp")
+		}
+		if err := os.MkdirAll(traceDir, 0o770); err == nil {
+			_ = os.Chmod(traceDir, 0o770)
+		}
+		f, err := os.CreateTemp(traceDir, "gdb_trace_*.txt")
+		if err == nil {
+			tmpTraceFile := f.Name()
+			_, _ = f.WriteString(rawTrace)
+			_ = f.Close()
+			_ = os.Chmod(tmpTraceFile, 0o660)
+			defer os.Remove(tmpTraceFile)
+			cmdArgs = append(cmdArgs, "--raw-trace", conv(tmpTraceFile))
+		}
+	}
+
+	var out []byte
+	var err error
+	if useWSL {
+		out, err = t.runWSLPythonTool(ctx, cmdArgs, nil, 120*time.Second)
+	} else {
+		dbgWorkDir := t.defaultWorkPath("debugger_tmp")
+		if rawTrace == "" && strings.TrimSpace(binary) != "" {
+			dbgWorkDir = filepath.Dir(binary)
+		}
+		out, err = t.runTaskPythonTool(ctx, dbgWorkDir, cmdArgs, nil)
+	}
+	if err != nil {
+		return nil, out, fmt.Errorf("headless debugger failed: %w", err)
+	}
+
+	var res debuggerTriageResult
+	if uErr := json.Unmarshal(out, &res); uErr != nil {
+		return nil, out, nil
+	}
+	return &res, out, nil
+}
+
 // debuggerTriageBinary creates the tool enabling automated CPU register & crash triage.
 func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 	return writeTool(
@@ -55,94 +146,17 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-			if strings.TrimSpace(in.Binary) == "" {
-				return jsonResult(map[string]any{"error": "binary is required"})
-			}
-			if _, hasPP := guard.PathPolicyFromContext(ctx); hasPP || strings.TrimSpace(in.RawTrace) == "" {
-				var pErr error
-				if in.Binary, pErr = t.resolveConfinedBinToolPath(ctx, in.Binary, "", false); pErr != nil {
-					return jsonResult(map[string]any{"error": pErr.Error()})
-				}
-			}
-			if in.Payload != "" {
-				var pErr error
-				if in.Payload, pErr = t.resolveConfinedBinToolPath(ctx, in.Payload, "", false); pErr != nil {
-					return jsonResult(map[string]any{"error": pErr.Error()})
-				}
-			}
-
-			scriptPath := resolveSkillScript("skills", "debugger", "scripts", "headless_debugger.py")
-			useWSL := in.RawTrace == "" && shouldUseWSLForTarget(in.Binary)
-			conv := func(p string) string {
-				if useWSL && p != "" {
-					return toWSLPath(p)
-				}
-				return p
-			}
-			cmdArgs := []string{conv(scriptPath), "--binary", conv(in.Binary)}
-			if in.Payload != "" {
-				cmdArgs = append(cmdArgs, "--payload", conv(in.Payload))
-			}
-			if in.Args != "" {
-				cmdArgs = append(cmdArgs, "--args", in.Args)
-			}
-
-			var tmpTraceFile string
-			if in.RawTrace != "" {
-				traceDir := t.sharedDir()
-				if traceDir == "" {
-					traceDir = t.defaultWorkPath("debugger_tmp")
-				} else {
-					traceDir = filepath.Join(traceDir, "debugger_tmp")
-				}
-				if err := os.MkdirAll(traceDir, 0o770); err == nil {
-					_ = os.Chmod(traceDir, 0o770)
-				}
-				f, err := os.CreateTemp(traceDir, "gdb_trace_*.txt")
-				if err == nil {
-					tmpTraceFile = f.Name()
-					_, _ = f.WriteString(in.RawTrace)
-					_ = f.Close()
-					_ = os.Chmod(tmpTraceFile, 0o660)
-					defer os.Remove(tmpTraceFile)
-					cmdArgs = append(cmdArgs, "--raw-trace", conv(tmpTraceFile))
-				}
-			}
-
-			var out []byte
-			var err error
-			if useWSL {
-				out, err = t.runWSLPythonTool(ctx, cmdArgs, nil, 120*time.Second)
-			} else {
-				dbgWorkDir := t.defaultWorkPath("debugger_tmp")
-				if in.RawTrace == "" && strings.TrimSpace(in.Binary) != "" {
-					dbgWorkDir = filepath.Dir(in.Binary)
-				}
-				out, err = t.runTaskPythonTool(ctx, dbgWorkDir, cmdArgs, nil)
-			}
+			res, out, err := t.runHeadlessDebuggerTriage(ctx, in.Binary, in.Payload, in.Args, in.RawTrace)
 			if err != nil {
-				return jsonResult(map[string]any{
-					"error":  fmt.Sprintf("headless debugger failed: %v", err),
-					"output": string(out),
-				})
+				if out != nil {
+					return jsonResult(map[string]any{
+						"error":  err.Error(),
+						"output": string(out),
+					})
+				}
+				return jsonResult(map[string]any{"error": err.Error()})
 			}
-
-			var res struct {
-				Status  string `json:"status"`
-				Message string `json:"message"`
-				Triage  struct {
-					Crashed         bool              `json:"crashed"`
-					Signal          string            `json:"signal"`
-					FaultPC         string            `json:"fault_pc"`
-					Registers       map[string]string `json:"registers"`
-					Instructions    []string          `json:"instructions"`
-					Backtrace       []string          `json:"backtrace"`
-					Controllability string            `json:"controllability"`
-					PrimitiveClass  string            `json:"primitive_class"`
-				} `json:"triage"`
-			}
-
-			if err := json.Unmarshal(out, &res); err != nil {
+			if res == nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
 			}
 
@@ -184,6 +198,7 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 					AssetID:    in.AssetID,
 					Yields:     yields,
 					Context: map[string]any{
+						"source_tool":     "debugger_triage_binary",
 						"signal":          res.Triage.Signal,
 						"fault_pc":        res.Triage.FaultPC,
 						"registers":       res.Triage.Registers,

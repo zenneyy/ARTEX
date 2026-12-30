@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -856,20 +857,132 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		if err != nil || f == nil || len(f.AssetIDs) == 0 {
 			return "", 0, nil, "", 0, false
 		}
-		assets, err := pg.Assets().GetByIDs([]int64{f.AssetIDs[0]})
-		if err != nil || len(assets) == 0 || assets[0] == nil || assets[0].ID == 0 {
+		assets, err := pg.Assets().GetByIDs(f.AssetIDs)
+		if err != nil || len(assets) == 0 {
 			return "", 0, nil, "", 0, false
 		}
-		a := assets[0]
-		var cl int64
-		if a.ContentLength != nil {
-			cl = *a.ContentLength
+		byID := make(map[int64]*db.Asset, len(assets))
+		for _, item := range assets {
+			if item != nil && item.ID > 0 {
+				byID[item.ID] = item
+			}
 		}
+		var primary *db.Asset
+		if first, ok := byID[f.AssetIDs[0]]; ok {
+			primary = first
+		} else {
+			for _, item := range assets {
+				if item != nil && item.ID > 0 {
+					primary = item
+					break
+				}
+			}
+		}
+		if primary == nil || primary.ID == 0 {
+			return "", 0, nil, "", 0, false
+		}
+
+		rootDomain := primary.RootDomain
+		primaryURL := primary.URL
+		var simhashAsset *db.Asset
+		if primary.URL != "" {
+			simhashAsset = primary
+		}
+
+		seenTech := make(map[string]bool)
+		var techs []string
+		addTech := func(raw string) {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" || seenTech[trimmed] {
+				return
+			}
+			seenTech[trimmed] = true
+			techs = append(techs, trimmed)
+		}
+
+		parentURLSet := make(map[string]bool)
+		parentDomainSet := make(map[string]bool)
+		for _, item := range assets {
+			if item == nil || item.ID == 0 {
+				continue
+			}
+			if rootDomain == "" {
+				if item.RootDomain != "" {
+					rootDomain = item.RootDomain
+				} else if item.Type == "root_domain" && item.Domain != "" {
+					rootDomain = item.Domain
+				}
+			}
+			if primaryURL == "" && item.URL != "" {
+				primaryURL = item.URL
+			}
+			if simhashAsset == nil && item.URL != "" {
+				simhashAsset = item
+			}
+			for _, t := range item.Technologies {
+				addTech(t)
+			}
+			if d := strings.TrimSpace(item.Domain); d != "" {
+				parentDomainSet[d] = true
+			}
+			if rd := strings.TrimSpace(item.RootDomain); rd != "" {
+				parentDomainSet[rd] = true
+			}
+			if item.URL != "" {
+				if u, uerr := url.Parse(item.URL); uerr == nil && u.Scheme != "" && u.Host != "" {
+					origin := u.Scheme + "://" + u.Host
+					parentURLSet[origin] = true
+					parentURLSet[origin+"/"] = true
+					if h := strings.TrimSpace(u.Hostname()); h != "" {
+						parentDomainSet[h] = true
+					}
+				}
+			}
+		}
+
+		if len(parentURLSet) > 0 || len(parentDomainSet) > 0 {
+			parentURLs := make([]string, 0, len(parentURLSet))
+			for u := range parentURLSet {
+				parentURLs = append(parentURLs, u)
+			}
+			parentDomains := make([]string, 0, len(parentDomainSet))
+			for d := range parentDomainSet {
+				parentDomains = append(parentDomains, d)
+			}
+			rows, qerr := pg.Query(`
+SELECT COALESCE(array_to_json(technologies)::text, '[]')
+FROM assets
+WHERE type IN ('service', 'subdomain', 'root_domain')
+  AND technologies <> '{}'
+  AND (
+    (COALESCE(array_length($1::text[], 1), 0) > 0 AND url = ANY($1::text[]))
+    OR (COALESCE(array_length($2::text[], 1), 0) > 0 AND domain = ANY($2::text[]))
+  )`, parentURLs, parentDomains)
+			if qerr == nil {
+				for rows.Next() {
+					var techJSON string
+					if serr := rows.Scan(&techJSON); serr == nil {
+						var pTechs []string
+						if json.Unmarshal([]byte(techJSON), &pTechs) == nil {
+							for _, pt := range pTechs {
+								addTech(pt)
+							}
+						}
+					}
+				}
+				rows.Close()
+			}
+		}
+
 		var simhash int64
-		if a.URL != "" {
-			simhash = db.URLStructureSimhash(a.URL, a.PageTitle, cl)
+		if simhashAsset != nil && simhashAsset.URL != "" {
+			var cl int64
+			if simhashAsset.ContentLength != nil {
+				cl = *simhashAsset.ContentLength
+			}
+			simhash = db.URLStructureSimhash(simhashAsset.URL, simhashAsset.PageTitle, cl)
 		}
-		return a.RootDomain, simhash, a.Technologies, a.URL, a.ID, true
+		return rootDomain, simhash, techs, primaryURL, primary.ID, true
 	}
 	agent.SimilarEndpointsFn = func(taskID int64, rootDomain string, simhash int64, excludeID int64, limit int) ([]db.Asset, error) {
 		return pg.SimilarHTTPEndpoints(taskID, rootDomain, simhash, excludeID, limit)

@@ -231,7 +231,7 @@ def parse_repair_feedback(context_hint: str) -> dict:
     low = text.lower()
     diag["build_failure"] = "build_failure:" in low or "error:" in low
     diag["regression_failure"] = "regression_test_failure:" in low
-    diag["pov_still_exploitable"] = "pov_still_exploitable:" in low
+    diag["pov_still_exploitable"] = "pov_still_exploitable" in low
     diag["diff_counterexample"] = "differential_fuzz_counterexample:" in low
     diag["void_return_error"] = "in a function returning void" in low or ("void function" in low and "should not return a value" in low)
 

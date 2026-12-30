@@ -177,7 +177,12 @@ func (t *ToolSet) SetResumeTask(fn func()) { t.resumeTask = fn }
 
 // SetNotify wires the planner-wake callback (see ToolSet.notify). Set by callers
 // that hold the task handle (main-agent chat, cross-task orchestration).
-func (t *ToolSet) SetNotify(fn func()) { t.notify = fn }
+func (t *ToolSet) SetNotify(fn func()) {
+	t.notify = fn
+	if t != nil && t.taskID > 0 && t.ts != nil {
+		RegisterTaskOODAStores(t.taskID, t.ts, t.as, fn)
+	}
+}
 
 // SetNotifyFinding wires the finding-wake callback (see ToolSet.notifyFinding).
 func (t *ToolSet) SetNotifyFinding(fn func(int64, string)) { t.notifyFinding = fn }
@@ -191,9 +196,17 @@ func (t *ToolSet) SetPrimitiveStore(ps *db.PrimitiveStore) { t.ps = ps }
 // SetFuzzManager attaches the continuous fuzzing daemon session manager.
 func (t *ToolSet) SetFuzzManager(fm *FuzzManager) { t.fuzzMgr = fm }
 
-// FuzzMgr returns the active FuzzManager, initializing a default if nil.
+// FuzzMgr returns the active FuzzManager, preferring the shared task CRSRuntime
+// singleton when bound (or resolvable via taskID) so all callers share one manager.
 func (t *ToolSet) FuzzMgr() *FuzzManager {
+	if t == nil {
+		return NewFuzzManager()
+	}
 	if t.fuzzMgr == nil {
+		if rt := t.CRSRuntime(); rt != nil && rt.FuzzMgr != nil {
+			t.fuzzMgr = rt.FuzzMgr
+			return t.fuzzMgr
+		}
 		t.fuzzMgr = NewFuzzManager()
 		if t.taskID > 0 {
 			t.fuzzMgr.SetTaskID(t.taskID)
@@ -368,6 +381,9 @@ func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 // dual-write to the standalone findings table (which survives task deletion).
 func (t *ToolSet) SetTaskID(id int64) {
 	t.taskID = id
+	if id > 0 && t.ts != nil {
+		RegisterTaskOODAStores(id, t.ts, t.as, t.notify)
+	}
 	if t.programProfile != nil {
 		ConfigureProgramRPS(id, t.programProfile.RPS)
 	}
@@ -668,23 +684,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		hsum = append(hsum, hint)
 	}
 	out["hints"] = hsum
-	// lineage from the exploration edges: an intent's parents (what it
-	// derived_from — possibly several facts combined) and its yields (the
-	// facts/findings it produced). factFrom maps a fact → the intent that
-	// produced it. This is the relationship layer the flat lists lacked.
-	edges, _ := t.ts.Edges(5000)
-	parentsOf := map[int64][]int64{}
-	yieldsOf := map[int64][]int64{}
-	factFrom := map[int64]int64{}
-	for _, e := range edges {
-		switch e.Rel {
-		case db.RelDerivedFrom, db.RelSpawns: // upstream: derived_from (fact/finding/intent→intent) or spawns (origin fact→goal, legacy begin→intent)
-			parentsOf[e.To] = append(parentsOf[e.To], e.From)
-		case db.RelYields: // intent --yields--> fact/finding
-			yieldsOf[e.From] = append(yieldsOf[e.From], e.To)
-			factFrom[e.To] = e.From
-		}
-	}
 	// cold-digest §6: members folded into an active digest are shown via cold_digests
 	// (below), not the flat recent_* lists. `covered` maps member id → its digest id.
 	// §6 render-time revival check: a covered member that has become hot again (a new
@@ -702,7 +701,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	hidden := func(id int64) bool { _, c := covered[id]; return c && !hotAtRender[id] }
 	const openIntentsCap = 60
 	fr, _ := t.ts.Frontier(openIntentsCap) // priority DESC, id ASC —— 优先级最高的前 N 条；真实总数见 frontier_open
-	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
 	all, _ := t.ts.ListByKind(db.KindIntent, 1000)
 	var running, recentDone []*db.Node
 	for _, n := range all {
@@ -716,7 +714,10 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			recentDone = append(recentDone, n) // 最新在前（all 按 id 降序）；折叠的已剔除，输出时截最新 N
 		}
 	}
-	out["running_intents"] = compactIntents(running, parentsOf, yieldsOf)
+	const recentDoneCap = 24
+	if len(recentDone) > recentDoneCap {
+		recentDone = recentDone[:recentDoneCap]
+	}
 	// done_intents_total：已结束意图（done/blocked/exhausted）总数，与 recent_done_intents
 	// 平行命名——后者只是它的最新窗口截断视图。两键并排即自描述："看到的是 N/总数"，
 	// 让 planner 去重时别把"没显示"当成"没派过"，无需在提示词里另行解释。
@@ -743,16 +744,76 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	if totalFacts, cerr := t.ts.CountByKind(db.KindFact); cerr == nil && totalFacts > len(factNodes) {
 		out["facts"] = totalFacts
 	}
+	const findingListCap = 30
+	if len(vulnNodes) > findingListCap {
+		vulnNodes = vulnNodes[:findingListCap]
+	}
+	const recentFactsCap = 40
+	recentFactNodes := make([]*db.Node, 0, recentFactsCap)
+	for _, n := range factNodes {
+		if len(recentFactNodes) >= recentFactsCap {
+			break
+		}
+		if hidden(n.ID) {
+			continue // 已折进 digest 且仍冷 —— 见 cold_digests
+		}
+		recentFactNodes = append(recentFactNodes, n)
+	}
+
+	// lineage from the exploration edges touching active/non-folded visible nodes:
+	// avoids arbitrary LIMIT 5000 truncation on large graphs without pulling folded cold edges.
+	visibleIDSeen := make(map[int64]bool, len(fr)+len(running)+len(recentDone)+len(vulnNodes)+len(recentFactNodes))
+	visibleIDs := make([]int64, 0, len(fr)+len(running)+len(recentDone)+len(vulnNodes)+len(recentFactNodes))
+	addVisibleIDs := func(nodes []*db.Node) {
+		for _, n := range nodes {
+			if n != nil && n.ID > 0 && !visibleIDSeen[n.ID] {
+				visibleIDSeen[n.ID] = true
+				visibleIDs = append(visibleIDs, n.ID)
+			}
+		}
+	}
+	addVisibleIDs(fr)
+	addVisibleIDs(running)
+	addVisibleIDs(recentDone)
+	addVisibleIDs(vulnNodes)
+	addVisibleIDs(recentFactNodes)
+
+	parentsOf := map[int64][]int64{}
+	yieldsOf := map[int64][]int64{}
+	factFrom := map[int64]int64{}
+	if t.ts.DB() != nil && len(visibleIDs) > 0 {
+		seenEdge := make(map[db.Edge]bool)
+		const edgeBatchSize = 500
+		for start := 0; start < len(visibleIDs); start += edgeBatchSize {
+			end := start + edgeBatchSize
+			if end > len(visibleIDs) {
+				end = len(visibleIDs)
+			}
+			edges, _ := t.ts.EdgesTouching(visibleIDs[start:end])
+			for _, e := range edges {
+				if seenEdge[e] {
+					continue
+				}
+				seenEdge[e] = true
+				switch e.Rel {
+				case db.RelDerivedFrom, db.RelSpawns: // upstream: derived_from (fact/finding/intent→intent) or spawns (origin fact→goal, legacy begin→intent)
+					parentsOf[e.To] = append(parentsOf[e.To], e.From)
+				case db.RelYields: // intent --yields--> fact/finding
+					yieldsOf[e.From] = append(yieldsOf[e.From], e.To)
+					factFrom[e.To] = e.From
+				}
+			}
+		}
+	}
+
+	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
+	out["running_intents"] = compactIntents(running, parentsOf, yieldsOf)
 	// findings 是任务里最高价值的产物 → 概览带最新一窗（≤10 条，vulnNodes 已按 id 降序即最新在前），
 	// 让 planner 每轮判目标时一眼看到最近确认的漏洞；全量/更早的用 list_findings 取。
 	// 每条只留 {id, summary, from_intent?}：from_intent 是产生本漏洞的意图。
 	// evidence/assets/vulnclass/severity/state 等仍可用 list_findings / node_detail(id) 取。
-	const findingListCap = 30
-	findingList := make([]map[string]any, 0, findingListCap)
+	findingList := make([]map[string]any, 0, len(vulnNodes))
 	for _, n := range vulnNodes {
-		if len(findingList) >= findingListCap {
-			break
-		}
 		var fp map[string]any
 		_ = json.Unmarshal(n.Payload, &fp)
 		m := map[string]any{"id": n.ID, "summary": fp["summary"]}
@@ -765,15 +826,8 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// recent_facts：非折叠事实里最新的一窗（≤N，factNodes 按 id 降序即最新在前）。已折进
 	// digest 且仍冷的（hidden）走 cold_digests，不在此重复。每条 {id, summary, from_intent?,
 	// confidence?}；evidence 等详情用 node_detail(id)。更早的用 list_facts 翻。
-	const recentFactsCap = 40
-	recentFacts := make([]map[string]any, 0, recentFactsCap)
-	for _, n := range factNodes {
-		if len(recentFacts) >= recentFactsCap {
-			break
-		}
-		if hidden(n.ID) {
-			continue // 已折进 digest 且仍冷 —— 见 cold_digests
-		}
+	recentFacts := make([]map[string]any, 0, len(recentFactNodes))
+	for _, n := range recentFactNodes {
 		m := compactNode(n)
 		if from := factFrom[n.ID]; from > 0 {
 			m["from_intent"] = from // 本事实由哪个意图产生
@@ -791,10 +845,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	out["recent_facts"] = recentFacts
 	// recent_done_intents：非折叠的已结束意图里最新的一窗（≤N，recentDone 已按 id 降序）。
 	// 更早的看 done_intents_total 计数 + node_detail(id)。
-	const recentDoneCap = 24
-	if len(recentDone) > recentDoneCap {
-		recentDone = recentDone[:recentDoneCap]
-	}
 	out["recent_done_intents"] = compactIntents(recentDone, parentsOf, yieldsOf)
 	if t.attributions != nil {
 		if att := t.attributions(); len(att) > 0 {
@@ -2258,11 +2308,18 @@ func (t *ToolSet) checkCompletionObligations(ctx context.Context) string {
 		snap := tb.ComputeSnapshot(pg)
 		chainReadyBlocked := false
 		for _, ch := range snap.ReadyChains {
-			if !tb.IsChainSettled(ch.GoalPrimitive.ID) && isHighImpactChainClass(ch.GoalPrimitive.Class) {
-				obligations = append(obligations, fmt.Sprintf("黑板存在尚未武器化验证的就绪利用链 [%s: %s]", ch.GoalPrimitive.Class, ch.GoalPrimitive.Name))
-				chainReadyBlocked = true
-				break
+			if tb.IsChainSettled(ch.GoalPrimitive.ID) || !isHighImpactChainClass(ch.GoalPrimitive.Class) {
+				continue
 			}
+			if existingIID, promoted := tb.IsChainPromoted(ch.GoalPrimitive.ID); promoted && existingIID > 0 && t.ts != nil {
+				if n, err := t.ts.GetNode(existingIID); err == nil && n != nil && n.State == "done" {
+					tb.MarkChainSettled(ch.GoalPrimitive.ID)
+					continue
+				}
+			}
+			obligations = append(obligations, fmt.Sprintf("黑板存在尚未武器化验证的就绪利用链 [%s: %s]", ch.GoalPrimitive.Class, ch.GoalPrimitive.Name))
+			chainReadyBlocked = true
+			break
 		}
 		if !chainReadyBlocked && t.ts != nil {
 			intents, _ := t.ts.ListByKind(db.KindIntent, 300)
@@ -3141,6 +3198,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		// Unify every proven finding (including genuine P4/low enablers) into PrimitiveGraph so
 		// Blackboard/ReadyChains/OODALoopEngine see Bash/manual/diff_responses discoveries alongside validate_finding.
+		var registeredPrim Primitive
 		if !recorded.Duplicate && (!quarantined || storedSeverity == db.SeverityLow) {
 			aIDs := pidList(a.AssetIDs)
 			var primaryAssetID int64
@@ -3151,14 +3209,14 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				}
 			}
 			prim := t.buildPrimitiveFromFinding(a.VulnClass, a.Name, a.Summary, a.Evidence, storedSeverity, primaryAssetID, recorded.FindingID, recorded.NodeID, ledger)
-			registeredPrim := t.persistPrimitive(primaryAssetID, prim, !quarantined && review.SRCReady)
+			registeredPrim = t.persistPrimitive(primaryAssetID, prim, !quarantined && review.SRCReady)
 			result.PrimitiveID = registeredPrim.ID
 		}
 		// Allow genuine P4/low enablers (e.g. non-iterable UUIDv4 IDOR) to dispatch an escalation chain intent
 		// even when quarantined from Reporter so ARTEX automatically hunts P4 → P3/P2/P1 upgrades while spending $0 on Reporter.
 		if !recorded.Duplicate && (!quarantined || storedSeverity == db.SeverityLow) {
-			if cid, note := t.dispatchChainIntent(a.VulnClass, a.Name, a.Summary, storedSeverity,
-				pidList(a.AssetIDs), recorded.NodeID, pid(a.IntentID), review.Missing); cid > 0 || note != "" {
+			if cid, note := t.dispatchChainIntentForPrimitive(a.VulnClass, a.Name, a.Summary, storedSeverity,
+				pidList(a.AssetIDs), recorded.NodeID, pid(a.IntentID), review.Missing, registeredPrim.ID); cid > 0 || note != "" {
 				result.ChainIntentID = cid
 				result.ChainNote = note
 			}

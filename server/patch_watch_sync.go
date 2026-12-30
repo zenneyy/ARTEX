@@ -1,6 +1,9 @@
 package server
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -419,144 +422,44 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 			return nil, fmt.Errorf("%s", errMsg)
 		}
 	default:
-		if srcTypeLower == "git" || src.DomainKind == "git_repo" {
+		switch {
+		case srcTypeLower == "git" || src.DomainKind == "git_repo":
+			var gErr error
 			if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
-				store.RecordWatchPollError(ctx, src.ID, "git watch target must be http(s) URL")
-				return nil, fmt.Errorf("git watch target must be http(s) URL")
+				versionLabel, digest, diffText, manifest, gErr = s.pollLocalGitWatch(ctx, store, src, target)
+			} else {
+				versionLabel, digest, diffText, manifest, gErr = s.pollRemoteGitWatch(ctx, store, src, target, user, secret, watchProxy, blockPrivate)
 			}
-			if vErr := sandbox.ValidateExternalURL(ctx, target, false, blockPrivate, s.activeControlPorts()...); vErr != nil {
-				store.RecordWatchPollError(ctx, src.ID, vErr.Error())
-				return nil, vErr
-			}
-			env := append(sandbox.SafeGitEnv(), honeyguard.GitSafeEnv(false)...)
-			if watchProxy != "" {
-				env = append(env, "HTTPS_PROXY="+watchProxy, "HTTP_PROXY="+watchProxy)
-			}
-			if secret != "" {
-				if uParsed, pErr := url.Parse(target); pErr == nil && uParsed.Host != "" {
-					originPrefix := fmt.Sprintf("http.%s://%s/.extraheader", strings.ToLower(uParsed.Scheme), uParsed.Host)
-					hdrVal := "Authorization: Bearer " + secret
-					if user != "" {
-						hdrVal = "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+secret))
-					}
-					// SafeGitEnv sets GIT_CONFIG_COUNT=6 with keys 0..5 (key 5 is protocol.ext.allow=never).
-					env = append(env,
-						"GIT_CONFIG_COUNT=7",
-						"GIT_CONFIG_KEY_6="+originPrefix,
-						"GIT_CONFIG_VALUE_6="+hdrVal,
-					)
-				} else if askFile, aErr := writeEphemeralGitAskpass(user, secret); aErr == nil {
-					defer os.Remove(askFile)
-					env = append(env, "GIT_ASKPASS="+askFile)
-				}
-			}
-			headArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "ls-remote", "--symref", "--", target, "HEAD")
-			headOut, hErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
-				Program: "git",
-				Args:    headArgs,
-				Env:     env,
-				Timeout: 30 * time.Second,
-			})
-			headSHA := ""
-			if hErr == nil {
-				for _, ln := range strings.Split(string(headOut), "\n") {
-					fields := strings.Fields(ln)
-					if len(fields) >= 2 && fields[1] == "HEAD" && reGitHexSHA.MatchString(fields[0]) {
-						headSHA = fields[0]
-						break
-					}
-				}
-			}
-			args := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "ls-remote", "--heads", "--tags", "--", target)
-			rawOut, gErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
-				Program: "git",
-				Args:    args,
-				Env:     env,
-				Timeout: 30 * time.Second,
-			})
-			if gErr != nil && headSHA == "" {
+			if gErr != nil {
 				errMsg := config.RedactSecrets(gErr.Error())
 				store.RecordWatchPollError(ctx, src.ID, errMsg)
 				return nil, fmt.Errorf("%s", errMsg)
 			}
-			lines := strings.Split(strings.TrimSpace(string(rawOut)), "\n")
-			if headSHA == "" && len(lines) > 0 {
-				for _, refPref := range []string{"refs/heads/main", "refs/heads/master"} {
-					for _, ln := range lines {
-						fields := strings.Fields(ln)
-						if len(fields) >= 2 && fields[1] == refPref && reGitHexSHA.MatchString(fields[0]) {
-							headSHA = fields[0]
-							break
-						}
-					}
-					if headSHA != "" {
-						break
-					}
-				}
-				if headSHA == "" {
-					fields := strings.Fields(lines[0])
-					if len(fields) > 0 {
-						headSHA = fields[0]
-					}
-				}
+		case srcTypeLower == "js_sourcemap":
+			var jErr error
+			versionLabel, digest, manifest, jErr = s.pollJSSourcemapWatch(ctx, target, secret, watchProxy, watchCACert, dialBlockPrivate, blockPrivate)
+			if jErr != nil {
+				errMsg := config.RedactSecrets(jErr.Error())
+				store.RecordWatchPollError(ctx, src.ID, errMsg)
+				return nil, fmt.Errorf("%s", errMsg)
 			}
-			sum := sha256.Sum256(append(append([]byte(nil), headOut...), rawOut...))
-			digest = "git:" + hex.EncodeToString(sum[:])
-			if headSHA != "" {
-				versionLabel = headSHA[:minIntPW(len(headSHA), 12)]
-			} else {
-				versionLabel = digest[:16]
+		case srcTypeLower == "container_digest":
+			var cErr error
+			versionLabel, digest, manifest, cErr = s.pollContainerDigestWatch(ctx, target, user, secret, watchProxy, watchCACert, dialBlockPrivate, blockPrivate)
+			if cErr != nil {
+				errMsg := config.RedactSecrets(cErr.Error())
+				store.RecordWatchPollError(ctx, src.ID, errMsg)
+				return nil, fmt.Errorf("%s", errMsg)
 			}
-			prevSHA := ""
-			if src.LastSnapshotID > 0 {
-				if ps, pErr := store.GetSnapshot(ctx, src.LastSnapshotID); pErr == nil && ps != nil {
-					prevSHA, _ = ps.SurfaceManifest["head_sha"].(string)
-				}
+		case srcTypeLower == "iac_helm" || srcTypeLower == "k8s_cluster":
+			var kErr error
+			versionLabel, digest, manifest, kErr = s.pollIaCHelmOrK8sWatch(ctx, srcTypeLower, src, target, secret, watchProxy, watchCACert, dialBlockPrivate, blockPrivate)
+			if kErr != nil {
+				errMsg := config.RedactSecrets(kErr.Error())
+				store.RecordWatchPollError(ctx, src.ID, errMsg)
+				return nil, fmt.Errorf("%s", errMsg)
 			}
-			if prevSHA == "" && reGitHexSHA.MatchString(strings.TrimSpace(src.CurrentVersion)) {
-				prevSHA = strings.TrimSpace(src.CurrentVersion)
-			}
-			if prevSHA != "" && headSHA != "" && prevSHA != headSHA && reGitHexSHA.MatchString(prevSHA) && reGitHexSHA.MatchString(headSHA) {
-				if tmpRepo, tErr := os.MkdirTemp("", "artex-pw-git-*"); tErr == nil {
-					defer os.RemoveAll(tmpRepo)
-					initArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "init", "--bare", "--quiet")
-					if _, iErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: initArgs, Env: env, Timeout: 10 * time.Second}); iErr == nil {
-						addArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "remote", "add", "origin", "--", target)
-						_, _ = sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: addArgs, Env: env, Timeout: 10 * time.Second})
-						fetchArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "fetch", "--depth=5", "--no-tags", "--quiet", "origin", prevSHA, headSHA)
-						if _, fErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: fetchArgs, Env: env, Timeout: 45 * time.Second}); fErr != nil {
-							fallbackFetch := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "fetch", "--depth=20", "--no-tags", "--quiet", "origin")
-							_, _ = sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: fallbackFetch, Env: env, Timeout: 45 * time.Second})
-						}
-						diffArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "diff", "--no-ext-diff", "--no-textconv", "--unified=3", "--", prevSHA+".."+headSHA)
-						dOut, dErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: diffArgs, Env: env, Timeout: 20 * time.Second})
-						if dErr != nil {
-							deepenArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "fetch", "--depth=100", "--no-tags", "--quiet", "origin", prevSHA, headSHA)
-							if _, dFetchErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: deepenArgs, Env: env, Timeout: 45 * time.Second}); dFetchErr != nil {
-								unshallowArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "fetch", "--unshallow", "--no-tags", "--quiet", "origin")
-								_, _ = sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: unshallowArgs, Env: env, Timeout: 60 * time.Second})
-							}
-							dOut, dErr = sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: diffArgs, Env: env, Timeout: 20 * time.Second})
-						}
-						if dErr != nil {
-							errMsg := config.RedactSecrets(fmt.Sprintf("git diff failed (%s..%s): %v", prevSHA, headSHA, dErr))
-							store.RecordWatchPollError(ctx, src.ID, errMsg)
-							return nil, fmt.Errorf("%s", errMsg)
-						}
-						if len(dOut) > 0 {
-							const maxDiffBytes = 512 * 1024
-							diffText = truncateUTF8BytesPW(string(dOut), maxDiffBytes)
-						}
-					}
-				}
-			}
-			manifest = map[string]any{
-				"refs_count": len(lines),
-				"head_sha":   headSHA,
-				"diff_bytes": len(diffText),
-				"preview":    truncateUTF8BytesPW(diffText, 262144),
-			}
-		} else {
+		default:
 			if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
 				store.RecordWatchPollError(ctx, src.ID, "HTTP watch URL required")
 				return nil, fmt.Errorf("watch target must be http(s) URL")
@@ -670,10 +573,22 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 			reqMap["diff_text"] = buildUnifiedLineDiff(src.Name, prevText, currText)
 		}
 		if rawReq, mErr := json.Marshal(reqMap); mErr == nil {
-			_, _, _ = ts.CallPatchTool(ctx, "patch_semantic_diff", rawReq)
+			out, isErr, callErr := ts.CallPatchTool(ctx, "patch_semantic_diff", rawReq)
+			if callErr != nil || isErr {
+				errMsg := config.RedactSecrets(fmt.Sprintf("patch_semantic_diff failed: %v %s", callErr, strings.TrimSpace(out)))
+				store.RecordWatchPollError(ctx, src.ID, errMsg)
+				return nil, fmt.Errorf("%s", errMsg)
+			}
 		}
-		draftReq, _ := json.Marshal(map[string]any{"diff_event_id": diffEv.ID, "target_base_url": src.TargetURLOrRef})
-		_, _, _ = ts.CallPatchTool(ctx, "patch_draft_exploits", draftReq)
+		if semFindings, ferr := store.ListSemanticFindings(ctx, diffEv.ID); ferr == nil && len(semFindings) > 0 {
+			draftReq, _ := json.Marshal(map[string]any{"diff_event_id": diffEv.ID, "target_base_url": src.TargetURLOrRef})
+			out, isErr, callErr := ts.CallPatchTool(ctx, "patch_draft_exploits", draftReq)
+			if callErr != nil || isErr {
+				errMsg := config.RedactSecrets(fmt.Sprintf("patch_draft_exploits failed: %v %s", callErr, strings.TrimSpace(out)))
+				store.RecordWatchPollError(ctx, src.ID, errMsg)
+				return nil, fmt.Errorf("%s", errMsg)
+			}
+		}
 		diffEv, _ = store.GetDiffEvent(ctx, diffEv.ID)
 	}
 	if diffEv != nil && src.AutoExecute {
@@ -686,6 +601,684 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 		"snapshot":   snap,
 		"diff_event": diffEv,
 	}, nil
+}
+
+var (
+	reSourceMappingURL = regexp.MustCompile(`(?m)//[#@]\s*sourceMappingURL=([^\s'"]+)`)
+	reBearerChallenge  = regexp.MustCompile(`([a-zA-Z]+)="([^"]*)"`)
+	reSafeK8sName      = regexp.MustCompile(`^[a-zA-Z0-9._:-]{1,128}$`)
+)
+
+func (s *Server) pollRemoteGitWatch(ctx context.Context, store *db.PatchWatchStore, src *db.PatchWatchSource, target, user, secret, watchProxy string, blockPrivate bool) (versionLabel, digest, diffText string, manifest map[string]any, err error) {
+	if vErr := sandbox.ValidateExternalURL(ctx, target, false, blockPrivate, s.activeControlPorts()...); vErr != nil {
+		return "", "", "", nil, vErr
+	}
+	env := append(sandbox.SafeGitEnv(), honeyguard.GitSafeEnv(false)...)
+	if watchProxy != "" {
+		env = append(env, "HTTPS_PROXY="+watchProxy, "HTTP_PROXY="+watchProxy)
+	}
+	if secret != "" {
+		if uParsed, pErr := url.Parse(target); pErr == nil && uParsed.Host != "" {
+			originPrefix := fmt.Sprintf("http.%s://%s/.extraheader", strings.ToLower(uParsed.Scheme), uParsed.Host)
+			hdrVal := "Authorization: Bearer " + secret
+			if user != "" {
+				hdrVal = "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+secret))
+			}
+			env = append(env,
+				"GIT_CONFIG_COUNT=7",
+				"GIT_CONFIG_KEY_6="+originPrefix,
+				"GIT_CONFIG_VALUE_6="+hdrVal,
+			)
+		} else if askFile, aErr := writeEphemeralGitAskpass(user, secret); aErr == nil {
+			defer os.Remove(askFile)
+			env = append(env, "GIT_ASKPASS="+askFile)
+		}
+	}
+	headArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "ls-remote", "--symref", "--", target, "HEAD")
+	headOut, hErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+		Program: "git",
+		Args:    headArgs,
+		Env:     env,
+		Timeout: 30 * time.Second,
+	})
+	headSHA := ""
+	if hErr == nil {
+		for _, ln := range strings.Split(string(headOut), "\n") {
+			fields := strings.Fields(ln)
+			if len(fields) >= 2 && fields[1] == "HEAD" && reGitHexSHA.MatchString(fields[0]) {
+				headSHA = fields[0]
+				break
+			}
+		}
+	}
+	args := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "ls-remote", "--heads", "--tags", "--", target)
+	rawOut, gErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+		Program: "git",
+		Args:    args,
+		Env:     env,
+		Timeout: 30 * time.Second,
+	})
+	if gErr != nil && headSHA == "" {
+		return "", "", "", nil, gErr
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawOut)), "\n")
+	if headSHA == "" && len(lines) > 0 {
+		for _, refPref := range []string{"refs/heads/main", "refs/heads/master"} {
+			for _, ln := range lines {
+				fields := strings.Fields(ln)
+				if len(fields) >= 2 && fields[1] == refPref && reGitHexSHA.MatchString(fields[0]) {
+					headSHA = fields[0]
+					break
+				}
+			}
+			if headSHA != "" {
+				break
+			}
+		}
+		if headSHA == "" {
+			fields := strings.Fields(lines[0])
+			if len(fields) > 0 {
+				headSHA = fields[0]
+			}
+		}
+	}
+	sum := sha256.Sum256(append(append([]byte(nil), headOut...), rawOut...))
+	digest = "git:" + hex.EncodeToString(sum[:])
+	if headSHA != "" {
+		versionLabel = headSHA[:minIntPW(len(headSHA), 12)]
+	} else {
+		versionLabel = digest[:16]
+	}
+	prevSHA := previousGitWatchSHA(ctx, store, src)
+	if prevSHA != "" && headSHA != "" && prevSHA != headSHA && reGitHexSHA.MatchString(prevSHA) && reGitHexSHA.MatchString(headSHA) {
+		if tmpRepo, tErr := os.MkdirTemp("", "artex-pw-git-*"); tErr == nil {
+			defer os.RemoveAll(tmpRepo)
+			initArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "init", "--bare", "--quiet")
+			if _, iErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: initArgs, Env: env, Timeout: 10 * time.Second}); iErr == nil {
+				addArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "remote", "add", "origin", "--", target)
+				_, _ = sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: addArgs, Env: env, Timeout: 10 * time.Second})
+				fetchArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "fetch", "--depth=5", "--no-tags", "--quiet", "origin", prevSHA, headSHA)
+				if _, fErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: fetchArgs, Env: env, Timeout: 45 * time.Second}); fErr != nil {
+					fallbackFetch := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "fetch", "--depth=20", "--no-tags", "--quiet", "origin")
+					_, _ = sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: fallbackFetch, Env: env, Timeout: 45 * time.Second})
+				}
+				diffArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "diff", "--no-ext-diff", "--no-textconv", "--unified=3", prevSHA+".."+headSHA, "--")
+				dOut, dErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: diffArgs, Env: env, Timeout: 20 * time.Second})
+				if dErr != nil {
+					deepenArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "fetch", "--depth=100", "--no-tags", "--quiet", "origin", prevSHA, headSHA)
+					if _, dFetchErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: deepenArgs, Env: env, Timeout: 45 * time.Second}); dFetchErr != nil {
+						unshallowArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "fetch", "--unshallow", "--no-tags", "--quiet", "origin")
+						_, _ = sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: unshallowArgs, Env: env, Timeout: 60 * time.Second})
+					}
+					dOut, dErr = sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: diffArgs, Env: env, Timeout: 20 * time.Second})
+				}
+				if dErr != nil {
+					return "", "", "", nil, fmt.Errorf("git diff failed (%s..%s): %w", prevSHA, headSHA, dErr)
+				}
+				if len(dOut) > 0 {
+					const maxDiffBytes = 512 * 1024
+					diffText = truncateUTF8BytesPW(string(dOut), maxDiffBytes)
+				}
+			}
+		}
+	}
+	manifest = map[string]any{
+		"refs_count": len(lines),
+		"head_sha":   headSHA,
+		"diff_bytes": len(diffText),
+		"preview":    truncateUTF8BytesPW(diffText, 262144),
+	}
+	return versionLabel, digest, diffText, manifest, nil
+}
+
+func previousGitWatchSHA(ctx context.Context, store *db.PatchWatchStore, src *db.PatchWatchSource) string {
+	prevSHA := ""
+	if src != nil && src.LastSnapshotID > 0 && store != nil {
+		if ps, pErr := store.GetSnapshot(ctx, src.LastSnapshotID); pErr == nil && ps != nil {
+			prevSHA, _ = ps.SurfaceManifest["head_sha"].(string)
+		}
+	}
+	if prevSHA == "" && src != nil && reGitHexSHA.MatchString(strings.TrimSpace(src.CurrentVersion)) {
+		prevSHA = strings.TrimSpace(src.CurrentVersion)
+	}
+	return prevSHA
+}
+
+func validateWatchLocalPath(ctx context.Context, rawPath string) (string, error) {
+	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
+	if cleaned == "" || cleaned == "." {
+		return "", fmt.Errorf("empty local watch path")
+	}
+	if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+		payload, _ := json.Marshal(map[string]any{"local_path": cleaned})
+		if reason, blocked := pp.ValidateToolCall("patch_watch_poll", payload); blocked {
+			return "", fmt.Errorf("%s", reason)
+		}
+	}
+	abs, err := filepath.Abs(cleaned)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(abs); err != nil {
+		return "", err
+	}
+	return abs, nil
+}
+
+func (s *Server) pollLocalGitWatch(ctx context.Context, store *db.PatchWatchStore, src *db.PatchWatchSource, target string) (versionLabel, digest, diffText string, manifest map[string]any, err error) {
+	absRepo, pErr := validateWatchLocalPath(ctx, target)
+	if pErr != nil {
+		return "", "", "", nil, fmt.Errorf("local git watch path rejected: %w", pErr)
+	}
+	env := append(sandbox.SafeGitEnv(), honeyguard.GitSafeEnv(false)...)
+	headArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", absRepo, "rev-parse", "HEAD")
+	headOut, hErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+		Program: "git",
+		Args:    headArgs,
+		Env:     env,
+		Timeout: 15 * time.Second,
+	})
+	if hErr != nil {
+		return "", "", "", nil, fmt.Errorf("local git rev-parse HEAD failed: %w", hErr)
+	}
+	headSHA := strings.TrimSpace(string(headOut))
+	if !reGitHexSHA.MatchString(headSHA) {
+		return "", "", "", nil, fmt.Errorf("invalid local git HEAD sha %q", headSHA)
+	}
+	refArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", absRepo, "show-ref")
+	refOut, _ := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+		Program: "git",
+		Args:    refArgs,
+		Env:     env,
+		Timeout: 15 * time.Second,
+	})
+	lines := strings.Split(strings.TrimSpace(string(refOut)), "\n")
+	sum := sha256.Sum256(append([]byte(headSHA+"\n"), refOut...))
+	digest = "git:" + hex.EncodeToString(sum[:])
+	versionLabel = headSHA[:minIntPW(len(headSHA), 12)]
+
+	prevSHA := previousGitWatchSHA(ctx, store, src)
+	if prevSHA != "" && prevSHA != headSHA && reGitHexSHA.MatchString(prevSHA) {
+		diffArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", absRepo, "diff", "--no-ext-diff", "--no-textconv", "--unified=3", prevSHA+".."+headSHA, "--")
+		dOut, dErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+			Program: "git",
+			Args:    diffArgs,
+			Env:     env,
+			Timeout: 20 * time.Second,
+		})
+		if dErr != nil {
+			return "", "", "", nil, fmt.Errorf("local git diff failed (%s..%s): %w", prevSHA, headSHA, dErr)
+		}
+		if len(dOut) > 0 {
+			diffText = truncateUTF8BytesPW(string(dOut), 512*1024)
+		}
+	}
+	manifest = map[string]any{
+		"local_repo": true,
+		"refs_count": len(lines),
+		"head_sha":   headSHA,
+		"diff_bytes": len(diffText),
+		"preview":    truncateUTF8BytesPW(diffText, 262144),
+	}
+	return versionLabel, digest, diffText, manifest, nil
+}
+
+func (s *Server) newPatchWatchHTTPClient(target string, watchProxy, watchCACert string, dialBlockPrivate, blockPrivate bool) (*http.Client, error) {
+	initURL, err := url.Parse(target)
+	if err != nil {
+		return nil, err
+	}
+	tr := pooledPatchWatchTransport(watchProxy, watchCACert, dialBlockPrivate, s.activeControlPorts())
+	return &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 8 {
+				return fmt.Errorf("too many redirects")
+			}
+			if rErr := sandbox.ValidateExternalURL(req.Context(), req.URL.String(), false, blockPrivate, s.activeControlPorts()...); rErr != nil {
+				return rErr
+			}
+			if initURL != nil && !strings.EqualFold(req.URL.Hostname(), initURL.Hostname()) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+				req.Header.Del("Proxy-Authorization")
+			}
+			return nil
+		},
+	}, nil
+}
+
+func parseSourceMapSources(raw []byte) (sources []string, combinedPreview string, ok bool) {
+	var doc struct {
+		Version        int      `json:"version"`
+		Sources        []string `json:"sources"`
+		SourcesContent []string `json:"sourcesContent"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || len(doc.Sources) == 0 {
+		return nil, "", false
+	}
+	var b strings.Builder
+	for i, srcName := range doc.Sources {
+		if i < len(doc.SourcesContent) && strings.TrimSpace(doc.SourcesContent[i]) != "" {
+			fmt.Fprintf(&b, "// source: %s\n%s\n", srcName, doc.SourcesContent[i])
+		}
+		if b.Len() >= 262144 {
+			break
+		}
+	}
+	return doc.Sources, truncateUTF8BytesPW(b.String(), 262144), true
+}
+
+func (s *Server) pollJSSourcemapWatch(ctx context.Context, target, secret, watchProxy, watchCACert string, dialBlockPrivate, blockPrivate bool) (versionLabel, digest string, manifest map[string]any, err error) {
+	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+		return "", "", nil, fmt.Errorf("js_sourcemap watch target must be http(s) URL")
+	}
+	if vErr := sandbox.ValidateExternalURL(ctx, target, false, blockPrivate, s.activeControlPorts()...); vErr != nil {
+		return "", "", nil, vErr
+	}
+	client, err := s.newPatchWatchHTTPClient(target, watchProxy, watchCACert, dialBlockPrivate, blockPrivate)
+	if err != nil {
+		return "", "", nil, err
+	}
+	fetchOne := func(rawU string) ([]byte, http.Header, int, error) {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, rawU, nil)
+		if rerr != nil {
+			return nil, nil, 0, rerr
+		}
+		if secret != "" {
+			if strings.HasPrefix(strings.ToLower(secret), "bearer ") {
+				req.Header.Set("Authorization", secret)
+			} else {
+				req.Header.Set("Authorization", "Bearer "+secret)
+			}
+		}
+		req.Header.Set("User-Agent", opsec.DefaultUserAgent)
+		resp, derr := client.Do(req)
+		if derr != nil {
+			return nil, nil, 0, derr
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		return body, resp.Header, resp.StatusCode, nil
+	}
+	body, hdr, status, rErr := fetchOne(target)
+	if rErr != nil {
+		return "", "", nil, rErr
+	}
+	if status >= 400 {
+		return "", "", nil, fmt.Errorf("HTTP %d from js_sourcemap watch target", status)
+	}
+
+	preview := truncateUTF8BytesPW(string(body), 262144)
+	var smURL string
+	var smSources []string
+	if srcs, smPrev, ok := parseSourceMapSources(body); ok {
+		smURL = target
+		smSources = srcs
+		if smPrev != "" {
+			preview = smPrev
+		}
+	} else {
+		var mapRef string
+		if hdr != nil {
+			mapRef = strings.TrimSpace(hdr.Get("SourceMap"))
+			if mapRef == "" {
+				mapRef = strings.TrimSpace(hdr.Get("X-SourceMap"))
+			}
+		}
+		if mapRef == "" {
+			if m := reSourceMappingURL.FindSubmatch(body); len(m) == 2 {
+				mapRef = strings.TrimSpace(string(m[1]))
+			}
+		}
+		if mapRef != "" && !strings.HasPrefix(strings.ToLower(mapRef), "data:") {
+			if baseU, berr := url.Parse(target); berr == nil {
+				if relU, uerr := baseU.Parse(mapRef); uerr == nil && (relU.Scheme == "http" || relU.Scheme == "https") {
+					if sandbox.ValidateExternalURL(ctx, relU.String(), false, blockPrivate, s.activeControlPorts()...) == nil {
+						if smBody, _, smSt, smErr := fetchOne(relU.String()); smErr == nil && smSt >= 200 && smSt < 300 {
+							if srcs, smPrev, ok := parseSourceMapSources(smBody); ok {
+								smURL = relU.String()
+								smSources = srcs
+								if smPrev != "" {
+									preview = smPrev
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	sum := sha256.Sum256([]byte(preview))
+	digest = "sha256:" + hex.EncodeToString(sum[:])
+	versionLabel = strings.TrimSpace(hdr.Get("ETag"))
+	if versionLabel == "" {
+		versionLabel = digest[:16]
+	}
+	manifest = map[string]any{
+		"status":        status,
+		"bytes":         len(body),
+		"etag":          hdr.Get("ETag"),
+		"sourcemap_url": smURL,
+		"sources":       smSources,
+		"preview":       preview,
+	}
+	return versionLabel, digest, manifest, nil
+}
+
+func parseContainerManifestTarget(target string) (manifestURL, refLabel string, err error) {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return "", "", fmt.Errorf("container_digest target is required")
+	}
+	if strings.HasPrefix(t, "http://") || strings.HasPrefix(t, "https://") {
+		return t, t, nil
+	}
+	// Parse image reference: [registry/]repo[:tag|@digest]
+	ref := "latest"
+	namePart := t
+	if atIdx := strings.IndexByte(t, '@'); atIdx > 0 {
+		ref = t[atIdx+1:]
+		namePart = t[:atIdx]
+	} else if colonIdx := strings.LastIndexByte(t, ':'); colonIdx > strings.LastIndexByte(t, '/') {
+		ref = t[colonIdx+1:]
+		namePart = t[:colonIdx]
+	}
+	registry := "registry-1.docker.io"
+	repo := namePart
+	if slashIdx := strings.IndexByte(namePart, '/'); slashIdx > 0 {
+		first := namePart[:slashIdx]
+		if strings.Contains(first, ".") || strings.Contains(first, ":") || first == "localhost" {
+			registry = first
+			repo = namePart[slashIdx+1:]
+		}
+	}
+	if registry == "registry-1.docker.io" && !strings.Contains(repo, "/") {
+		repo = "library/" + repo
+	}
+	return fmt.Sprintf("https://%s/v2/%s/manifests/%s", registry, repo, ref), ref, nil
+}
+
+func (s *Server) pollContainerDigestWatch(ctx context.Context, target, user, secret, watchProxy, watchCACert string, dialBlockPrivate, blockPrivate bool) (versionLabel, digest string, manifest map[string]any, err error) {
+	manifestURL, refLabel, err := parseContainerManifestTarget(target)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if vErr := sandbox.ValidateExternalURL(ctx, manifestURL, false, blockPrivate, s.activeControlPorts()...); vErr != nil {
+		return "", "", nil, vErr
+	}
+	client, err := s.newPatchWatchHTTPClient(manifestURL, watchProxy, watchCACert, dialBlockPrivate, blockPrivate)
+	if err != nil {
+		return "", "", nil, err
+	}
+	acceptHdr := strings.Join([]string{
+		"application/vnd.oci.image.index.v1+json",
+		"application/vnd.oci.image.manifest.v1+json",
+		"application/vnd.docker.distribution.manifest.list.v2+json",
+		"application/vnd.docker.distribution.manifest.v2+json",
+	}, ", ")
+	doReq := func(authHeader string) (*http.Response, []byte, error) {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
+		if rerr != nil {
+			return nil, nil, rerr
+		}
+		req.Header.Set("Accept", acceptHdr)
+		req.Header.Set("User-Agent", opsec.DefaultUserAgent)
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		resp, derr := client.Do(req)
+		if derr != nil {
+			return nil, nil, derr
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		_ = resp.Body.Close()
+		return resp, body, nil
+	}
+	initialAuth := ""
+	if secret != "" {
+		if user != "" {
+			initialAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+secret))
+		} else if strings.HasPrefix(strings.ToLower(secret), "bearer ") {
+			initialAuth = secret
+		} else {
+			initialAuth = "Bearer " + secret
+		}
+	}
+	resp, body, derr := doReq(initialAuth)
+	if derr != nil {
+		return "", "", nil, derr
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		if www := resp.Header.Get("WWW-Authenticate"); strings.HasPrefix(strings.ToLower(www), "bearer ") {
+			params := map[string]string{}
+			for _, m := range reBearerChallenge.FindAllStringSubmatch(www, 8) {
+				if len(m) == 3 {
+					params[strings.ToLower(m[1])] = m[2]
+				}
+			}
+			if realm := strings.TrimSpace(params["realm"]); realm != "" {
+				if tu, perr := url.Parse(realm); perr == nil && (tu.Scheme == "https" || (!blockPrivate && tu.Scheme == "http")) {
+					q := tu.Query()
+					if params["service"] != "" {
+						q.Set("service", params["service"])
+					}
+					if params["scope"] != "" {
+						q.Set("scope", params["scope"])
+					}
+					tu.RawQuery = q.Encode()
+					if sandbox.ValidateExternalURL(ctx, tu.String(), false, blockPrivate, s.activeControlPorts()...) == nil {
+						tReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, tu.String(), nil)
+						if initialAuth != "" && strings.HasPrefix(initialAuth, "Basic ") {
+							tReq.Header.Set("Authorization", initialAuth)
+						}
+						if tResp, tErr := client.Do(tReq); tErr == nil {
+							tb, _ := io.ReadAll(io.LimitReader(tResp.Body, 512<<10))
+							_ = tResp.Body.Close()
+							if tResp.StatusCode == http.StatusOK {
+								var tokDoc struct {
+									Token       string `json:"token"`
+									AccessToken string `json:"access_token"`
+								}
+								if json.Unmarshal(tb, &tokDoc) == nil {
+									tok := tokDoc.Token
+									if tok == "" {
+										tok = tokDoc.AccessToken
+									}
+									if tok != "" {
+										resp, body, derr = doReq("Bearer " + tok)
+										if derr != nil {
+											return "", "", nil, derr
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if resp.StatusCode >= 400 {
+		return "", "", nil, fmt.Errorf("container registry HTTP %d", resp.StatusCode)
+	}
+	digest = strings.TrimSpace(resp.Header.Get("Docker-Content-Digest"))
+	if digest == "" {
+		sum := sha256.Sum256(body)
+		digest = "sha256:" + hex.EncodeToString(sum[:])
+	}
+	shortDig := digest
+	if len(shortDig) > 19 {
+		shortDig = shortDig[:19]
+	}
+	versionLabel = refLabel + "@" + shortDig
+	manifest = map[string]any{
+		"status":         resp.StatusCode,
+		"content_digest": digest,
+		"manifest_url":   manifestURL,
+		"preview":        truncateUTF8BytesPW(string(body), 262144),
+	}
+	return versionLabel, digest, manifest, nil
+}
+
+func (s *Server) pollIaCHelmOrK8sWatch(ctx context.Context, srcType string, src *db.PatchWatchSource, target, secret, watchProxy, watchCACert string, dialBlockPrivate, blockPrivate bool) (versionLabel, digest string, manifest map[string]any, err error) {
+	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+		if vErr := sandbox.ValidateExternalURL(ctx, target, false, blockPrivate, s.activeControlPorts()...); vErr != nil {
+			return "", "", nil, vErr
+		}
+		client, cerr := s.newPatchWatchHTTPClient(target, watchProxy, watchCACert, dialBlockPrivate, blockPrivate)
+		if cerr != nil {
+			return "", "", nil, cerr
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if secret != "" {
+			if strings.HasPrefix(strings.ToLower(secret), "bearer ") {
+				req.Header.Set("Authorization", secret)
+			} else {
+				req.Header.Set("Authorization", "Bearer "+secret)
+			}
+		}
+		resp, derr := client.Do(req)
+		if derr != nil {
+			return "", "", nil, derr
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return "", "", nil, fmt.Errorf("HTTP %d from %s watch target", resp.StatusCode, srcType)
+		}
+		preview := ""
+		if strings.HasSuffix(strings.ToLower(target), ".tgz") || strings.HasSuffix(strings.ToLower(target), ".tar.gz") {
+			if gzr, gerr := gzip.NewReader(bytes.NewReader(body)); gerr == nil {
+				defer gzr.Close()
+				tr := tar.NewReader(gzr)
+				var b strings.Builder
+				for {
+					hdr, terr := tr.Next()
+					if terr != nil {
+						break
+					}
+					if hdr.Typeflag != tar.TypeReg || hdr.Size > 512<<10 {
+						continue
+					}
+					lowN := strings.ToLower(hdr.Name)
+					if strings.HasSuffix(lowN, ".yaml") || strings.HasSuffix(lowN, ".yml") || strings.HasSuffix(lowN, ".tpl") || strings.HasSuffix(lowN, ".json") {
+						fb, _ := io.ReadAll(io.LimitReader(tr, 256<<10))
+						fmt.Fprintf(&b, "--- # %s\n%s\n", hdr.Name, string(fb))
+						if b.Len() >= 262144 {
+							break
+						}
+					}
+				}
+				preview = truncateUTF8BytesPW(b.String(), 262144)
+			}
+		}
+		if preview == "" {
+			preview = truncateUTF8BytesPW(string(body), 262144)
+		}
+		sum := sha256.Sum256([]byte(preview))
+		digest = "sha256:" + hex.EncodeToString(sum[:])
+		versionLabel = strings.TrimSpace(resp.Header.Get("ETag"))
+		if versionLabel == "" {
+			versionLabel = digest[:16]
+		}
+		manifest = map[string]any{
+			"status":  resp.StatusCode,
+			"source":  srcType,
+			"preview": preview,
+		}
+		return versionLabel, digest, manifest, nil
+	}
+
+	if absPath, pErr := validateWatchLocalPath(ctx, target); pErr == nil {
+		var files []string
+		fi, _ := os.Stat(absPath)
+		if fi != nil && !fi.IsDir() {
+			files = []string{absPath}
+		} else {
+			_ = filepath.WalkDir(absPath, func(p string, d os.DirEntry, wErr error) error {
+				if wErr != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+					return nil
+				}
+				low := strings.ToLower(d.Name())
+				if strings.HasSuffix(low, ".yaml") || strings.HasSuffix(low, ".yml") || strings.HasSuffix(low, ".tf") ||
+					strings.HasSuffix(low, ".hcl") || strings.HasSuffix(low, ".json") || strings.HasSuffix(low, ".tpl") {
+					files = append(files, p)
+				}
+				if len(files) >= 120 {
+					return filepath.SkipAll
+				}
+				return nil
+			})
+			sort.Strings(files)
+		}
+		var b strings.Builder
+		for _, fp := range files {
+			raw, rerr := os.ReadFile(fp)
+			if rerr != nil || len(raw) > 512<<10 {
+				continue
+			}
+			rel, _ := filepath.Rel(absPath, fp)
+			if rel == "" || rel == "." {
+				rel = filepath.Base(fp)
+			}
+			fmt.Fprintf(&b, "--- # %s\n%s\n", filepath.ToSlash(rel), string(raw))
+			if b.Len() >= 262144 {
+				break
+			}
+		}
+		preview := truncateUTF8BytesPW(b.String(), 262144)
+		sum := sha256.Sum256([]byte(preview))
+		digest = "sha256:" + hex.EncodeToString(sum[:])
+		versionLabel = digest[:16]
+		manifest = map[string]any{
+			"local_path": true,
+			"file_count": len(files),
+			"preview":    preview,
+		}
+		return versionLabel, digest, manifest, nil
+	} else if srcType == "iac_helm" {
+		return "", "", nil, fmt.Errorf("iac_helm local path rejected: %w", pErr)
+	}
+
+	// k8s_cluster non-HTTP/non-file target: read-only kubectl cluster surface snapshot (never secrets).
+	args := []string{"get", "deployments,daemonsets,statefulsets,services,ingresses,networkpolicies,roles,rolebindings,clusterroles,clusterrolebindings", "-o", "yaml"}
+	ns := ""
+	if src != nil && len(src.Locator) > 0 {
+		if v, ok := src.Locator["namespace"].(string); ok {
+			ns = strings.TrimSpace(v)
+		}
+		if kctx, ok := src.Locator["context"].(string); ok && reSafeK8sName.MatchString(strings.TrimSpace(kctx)) {
+			args = append([]string{"--context", strings.TrimSpace(kctx)}, args...)
+		}
+	}
+	if ns == "" && strings.HasPrefix(strings.ToLower(target), "k8s://") {
+		ns = strings.Trim(strings.TrimPrefix(target, "k8s://"), "/")
+	}
+	if ns != "" && reSafeK8sName.MatchString(ns) {
+		args = append(args, "-n", ns)
+	} else {
+		args = append(args, "--all-namespaces")
+	}
+	out, kerr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+		Program: "kubectl",
+		Args:    args,
+		Timeout: 25 * time.Second,
+	})
+	if kerr != nil {
+		return "", "", nil, fmt.Errorf("k8s_cluster kubectl snapshot failed: %w", kerr)
+	}
+	preview := truncateUTF8BytesPW(string(out), 262144)
+	sum := sha256.Sum256([]byte(preview))
+	digest = "sha256:" + hex.EncodeToString(sum[:])
+	versionLabel = digest[:16]
+	manifest = map[string]any{
+		"source":    "k8s_cluster",
+		"namespace": ns,
+		"preview":   preview,
+	}
+	return versionLabel, digest, manifest, nil
 }
 
 func (s *Server) dispatchAutoExecutePatchDiff(ctx context.Context, store *db.PatchWatchStore, src *db.PatchWatchSource, diffEv *db.PatchDiffEvent) *db.PatchDiffEvent {

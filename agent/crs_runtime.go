@@ -148,6 +148,9 @@ type CRSRuntime struct {
 	cloudSurfaceSeen        map[string]bool
 	pendingCloudSurfaces    []CRSCloudSurface
 	harvestCache            map[string]harvestFileMeta
+	pendingJSAuditDirs      []string
+	jsAuditDirSeen          map[string]bool
+	targetSinksJSON         string
 	workRoot                string
 	fuzzCheckpoints         map[string]FuzzCheckpointSpec
 	apiCheckpoints          map[string]APIFuzzCheckpointSpec
@@ -208,6 +211,18 @@ func NewCRSRuntime(taskID int64, ps *db.PrimitiveStore) *CRSRuntime {
 	rt.FuzzMgr.SetTaskID(taskID)
 	rt.FuzzMgr.SetEventCallback(rt.handleFuzzManagerEvent)
 	rt.APIFuzzMgr.SetEventCallback(rt.handleAPIFuzzManagerEvent)
+	rt.APIFuzzMgr.SetPrimitiveCallback(func(p Primitive, promote bool) {
+		if rt.paused.Load() || rt.PG == nil {
+			return
+		}
+		if !rt.PG.HasStore() && rt.PS != nil && rt.TaskID > 0 {
+			rt.PG.AttachStore(rt.TaskID, rt.PS)
+		}
+		registered := rt.PG.Register(p)
+		if registered.ID != "" && (promote || strings.EqualFold(registered.Confidence, "verified") || strings.EqualFold(registered.Confidence, "observed")) {
+			rt.EmitEvent("crs_primitive_verified", registered.ID, fmt.Sprintf("%s (%s)", registered.Name, registered.Class))
+		}
+	})
 	if hook := getGlobalLLMRepairHook(); hook != nil {
 		rt.RemEng.SetLLMRepairHook(hook)
 	}
@@ -340,6 +355,52 @@ type CRSBinaryTarget struct {
 	HarnessC string `json:"harness_c,omitempty"`
 	Source   string `json:"source"`
 	QueuedAt int64  `json:"queued_at"`
+}
+
+// SetTargetSinksJSON records the latest CPG-derived target_sinks.json path on CRSRuntime.
+func (r *CRSRuntime) SetTargetSinksJSON(path string) {
+	if r == nil {
+		return
+	}
+	clean := strings.TrimSpace(path)
+	if clean == "" {
+		return
+	}
+	r.reconMu.Lock()
+	r.targetSinksJSON = filepath.Clean(clean)
+	r.reconMu.Unlock()
+	_ = r.writeCheckpointLockedSafe()
+}
+
+// TargetSinksJSON returns the latest CPG-derived target_sinks.json path if set.
+func (r *CRSRuntime) TargetSinksJSON() string {
+	if r == nil {
+		return ""
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	return r.targetSinksJSON
+}
+
+// TrackJSAuditOutDir registers a js_audit output directory for post-Bash artifact harvesting.
+func (r *CRSRuntime) TrackJSAuditOutDir(outDir string) {
+	if r == nil {
+		return
+	}
+	clean := strings.TrimSpace(outDir)
+	if clean == "" {
+		return
+	}
+	clean = filepath.Clean(clean)
+	r.reconMu.Lock()
+	if r.jsAuditDirSeen == nil {
+		r.jsAuditDirSeen = make(map[string]bool)
+	}
+	if !r.jsAuditDirSeen[clean] {
+		r.jsAuditDirSeen[clean] = true
+		r.pendingJSAuditDirs = append(r.pendingJSAuditDirs, clean)
+	}
+	r.reconMu.Unlock()
 }
 
 // QueueBinaryTarget registers a native binary path (not seed input bytes) for Driller/FuzzManager analysis.
@@ -1180,37 +1241,22 @@ func (r *CRSRuntime) HarvestReconArtifacts(taskDir string, scopeCheck func(strin
 		return false
 	}
 
-	_ = filepath.WalkDir(taskDir, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		name := d.Name()
-		if d.IsDir() {
-			switch name {
-			case ".git", "node_modules", "cmd-output", "fuzz_workspace", ".artex_cpg", ".artex_build":
-				return filepath.SkipDir
-			}
-			return nil
-		}
+	processArtifactFile := func(path string, fi fs.FileInfo) {
 		lower := strings.ToLower(path)
-		baseName := strings.ToLower(name)
+		baseName := strings.ToLower(fi.Name())
 		inReconDir := strings.Contains(lower, "jsmap") || strings.Contains(lower, "miniapp-audit") || strings.Contains(lower, "api_recon") || strings.Contains(lower, "recon") || strings.Contains(lower, "runs")
 		directReconFile := baseName == "api_static.txt" || baseName == "routes.txt" || baseName == "api_inline.txt" || baseName == "forms.txt" || baseName == "links.txt" ||
 			baseName == "runtime_api.json" || baseName == "site_map.json" || baseName == "route_map.json" || baseName == "permissions_tree.json"
 		isArtifact := directReconFile || (inReconDir && (strings.HasSuffix(lower, "report.json") || strings.HasSuffix(lower, "endpoints.txt") || strings.HasSuffix(lower, "urls.txt") || strings.HasSuffix(lower, "_manifest.json") || strings.HasSuffix(lower, "_graph.json")))
-		if !isArtifact {
-			return nil
-		}
-		fi, err := d.Info()
-		if err != nil || fi.Size() > 8*1024*1024 {
-			return nil
+		if !isArtifact || fi.Size() > 8*1024*1024 {
+			return
 		}
 		meta := harvestFileMeta{ModTime: fi.ModTime().UnixNano(), Size: fi.Size()}
 		r.reconMu.Lock()
 		prev, seen := r.harvestCache[path]
 		if seen && prev == meta {
 			r.reconMu.Unlock()
-			return nil
+			return
 		}
 		if r.harvestCache == nil {
 			r.harvestCache = make(map[string]harvestFileMeta)
@@ -1220,7 +1266,7 @@ func (r *CRSRuntime) HarvestReconArtifacts(taskDir string, scopeCheck func(strin
 
 		data, rerr := os.ReadFile(path)
 		if rerr != nil {
-			return nil
+			return
 		}
 		if strings.HasSuffix(lower, ".txt") {
 			srcTag := "recon_txt:" + baseName
@@ -1243,7 +1289,7 @@ func (r *CRSRuntime) HarvestReconArtifacts(taskDir string, scopeCheck func(strin
 					addedEndpoints++
 				}
 			}
-			return nil
+			return
 		}
 		if baseName == "permissions_tree.json" {
 			var arr []any
@@ -1266,12 +1312,12 @@ func (r *CRSRuntime) HarvestReconArtifacts(taskDir string, scopeCheck func(strin
 					}
 				}
 				walkTree(arr)
-				return nil
+				return
 			}
 		}
 		var doc map[string]any
 		if json.Unmarshal(data, &doc) != nil || doc == nil {
-			return nil
+			return
 		}
 		if targetStr, _ := doc["target"].(string); targetStr != "" {
 			addOrigin(targetStr)
@@ -1348,9 +1394,129 @@ func (r *CRSRuntime) HarvestReconArtifacts(taskDir string, scopeCheck func(strin
 				}
 			}
 		}
+		if baseName == "report.json" {
+			r.ingestJSAuditCandidatesFromReport(data, allowURL)
+		}
+	}
+
+	_ = filepath.WalkDir(taskDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			switch name {
+			case ".git", "node_modules", "cmd-output", "fuzz_workspace", ".artex_cpg", ".artex_build":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		processArtifactFile(path, fi)
 		return nil
 	})
+
+	r.reconMu.Lock()
+	jsDirs := append([]string(nil), r.pendingJSAuditDirs...)
+	r.reconMu.Unlock()
+	for _, dir := range jsDirs {
+		repPath := filepath.Join(dir, "report.json")
+		if fi, sErr := os.Stat(repPath); sErr == nil && fi.Mode().IsRegular() {
+			processArtifactFile(repPath, fi)
+		}
+	}
 	return addedEndpoints, addedAuth, addedTech
+}
+
+func (r *CRSRuntime) ingestJSAuditCandidatesFromReport(raw []byte, scopeAllow func(string) bool) (domCount, signCount int) {
+	if r == nil || len(raw) == 0 {
+		return 0, 0
+	}
+	var doc struct {
+		Target           string `json:"target"`
+		DomXSSCandidates []struct {
+			Source     string `json:"source"`
+			Sink       string `json:"sink"`
+			Flow       string `json:"flow"`
+			File       string `json:"file"`
+			Line       int    `json:"line"`
+			Confidence string `json:"confidence"`
+			Excerpt    string `json:"excerpt"`
+		} `json:"dom_xss_candidates"`
+		SignCandidates []struct {
+			Keyword string `json:"keyword"`
+			File    string `json:"file"`
+			Line    int    `json:"line"`
+			Context string `json:"context"`
+		} `json:"sign_candidates"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return 0, 0
+	}
+	if doc.Target != "" && scopeAllow != nil && !scopeAllow(doc.Target) {
+		return 0, 0
+	}
+	if r.PG != nil && !r.PG.HasStore() && r.PS != nil && r.TaskID > 0 {
+		r.PG.AttachStore(r.TaskID, r.PS)
+	}
+	for _, dx := range doc.DomXSSCandidates {
+		if r.QueueHTTPSeed(CRSSeedPayload{
+			Kind:      "http",
+			SinkClass: "XSS",
+			Method:    "GET",
+			Path:      doc.Target,
+			Param:     dx.Source,
+			Pattern:   "<svg/onload=alert(1)>",
+			Source:    "js_audit_dom_xss",
+		}) {
+			domCount++
+		}
+		if r.PG != nil {
+			r.PG.Register(Primitive{
+				Class:      ClassXSS,
+				Name:       fmt.Sprintf("JS DOM-XSS Candidate (%s -> %s)", dx.Source, dx.Sink),
+				Confidence: "inferred",
+				Context: map[string]any{
+					"source_tool": "js_audit",
+					"file":        dx.File,
+					"line":        dx.Line,
+					"flow":        dx.Flow,
+					"excerpt":     truncateUTF8Bytes(dx.Excerpt, 256),
+				},
+			})
+		}
+	}
+	for _, sc := range doc.SignCandidates {
+		if r.QueueHTTPSeed(CRSSeedPayload{
+			Kind:      "http",
+			SinkClass: "CRYPTO_WEAKNESS",
+			Method:    "POST",
+			Path:      doc.Target,
+			Param:     sc.Keyword,
+			Pattern:   truncateUTF8Bytes(sc.Context, 160),
+			Source:    "js_audit_sign_candidate",
+		}) {
+			signCount++
+		}
+		if r.PG != nil && (strings.Contains(strings.ToLower(sc.Keyword), "hmac") || strings.Contains(strings.ToLower(sc.Keyword), "sign")) {
+			r.PG.Register(Primitive{
+				Class:      ClassCryptoWeakness,
+				Name:       fmt.Sprintf("Client-Side Signing/HMAC Candidate (%s)", sc.Keyword),
+				Confidence: "inferred",
+				Context: map[string]any{
+					"source_tool": "js_audit",
+					"keyword":     sc.Keyword,
+					"file":        sc.File,
+					"line":        sc.Line,
+					"context":     truncateUTF8Bytes(sc.Context, 256),
+				},
+			})
+		}
+	}
+	return domCount, signCount
 }
 
 // SetEventNotifier registers the planner wakeup callback for real-time CRS events.
@@ -1509,27 +1675,142 @@ func (r *CRSRuntime) ingestCrashAsync(sessionID string, crash FuzzCrash) {
 	cctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	if cluster, isNew, err := reg.RegisterCrash(cctx, traceText, crash.CrashInputPath); err == nil && cluster != nil {
-		if isNew && r.PG != nil && !r.paused.Load() {
-			pClass := ClassMemoryCorruption
-			if strings.TrimSpace(cluster.PrimitiveClass) != "" {
-				pClass = normalizePrimitiveClass(cluster.PrimitiveClass)
+		if isNew && !r.paused.Load() {
+			var (
+				faultPC         string
+				controllability string
+				rcReport        *FaultLocalizationReport
+			)
+			tier := normalizeExploitabilityTier(cluster.Exploitability)
+			isHighExploit := tier == "CRITICAL" || tier == "EXPLOITABLE" || tier == "HIGH"
+			binPath := r.FuzzMgr.SessionBinary(sessionID)
+			seedPath := strings.TrimSpace(cluster.PrimarySeedPath)
+			if seedPath == "" {
+				seedPath = strings.TrimSpace(crash.CrashInputPath)
 			}
-			r.PG.Register(Primitive{
-				Class:      pClass,
-				Name:       fmt.Sprintf("Fuzz %s (%s)", cluster.CrashType, cluster.FaultSite),
-				Confidence: "observed",
-				Yields: []Capability{
-					{Type: "CRASH_CLUSTER", Key: cluster.ClusterID, Value: cluster.PrimarySeedPath},
-				},
-				Context: map[string]any{
+
+			// Bounded triage & root-cause linkage runs on the fixed crash-worker pool so fuzzer loops never block
+			// and no unbounded goroutines are spawned.
+			triageCtx, triageCancel := context.WithTimeout(r.Context(), 6*time.Second)
+			if isHighExploit && binPath != "" && seedPath != "" {
+				if bfi, bErr := os.Stat(binPath); bErr == nil && bfi.Mode().IsRegular() {
+					if sfi, sErr := os.Stat(seedPath); sErr == nil && sfi.Mode().IsRegular() {
+						dbgTS := NewToolSet(nil, "crs-crash-triage")
+						dbgTS.SetTaskID(r.TaskID)
+						if root := r.WorkRoot(); root != "" {
+							dbgTS.SetRunDir(root)
+						}
+						if dbgRes, _, dbgErr := dbgTS.runHeadlessDebuggerTriage(triageCtx, binPath, seedPath, "", ""); dbgErr == nil && dbgRes != nil && dbgRes.Triage.Crashed {
+							faultPC = strings.TrimSpace(dbgRes.Triage.FaultPC)
+							controllability = strings.TrimSpace(dbgRes.Triage.Controllability)
+						}
+					}
+				}
+			}
+			if cluster.Trace != nil {
+				resolveFrameSource := func(fr NormalizedFrame) string {
+					var cands []string
+					if rawLoc := strings.TrimSpace(fr.RawLocation); rawLoc != "" {
+						// Strip trailing :line or :line:col while preserving Windows drive colon.
+						trimmed := rawLoc
+						for i := 0; i < 2; i++ {
+							if idx := strings.LastIndexByte(trimmed, ':'); idx > 1 {
+								tail := trimmed[idx+1:]
+								allDigits := len(tail) > 0
+								for j := 0; j < len(tail); j++ {
+									if tail[j] < '0' || tail[j] > '9' {
+										allDigits = false
+										break
+									}
+								}
+								if allDigits {
+									trimmed = trimmed[:idx]
+									continue
+								}
+							}
+							break
+						}
+						if trimmed != "" {
+							cands = append(cands, trimmed)
+						}
+					}
+					if sf := strings.TrimSpace(fr.File); sf != "" {
+						cands = append(cands, sf)
+						if root := r.WorkRoot(); root != "" {
+							cands = append(cands, filepath.Join(root, sf))
+						}
+						if binPath != "" {
+							cands = append(cands, filepath.Join(filepath.Dir(binPath), sf))
+						}
+					}
+					for _, cand := range cands {
+						lowSF := strings.ToLower(filepath.ToSlash(cand))
+						if strings.HasPrefix(lowSF, "/usr/") || strings.Contains(lowSF, "sanitizer_common") || strings.Contains(lowSF, "/lib/") {
+							continue
+						}
+						if fi, fErr := os.Stat(cand); fErr == nil && fi.Mode().IsRegular() {
+							return cand
+						}
+					}
+					return ""
+				}
+				for _, fr := range cluster.Trace.PrimaryStack {
+					if fr.Line <= 0 {
+						continue
+					}
+					sf := resolveFrameSource(fr)
+					if sf == "" {
+						continue
+					}
+					if rc, rcErr := reg.AnalyzeRootCause(triageCtx, sf, fr.Line, cluster.CrashType, ""); rcErr == nil && rc != nil && rc.Status == "success" {
+						rcReport = rc
+					}
+					break
+				}
+			}
+			triageCancel()
+
+			if faultPC != "" || controllability != "" || rcReport != nil {
+				reg.AttachTriageAndRootCause(cluster.Signature, faultPC, controllability, nil, rcReport)
+			}
+
+			if r.PG != nil && !r.paused.Load() {
+				pClass := ClassMemoryCorruption
+				if strings.TrimSpace(cluster.PrimitiveClass) != "" {
+					pClass = normalizePrimitiveClass(cluster.PrimitiveClass)
+				}
+				pCtx := map[string]any{
 					"session_id":       sessionID,
+					"cluster_id":       cluster.ClusterID,
 					"crash_type":       cluster.CrashType,
 					"fault_address":    crash.FaultAddress,
 					"crash_input_path": cluster.PrimarySeedPath,
 					"exploitability":   cluster.Exploitability,
 					"source_tool":      "fuzz_start_daemon",
-				},
-			})
+				}
+				if faultPC != "" {
+					pCtx["fault_pc"] = faultPC
+				}
+				if controllability != "" {
+					pCtx["controllability"] = controllability
+				}
+				if rcReport != nil {
+					pCtx["root_cause_file"] = rcReport.RootCauseLocation.File
+					pCtx["root_cause_line"] = rcReport.RootCauseLocation.Line
+					pCtx["root_cause_slice"] = rcReport.SliceLines
+					pCtx["tainted_variables"] = rcReport.TaintedVariables
+					pCtx["remediation_recipe"] = rcReport.RemediationRecipe
+				}
+				r.PG.Register(Primitive{
+					Class:      pClass,
+					Name:       fmt.Sprintf("Fuzz %s (%s)", cluster.CrashType, cluster.FaultSite),
+					Confidence: "observed",
+					Yields: []Capability{
+						{Type: "CRASH_CLUSTER", Key: cluster.ClusterID, Value: cluster.PrimarySeedPath},
+					},
+					Context: pCtx,
+				})
+			}
 		}
 		return
 	}

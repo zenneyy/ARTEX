@@ -1,13 +1,16 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -275,8 +278,16 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					method = http.MethodGet
 				}
 				probeURL := strings.TrimSpace(d.TargetRoute)
-				isHTTPTarget := strings.HasPrefix(probeURL, "http://") || strings.HasPrefix(probeURL, "https://") || strings.HasPrefix(probeURL, "/")
-				if (d.Domain == "android_apk" || d.Domain == "k8s" || d.Domain == "cloud_iac" || d.Domain == "browser_extension") && !isHTTPTarget {
+				isDomainNonHTTP := d.Domain == "android_apk" || d.Domain == "k8s" || d.Domain == "cloud_iac" || d.Domain == "browser_extension"
+				isHTTPTarget := strings.HasPrefix(probeURL, "http://") || strings.HasPrefix(probeURL, "https://")
+				if !isHTTPTarget && strings.HasPrefix(probeURL, "/") && !isDomainNonHTTP {
+					isHTTPTarget = true
+				} else if !isHTTPTarget && strings.HasPrefix(probeURL, "/") && isDomainNonHTTP {
+					if _, stErr := os.Stat(probeURL); stErr != nil && !filepath.IsAbs(probeURL) {
+						isHTTPTarget = true
+					}
+				}
+				if isDomainNonHTTP && (!isHTTPTarget || d.Domain == "browser_extension") {
 					tools := recommendedToolsForDomain(d.Domain, d.FindingKind, d.VulnClass)
 					for _, rn := range tools {
 						if !seenNextTool[rn] {
@@ -289,6 +300,42 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 								"reason":         d.Hypothesis,
 							})
 						}
+					}
+					if d.Domain == "browser_extension" {
+						extItem, extMarker := t.executeExtensionDraftInPatchLoop(ctx, d, tgt, mode, &verifiedMarker)
+						if extItem != nil {
+							executed = append(executed, extItem)
+							if extMarker != "" && verifiedMarker == "" {
+								verifiedMarker = extMarker
+							}
+							continue
+						}
+					}
+					if strings.TrimSpace(d.StandaloneCmd) != "" {
+						probeHost := extractHostFromRawURL(tgt)
+						var tbDomain *TaskBlackboard
+						if t.taskID > 0 {
+							tbDomain = GetTaskBlackboard(t.taskID)
+						}
+						stOut, stStatus, stAdapts := executeStandaloneCmdClosedLoop(ctx, t, mode, probeHost, d.StandaloneCmd, tbDomain)
+						item := map[string]any{
+							"draft_id":          d.DraftID,
+							"domain":            d.Domain,
+							"status":            "delegated_domain_tool",
+							"target_route":      probeURL,
+							"standalone_cmd":    d.StandaloneCmd,
+							"standalone_output": stOut,
+							"standalone_status": stStatus,
+							"recommended_tools": tools,
+						}
+						if stStatus == "executed" {
+							item["status"] = "executed_domain_standalone"
+						}
+						if len(stAdapts) > 0 {
+							item["standalone_adaptations"] = stAdapts
+						}
+						executed = append(executed, item)
+						continue
 					}
 					executed = append(executed, map[string]any{
 						"draft_id":          d.DraftID,
@@ -355,54 +402,111 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					spec.WAFVendor = intel.KnownWAF
 				}
 
-				runDraftOnce := func(tok string) *validators.Result {
+				prereqBaseline, prereqStages := t.executeDraftPrereqSteps(ctx, client, mode, probeURL, d.PrereqSteps, &spec)
+
+				runDraftAt := func(targetU string, activeSpec validators.TargetSpec, tok string) *validators.Result {
 					switch strings.ToLower(strings.TrimSpace(d.VulnClass)) {
 					case "rce":
-						return validators.RunRCE(ctx, client, probeURL, d.Param, tok, spec)
+						return validators.RunRCE(ctx, client, targetU, d.Param, tok, activeSpec)
 					case "sqli":
-						return validators.RunSQLi(ctx, client, probeURL, d.Param, tok, spec)
+						return validators.RunSQLi(ctx, client, targetU, d.Param, tok, activeSpec)
 					case "xss":
-						return validators.RunXSS(ctx, client, probeURL, d.Param, tok, validators.XSSOptions{
+						return validators.RunXSS(ctx, client, targetU, d.Param, tok, validators.XSSOptions{
 							Browser:  true,
 							ProxyURL: t.egressProxy,
-							Spec:     &spec,
+							Spec:     &activeSpec,
 						})
 					case "ssti":
-						return validators.RunSSTI(ctx, client, probeURL, d.Param, tok, spec)
+						return validators.RunSSTI(ctx, client, targetU, d.Param, tok, activeSpec)
 					case "traversal":
-						return validators.RunTraversal(ctx, client, probeURL, d.Param, tok, spec)
+						return validators.RunTraversal(ctx, client, targetU, d.Param, tok, activeSpec)
 					case "ssrf":
 						oob, cleanup := t.buildValidatorOOB("pw-ssrf-"+tok, tok, 6)
 						if cleanup != nil {
 							defer cleanup()
 						}
-						oob.Spec = &spec
-						return validators.RunSSRF(ctx, client, probeURL, d.Param, tok, oob)
+						oob.Spec = &activeSpec
+						return validators.RunSSRF(ctx, client, targetU, d.Param, tok, oob)
 					case "deserialization":
 						oob, cleanup := t.buildValidatorOOB("pw-deser-"+tok, tok, 6)
 						if cleanup != nil {
 							defer cleanup()
 						}
-						oob.Spec = &spec
-						return validators.RunDeserialization(ctx, client, probeURL, d.Param, tok, oob, spec)
+						oob.Spec = &activeSpec
+						return validators.RunDeserialization(ctx, client, targetU, d.Param, tok, oob, activeSpec)
 					case "xxe":
 						oob, cleanup := t.buildValidatorOOB("pw-xxe-"+tok, tok, 6)
 						if cleanup != nil {
 							defer cleanup()
 						}
-						oob.Spec = &spec
-						return validators.RunXXE(ctx, client, probeURL, d.Param, tok, oob, spec)
+						oob.Spec = &activeSpec
+						return validators.RunXXE(ctx, client, targetU, d.Param, tok, oob, activeSpec)
 					case "crlf":
-						return validators.RunHTTPDesyncCRLF(ctx, client, probeURL, d.Param, tok, spec)
+						return validators.RunHTTPDesyncCRLF(ctx, client, targetU, d.Param, tok, activeSpec)
 					case "open_redirect":
-						return validators.RunOpenRedirect(ctx, client, probeURL, d.Param, tok, spec)
+						return validators.RunOpenRedirect(ctx, client, targetU, d.Param, tok, activeSpec)
 					case "cors":
-						return validators.RunCORS(ctx, client, probeURL, d.Param, tok, spec)
+						return validators.RunCORS(ctx, client, targetU, d.Param, tok, activeSpec)
 					case "prototype_pollution":
-						return validators.RunPrototypePollution(ctx, client, probeURL, d.Param, tok, spec)
+						return validators.RunPrototypePollution(ctx, client, targetU, d.Param, tok, activeSpec)
 					default:
-						return validators.RunAuthBypass(ctx, client, probeURL, d.Param, tok, spec)
+						return validators.RunAuthBypass(ctx, client, targetU, d.Param, tok, activeSpec)
 					}
+				}
+
+				var adaptedStages []string
+				adaptedStages = append(adaptedStages, prereqStages...)
+				runDraftOnce := func(tok string) *validators.Result {
+					baseRes := runDraftAt(probeURL, spec, tok)
+					if baseRes != nil && baseRes.Verdict == validators.VerdictPass {
+						return baseRes
+					}
+					if len(d.HeaderMutations) > 0 {
+						hdrSpec := cloneTargetSpecWithHeaders(spec, d.HeaderMutations)
+						if hRes := runDraftAt(probeURL, hdrSpec, tok); hRes != nil && hRes.Verdict == validators.VerdictPass {
+							adaptedStages = append(adaptedStages, "header_mutations")
+							return hRes
+						}
+					}
+					for idx, pm := range d.PathMutations {
+						if idx >= 8 || ctx.Err() != nil {
+							break
+						}
+						mutURL := resolvePathMutationURL(probeURL, pm)
+						if mutURL == "" || mutURL == probeURL {
+							continue
+						}
+						relMut, mErr := t.preflightProgramHTTP(ctx, method, mutURL)
+						if mErr != nil {
+							continue
+						}
+						relMut()
+						if mRes := runDraftAt(mutURL, spec, tok); mRes != nil && mRes.Verdict == validators.VerdictPass {
+							probeURL = mutURL
+							adaptedStages = append(adaptedStages, "path_mutation:"+pm)
+							return mRes
+						}
+						if len(d.HeaderMutations) > 0 {
+							hdrSpec := cloneTargetSpecWithHeaders(spec, d.HeaderMutations)
+							if mhRes := runDraftAt(mutURL, hdrSpec, tok); mhRes != nil && mhRes.Verdict == validators.VerdictPass {
+								probeURL = mutURL
+								adaptedStages = append(adaptedStages, "path_header_mutation:"+pm)
+								return mhRes
+							}
+						}
+					}
+					if strings.TrimSpace(d.SuccessCriteria) != "" {
+						if scRes, scMutURL, scStage := t.evaluateDraftSuccessCriteria(ctx, client, method, probeURL, d, spec, prereqBaseline, tok); scRes != nil && scRes.Verdict == validators.VerdictPass {
+							if scMutURL != "" {
+								probeURL = scMutURL
+							}
+							if scStage != "" {
+								adaptedStages = append(adaptedStages, scStage)
+							}
+							return scRes
+						}
+					}
+					return baseRes
 				}
 
 				unlimitedOuter := capProf.IsKnobUnlimited(capProf.PatchOuterWaves)
@@ -420,7 +524,6 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					stallCutoff = 4
 				}
 				var res *validators.Result
-				var adaptedStages []string
 				var lastFailClass FailureClass
 				var lastAdaptiveFailClass FailureClass
 				zeroProgressStreak := 0
@@ -1176,4 +1279,344 @@ func executeStandaloneCmdClosedLoop(ctx context.Context, t *ToolSet, mode, probe
 		status = "executed"
 	}
 	return joined, status, adaptations
+}
+
+func cloneTargetSpecWithHeaders(base validators.TargetSpec, extra map[string]string) validators.TargetSpec {
+	out := base
+	merged := make(map[string]string, len(base.Headers)+len(extra))
+	for k, v := range base.Headers {
+		merged[k] = v
+	}
+	for k, v := range extra {
+		if strings.TrimSpace(k) != "" {
+			merged[k] = v
+		}
+	}
+	out.Headers = merged
+	return out
+}
+
+func resolvePathMutationURL(baseURL, mutPath string) string {
+	pm := strings.TrimSpace(mutPath)
+	if pm == "" {
+		return ""
+	}
+	if strings.HasPrefix(pm, "http://") || strings.HasPrefix(pm, "https://") {
+		return pm
+	}
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	if !strings.HasPrefix(pm, "/") {
+		pm = "/" + pm
+	}
+	u.RawPath = ""
+	u.Path = pm
+	return u.String()
+}
+
+func (t *ToolSet) executeDraftPrereqSteps(ctx context.Context, client *http.Client, mode, baseURL string, steps []map[string]any, spec *validators.TargetSpec) (string, []string) {
+	if client == nil || len(steps) == 0 {
+		return "", nil
+	}
+	var baselineBody string
+	var stages []string
+	for idx, st := range steps {
+		if idx >= 5 || ctx.Err() != nil {
+			break
+		}
+		m := strings.ToUpper(strings.TrimSpace(stringVal(st["method"])))
+		if m == "" {
+			m = http.MethodGet
+		}
+		if (t.dryRun || mode == db.ExploitationModeDryRun) && !isSafeHTTPMethod(m) {
+			continue
+		}
+		stepURL := strings.TrimSpace(stringVal(st["url"]))
+		if stepURL == "" {
+			stepURL = baseURL
+		} else if !strings.HasPrefix(stepURL, "http://") && !strings.HasPrefix(stepURL, "https://") {
+			stepURL = resolvePathMutationURL(baseURL, stepURL)
+		}
+		if stepURL == "" {
+			continue
+		}
+		rel, pErr := t.preflightProgramHTTP(ctx, m, stepURL)
+		if pErr != nil {
+			continue
+		}
+		rel()
+		var bodyRdr io.Reader
+		if bodyStr := strings.TrimSpace(stringVal(st["body"])); bodyStr != "" {
+			bodyRdr = strings.NewReader(bodyStr)
+		}
+		req, rErr := http.NewRequestWithContext(ctx, m, stepURL, bodyRdr)
+		if rErr != nil {
+			continue
+		}
+		if hdrs, ok := st["headers"].(map[string]any); ok {
+			for hk, hv := range hdrs {
+				if hs, okS := hv.(string); okS && strings.TrimSpace(hk) != "" {
+					req.Header.Set(hk, hs)
+				}
+			}
+		}
+		resp, dErr := client.Do(req)
+		if dErr != nil || resp == nil {
+			continue
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if baselineBody == "" && strings.EqualFold(stepURL, baseURL) && strings.EqualFold(m, http.MethodGet) {
+			baselineBody = string(b)
+		}
+		if cookies := resp.Cookies(); len(cookies) > 0 && spec != nil {
+			if spec.Headers == nil {
+				spec.Headers = make(map[string]string)
+			}
+			var ckParts []string
+			if cur := strings.TrimSpace(spec.Headers["Cookie"]); cur != "" {
+				ckParts = append(ckParts, cur)
+			}
+			for _, c := range cookies {
+				if c.Name != "" {
+					ckParts = append(ckParts, c.Name+"="+c.Value)
+				}
+			}
+			if len(ckParts) > 0 {
+				spec.Headers["Cookie"] = strings.Join(ckParts, "; ")
+			}
+		}
+		if csrf := strings.TrimSpace(resp.Header.Get("X-CSRF-Token")); csrf != "" && spec != nil {
+			if spec.Headers == nil {
+				spec.Headers = make(map[string]string)
+			}
+			spec.Headers["X-CSRF-Token"] = csrf
+		}
+		stages = append(stages, fmt.Sprintf("prereq_step_%d", idx+1))
+	}
+	return baselineBody, stages
+}
+
+func (t *ToolSet) evaluateDraftSuccessCriteria(ctx context.Context, client *http.Client, method, probeURL string, d ExploitDraft, spec validators.TargetSpec, baselineBody, tok string) (*validators.Result, string, string) {
+	criteria := strings.TrimSpace(d.SuccessCriteria)
+	if client == nil || criteria == "" || len(d.Payloads) == 0 {
+		return nil, "", ""
+	}
+	// Establish clean baseline on probeURL if not already captured from prereq step.
+	if baselineBody == "" {
+		if rel, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, probeURL); pErr == nil {
+			rel()
+			if breq, rerr := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil); rerr == nil {
+				for hk, hv := range spec.Headers {
+					breq.Header.Set(hk, hv)
+				}
+				if bresp, derr := client.Do(breq); derr == nil && bresp != nil {
+					bb, _ := io.ReadAll(io.LimitReader(bresp.Body, 8192))
+					_ = bresp.Body.Close()
+					baselineBody = string(bb)
+				}
+			}
+		}
+	}
+	// Avoid trivial false positives when the criteria string is already present in the clean baseline.
+	if strings.Contains(baselineBody, criteria) {
+		return nil, "", ""
+	}
+
+	targetCandidates := []struct {
+		url     string
+		headers map[string]string
+		stage   string
+	}{
+		{url: probeURL, headers: nil, stage: "success_criteria"},
+	}
+	if len(d.HeaderMutations) > 0 {
+		targetCandidates = append(targetCandidates, struct {
+			url     string
+			headers map[string]string
+			stage   string
+		}{url: probeURL, headers: d.HeaderMutations, stage: "success_criteria_header_mutation"})
+	}
+	for idx, pm := range d.PathMutations {
+		if idx >= 4 {
+			break
+		}
+		if mu := resolvePathMutationURL(probeURL, pm); mu != "" && mu != probeURL {
+			targetCandidates = append(targetCandidates, struct {
+				url     string
+				headers map[string]string
+				stage   string
+			}{url: mu, headers: d.HeaderMutations, stage: "success_criteria_path_mutation:" + pm})
+		}
+	}
+
+	param := strings.TrimSpace(d.Param)
+	if param == "" {
+		param = "q"
+	}
+	paramIn := strings.ToLower(strings.TrimSpace(d.ParamIn))
+
+	for _, cand := range targetCandidates {
+		if rel, pErr := t.preflightProgramHTTP(ctx, method, cand.url); pErr != nil {
+			continue
+		} else {
+			rel()
+		}
+		for pIdx, rawPayload := range d.Payloads {
+			if pIdx >= 6 || ctx.Err() != nil {
+				break
+			}
+			if strings.Contains(rawPayload, "__OAST_") {
+				continue
+			}
+			reqURL := cand.url
+			var bodyRdr io.Reader
+			ct := ""
+			switch paramIn {
+			case "json":
+				if strings.HasPrefix(strings.TrimSpace(rawPayload), "{") {
+					bodyRdr = strings.NewReader(rawPayload)
+				} else {
+					jb, _ := json.Marshal(map[string]any{param: rawPayload})
+					bodyRdr = bytes.NewReader(jb)
+				}
+				ct = "application/json"
+			case "form":
+				vals := url.Values{}
+				vals.Set(param, rawPayload)
+				bodyRdr = strings.NewReader(vals.Encode())
+				ct = "application/x-www-form-urlencoded"
+			case "body":
+				bodyRdr = strings.NewReader(rawPayload)
+			default:
+				if u, uerr := url.Parse(cand.url); uerr == nil {
+					q := u.Query()
+					q.Set(param, rawPayload)
+					u.RawQuery = q.Encode()
+					reqURL = u.String()
+				}
+			}
+			req, rerr := http.NewRequestWithContext(ctx, method, reqURL, bodyRdr)
+			if rerr != nil {
+				continue
+			}
+			for hk, hv := range spec.Headers {
+				req.Header.Set(hk, hv)
+			}
+			for hk, hv := range cand.headers {
+				req.Header.Set(hk, hv)
+			}
+			if ct != "" && req.Header.Get("Content-Type") == "" {
+				req.Header.Set("Content-Type", ct)
+			}
+			resp, derr := client.Do(req)
+			if derr != nil || resp == nil {
+				continue
+			}
+			rb, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+			_ = resp.Body.Close()
+			bodyStr := string(rb)
+			if strings.Contains(bodyStr, criteria) {
+				return &validators.Result{
+					Class:   d.VulnClass,
+					Verdict: validators.VerdictPass,
+					Token:   tok,
+					Probes: []validators.ProbeResult{
+						{
+							Name:     "draft_success_criteria",
+							Injected: rawPayload,
+							Hit:      true,
+							Detail:   fmt.Sprintf("HTTP %d differential response matched Draft success_criteria %q", resp.StatusCode, criteria),
+						},
+					},
+					Note: fmt.Sprintf("Verified Draft %s via success_criteria %q", d.DraftID, criteria),
+				}, cand.url, cand.stage
+			}
+		}
+	}
+	return nil, "", ""
+}
+
+func (t *ToolSet) executeExtensionDraftInPatchLoop(ctx context.Context, d ExploitDraft, baseTarget, mode string, verifiedMarker *string) (map[string]any, string) {
+	candidates := []string{strings.TrimSpace(d.TargetRoute), strings.TrimSpace(d.FilePath), strings.TrimSpace(baseTarget)}
+	var sourcePath, sourceURL string
+	workRoot := t.taskWorkRoot()
+	if workRoot == "" {
+		workRoot = t.runDir
+	}
+	for _, cand := range candidates {
+		if cand == "" || strings.EqualFold(cand, "manifest.json") {
+			continue
+		}
+		low := strings.ToLower(cand)
+		if strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "http://") {
+			sourceURL = cand
+			break
+		}
+		if workRoot != "" {
+			if resolved, rErr := resolveConfinedTaskPath(ctx, workRoot, cand, false); rErr == nil {
+				if _, sErr := os.Stat(resolved); sErr == nil {
+					sourcePath = resolved
+					break
+				}
+			}
+		}
+		if filepath.IsAbs(cand) {
+			if _, sErr := os.Stat(cand); sErr == nil {
+				sourcePath = cand
+				break
+			}
+		}
+	}
+	if sourcePath == "" && sourceURL == "" {
+		return nil, ""
+	}
+	reqObj := map[string]any{}
+	if sourcePath != "" {
+		reqObj["source"] = sourcePath
+	} else {
+		reqObj["source_url"] = sourceURL
+	}
+	rawArgs, _ := json.Marshal(reqObj)
+	res, err := t.extAcquireAndAudit().Call(ctx, rawArgs, nil)
+	if err != nil {
+		return map[string]any{
+			"draft_id":          d.DraftID,
+			"domain":            d.Domain,
+			"status":            "extension_audit_error",
+			"target_route":      d.TargetRoute,
+			"exploitation_mode": mode,
+			"error":             err.Error(),
+		}, ""
+	}
+	flat := res.Flatten()
+	var parsed map[string]any
+	_ = json.Unmarshal([]byte(flat), &parsed)
+	marker := ""
+	if statusStr, _ := parsed["status"].(string); statusStr == "ok" {
+		if findings, ok := parsed["findings"].([]any); ok && len(findings) > 0 {
+			marker = MintValidationMarkerWithNonce(t.taskID, "validate", d.DraftID)
+			if verifiedMarker != nil && *verifiedMarker == "" {
+				*verifiedMarker = marker
+			}
+		}
+	}
+	out := map[string]any{
+		"draft_id":          d.DraftID,
+		"domain":            d.Domain,
+		"status":            "executed_extension_audit",
+		"target_route":      d.TargetRoute,
+		"exploitation_mode": mode,
+		"tool":              "ext_acquire_and_audit",
+		"audit_result":      parsed,
+	}
+	if marker != "" {
+		out["marker"] = marker
+	}
+	if res.IsError {
+		out["status"] = "extension_audit_blocked"
+	}
+	return out, marker
 }

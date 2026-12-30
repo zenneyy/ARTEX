@@ -9,12 +9,15 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/vulnintel"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -303,10 +306,71 @@ func ClassifyVersionTriState(ctx context.Context, vendor, product, observedVer, 
 							anyComparableFalse = true
 						}
 					} else {
-						anyUndetermined = true
+						// Check stored GHSA criteria/ranges via GhsaVersionAffected before leaving undetermined.
+						matchedLocally := false
+						if det, gerr := vulnintelStore.GetVuln(ctx, h.CVEID); gerr == nil && det != nil {
+							var pkgs []vulnintel.GhsaPackage
+							for _, cr := range det.Criteria {
+								if pkg, ok := parseGHSACriteriaPackage(cr); ok {
+									pkgs = append(pkgs, pkg)
+								}
+							}
+							inPkg, notAffPkg, fixedPkg, reasons := classifyOSVPackages(v.Product, v.ObservedVersion, pkgs)
+							if fixedPkg != "" && v.FixedVersion == "" {
+								v.FixedVersion = fixedPkg
+							}
+							v.Evidence = append(v.Evidence, reasons...)
+							if inPkg {
+								anyInRange = true
+								matchedLocally = true
+							} else if notAffPkg {
+								anyComparableFalse = true
+								matchedLocally = true
+							}
+						}
+						if !matchedLocally {
+							anyUndetermined = true
+						}
 					}
 				} else {
 					anyUndetermined = true
+				}
+			}
+			// Bounded live OSV fallback when local ranges are undetermined for matched CVEs.
+			if v.ObservedVersion != "" && !anyInRange && anyUndetermined && os.Getenv("ARTEX_VULNINTEL_NO_LIVE") != "1" {
+				osvResolvedIn, osvResolvedNotAff := false, false
+				checked := 0
+				for _, cveID := range v.MatchedCVEs {
+					if checked >= 2 {
+						break
+					}
+					checked++
+					osvFinding := fetchOSVVulnBounded(ctx, cveID)
+					if osvFinding == nil || len(osvFinding.Packages) == 0 {
+						continue
+					}
+					for _, ref := range osvFinding.Refs {
+						if ref != "" {
+							v.PatchRefURLs = append(v.PatchRefURLs, ref)
+						}
+					}
+					inPkg, notAffPkg, fixedPkg, reasons := classifyOSVPackages(v.Product, v.ObservedVersion, osvFinding.Packages)
+					if fixedPkg != "" && v.FixedVersion == "" {
+						v.FixedVersion = fixedPkg
+					}
+					v.Evidence = append(v.Evidence, reasons...)
+					if inPkg {
+						osvResolvedIn = true
+						anyInRange = true
+						break
+					}
+					if notAffPkg {
+						osvResolvedNotAff = true
+						anyComparableFalse = true
+					}
+				}
+				if osvResolvedIn || osvResolvedNotAff {
+					anyUndetermined = false
 				}
 			}
 			if anyInRange && !v.BackportCaution {
@@ -339,6 +403,137 @@ func ClassifyVersionTriState(ctx context.Context, vendor, product, observedVer, 
 		v.Evidence = append(v.Evidence, "no version banner observed -> unknown (executes Draft B + safe Draft A differential check)")
 	}
 	return v
+}
+
+func parseGHSACriteriaPackage(criteria string) (vulnintel.GhsaPackage, bool) {
+	s := strings.TrimSpace(criteria)
+	if !strings.HasPrefix(strings.ToLower(s), "ghsa:") {
+		return vulnintel.GhsaPackage{}, false
+	}
+	rest := strings.TrimSpace(s[len("ghsa:"):])
+	if rest == "" {
+		return vulnintel.GhsaPackage{}, false
+	}
+	ecoAndPkg, rng, _ := strings.Cut(rest, " ")
+	eco, name, hasSlash := strings.Cut(ecoAndPkg, "/")
+	if !hasSlash || strings.TrimSpace(name) == "" {
+		name = ecoAndPkg
+		eco = ""
+	}
+	return vulnintel.GhsaPackage{
+		Ecosystem: strings.TrimSpace(eco),
+		Name:      strings.TrimSpace(name),
+		Range:     strings.TrimSpace(rng),
+	}, true
+}
+
+func productMatchesAlias(pkgName, targetProduct string) bool {
+	norm := func(s string) string {
+		s = strings.ToLower(strings.TrimSpace(s))
+		s = strings.ReplaceAll(s, "-", "_")
+		switch s {
+		case "apache", "httpd", "apache_httpd", "apache_http_server":
+			return "http_server"
+		case "iis", "microsoft_iis":
+			return "internet_information_services"
+		case "postgres":
+			return "postgresql"
+		case "node", "node.js":
+			return "nodejs"
+		case "cpython":
+			return "python"
+		case "springboot":
+			return "spring_boot"
+		case "springframework":
+			return "spring_framework"
+		}
+		return s
+	}
+	a := norm(pkgName)
+	b := norm(targetProduct)
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if _, tail, ok := strings.Cut(a, "/"); ok && norm(tail) == b {
+		return true
+	}
+	if _, tail, ok := strings.Cut(a, ":"); ok && norm(tail) == b {
+		return true
+	}
+	return false
+}
+
+func classifyOSVPackages(product, observedVer string, pkgs []vulnintel.GhsaPackage) (inRange, notAffected bool, fixedVer string, reasons []string) {
+	if observedVer == "" || len(pkgs) == 0 {
+		return false, false, "", nil
+	}
+	matchedCount := 0
+	for _, pkg := range pkgs {
+		if product != "" && !productMatchesAlias(pkg.Name, product) && !strings.Contains(strings.ToLower(pkg.Name), strings.ToLower(product)) {
+			continue
+		}
+		matchedCount++
+		aff := vulnintel.GhsaVersionAffected(pkg, observedVer)
+		if aff.Reason != "" {
+			reasons = append(reasons, "ghsa/osv: "+aff.Reason)
+		}
+		if pkg.PatchedVersion != "" && fixedVer == "" {
+			fixedVer = pkg.PatchedVersion
+		}
+		if aff.Affected {
+			inRange = true
+		} else {
+			notAffected = true
+		}
+	}
+	if matchedCount == 0 && len(pkgs) == 1 {
+		pkg := pkgs[0]
+		aff := vulnintel.GhsaVersionAffected(pkg, observedVer)
+		if aff.Reason != "" {
+			reasons = append(reasons, "ghsa/osv: "+aff.Reason)
+		}
+		if pkg.PatchedVersion != "" {
+			fixedVer = pkg.PatchedVersion
+		}
+		if aff.Affected {
+			inRange = true
+		} else {
+			notAffected = true
+		}
+	}
+	if inRange {
+		notAffected = false
+	}
+	return inRange, notAffected, fixedVer, reasons
+}
+
+func fetchOSVVulnBounded(ctx context.Context, vulnID string) *vulnintel.GhsaFinding {
+	base := strings.TrimRight(strings.TrimSpace(config.Snapshot().Config.VulnIntel.OSVURL), "/")
+	if base == "" {
+		base = "https://api.osv.dev"
+	}
+	targetURL := base + "/v1/vulns/" + url.PathEscape(strings.TrimSpace(vulnID))
+	if err := sandbox.ValidateExternalURL(ctx, targetURL, false, !config.AllowInternalTargets()); err != nil {
+		return nil
+	}
+	allowDirect := true
+	cli, err := vulnintel.NewOSVClientWithConfig("", vulnintel.Config{
+		OSVURL:              base,
+		AllowDirectFallback: &allowDirect,
+	})
+	if err != nil || cli == nil {
+		return nil
+	}
+	c, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	f, err := cli.FetchOSVVuln(c, vulnID)
+	if err != nil || f == nil {
+		return nil
+	}
+	return f
 }
 
 func splitAlphaNumTokens(s string) []string {

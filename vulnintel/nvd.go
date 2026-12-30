@@ -23,8 +23,8 @@ const (
 // ~5 requests / 30s (the client honors 429 Retry-After); an apiKey lifts it to
 // 50 / 30s and is optional — configured in the UI, never logged.
 type NvdClient struct {
-	Base      string        // override for tests; default services.nvd.nist.gov
-	KEVURL    string        // optional KEV feed override
+	Base      string // override for tests; default services.nvd.nist.gov
+	KEVURL    string // optional KEV feed override
 	APIKey    string
 	PageDelay time.Duration // optional inter-request delay override
 	HTTP      *http.Client
@@ -67,6 +67,7 @@ func NewNvdClientWithConfig(apiKey string, proxyURL string, cfg Config) (*NvdCli
 		HTTP:      &http.Client{Timeout: 60 * time.Second, Transport: transport},
 	}, nil
 }
+
 // nvdResponse is the subset of the CVE API 2.0 envelope we consume.
 type nvdResponse struct {
 	ResultsPerPage  int          `json:"resultsPerPage"`
@@ -80,14 +81,14 @@ type nvdWrapper struct {
 }
 
 type nvdCVE struct {
-	ID             string               `json:"id"`
-	Published      string               `json:"published"`
-	LastModified   string               `json:"lastModified"`
-	Descriptions   []nvdDescription     `json:"descriptions"`
+	ID             string                     `json:"id"`
+	Published      string                     `json:"published"`
+	LastModified   string                     `json:"lastModified"`
+	Descriptions   []nvdDescription           `json:"descriptions"`
 	Metrics        map[string]json.RawMessage `json:"metrics"`
-	Weaknesses     []nvdWeakness        `json:"weaknesses"`
-	Configurations []nvdConfiguration   `json:"configurations"`
-	References     []nvdReference       `json:"references"`
+	Weaknesses     []nvdWeakness              `json:"weaknesses"`
+	Configurations []nvdConfiguration         `json:"configurations"`
+	References     []nvdReference             `json:"references"`
 }
 
 type nvdDescription struct {
@@ -99,9 +100,9 @@ type nvdMetric struct {
 	Source   string `json:"source"`
 	Type     string `json:"type"`
 	CVSSData struct {
-		BaseScore  float64 `json:"baseScore"`
-		BaseSeverity string `json:"baseSeverity"`
-		VectorString string `json:"vectorString"`
+		BaseScore    float64 `json:"baseScore"`
+		BaseSeverity string  `json:"baseSeverity"`
+		VectorString string  `json:"vectorString"`
 	} `json:"cvssData"`
 }
 
@@ -237,14 +238,13 @@ func (c *NvdClient) fetch(ctx context.Context, q url.Values) (*nvdResponse, erro
 
 // recentCriticalScoreThreshold 是近期快通道的 CVSS 分数门槛。
 //
-// 取 9.0：NVD 的 CRITICAL 档起点。低于它的不进快通道——每天新披露的 CVE
-// 上万条，不筛的话库和 hint 都会被中低危淹没，worker 也就不会真的去看。
-const recentCriticalScoreThreshold = 9.0
+// 取 7.0：覆盖 NVD 的 HIGH (7.0-8.9) 与 CRITICAL (9.0-10.0) 档，避免近期高危 RCE/auth-bypass 漏掉；
+// 低于 7.0 的中低危仍留给主同步慢通道。
+const recentCriticalScoreThreshold = 7.0
 
 // isRecentCritical 判断一条 CVE 是否够格进「近期快通道」。
 //
-// 判据：CVSS≥9.0，**或** CISA KEV 标记（已在野利用——分数可能不高但危害
-// 极大，KEV 优先于分数）。
+// 判据：CVSS≥7.0（HIGH/CRITICAL），**或** CISA KEV 标记（已在野利用——KEV 优先于分数）。
 //
 // score 为 nil（metrics 空或解析不出）时**不**因为 severity 字符串是
 // CRITICAL 就放行：severity 是 NVD 从分数映射来的，没有分数却写着
@@ -260,6 +260,7 @@ func isRecentCritical(score *float64, kev bool) bool {
 // RateLimited signals a 429 so the sync loop can back off without treating it
 // as a source failure.
 type RateLimited struct{ RetryAfter time.Duration }
+
 func (e *RateLimited) Error() string {
 	if e.RetryAfter > 0 {
 		return fmt.Sprintf("nvd rate limited, retry after %s", e.RetryAfter)

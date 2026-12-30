@@ -219,10 +219,10 @@ type VulnHit struct {
 	EPSS           *float64 `json:"epss,omitempty"`
 	EPSSPercentile *float64 `json:"epss_percentile,omitempty"`
 	// EPSSDate 是该评分对应的打分日（YYYY-MM-DD）；空=无评分。
-	EPSSDate string `json:"epss_date,omitempty"`
-	KEV      bool   `json:"kev"`
-	Published string   `json:"published,omitempty"`
-	Title     string   `json:"title"`
+	EPSSDate  string `json:"epss_date,omitempty"`
+	KEV       bool   `json:"kev"`
+	Published string `json:"published,omitempty"`
+	Title     string `json:"title"`
 	// 命中的 (vendor, product) 对，LLM 用它确认检索词与目标组件对得上。
 	Matched []string `json:"matched,omitempty"`
 	// version 非空且出现在某条 criteria 的版本字段里时置位——粗筛信号，
@@ -409,10 +409,10 @@ func (s *Store) criteriaContains(ctx context.Context, cveID, version string) boo
 
 // VulnDetail 是 get_vuln 的返回：完整描述、评分与原始 criteria/refs。
 type VulnDetail struct {
-	CVEID       string   `json:"cve_id"`
-	Severity    string   `json:"severity"`
-	Score       *float64 `json:"cvss_score,omitempty"`
-	Vector      string   `json:"cvss_vector,omitempty"`
+	CVEID    string   `json:"cve_id"`
+	Severity string   `json:"severity"`
+	Score    *float64 `json:"cvss_score,omitempty"`
+	Vector   string   `json:"cvss_vector,omitempty"`
 	// EPSS / EPSSPercentile / EPSSDate 是 FIRST 每日利用概率评分（0–1）、百分位
 	// 与打分日；nil/空 = 尚未被 EPSS 覆盖（与「评分 0」不同）。
 	EPSS           *float64 `json:"epss,omitempty"`
@@ -772,15 +772,80 @@ func evalStoredRanges(rows []storedRangeRow, version string) (in, comparable boo
 	return false, any
 }
 
+func productRangeAliases(raw string) []string {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	add(low)
+	norm := normalizeProductAlias(low)
+	add(norm)
+	add(strings.ReplaceAll(low, "-", "_"))
+	add(strings.ReplaceAll(low, "_", "-"))
+	add(strings.ReplaceAll(norm, "_", "-"))
+
+	switch norm {
+	case "http_server":
+		add("httpd")
+		add("apache")
+		add("apache_httpd")
+		add("apache-httpd")
+		add("apache_http_server")
+	case "internet_information_services":
+		add("iis")
+		add("microsoft-iis")
+		add("microsoft_iis")
+	case "nginx":
+		add("nginx_plus")
+	case "postgresql", "postgres":
+		add("postgresql")
+		add("postgres")
+	case "nodejs", "node.js", "node":
+		add("node.js")
+		add("nodejs")
+		add("node")
+	case "python", "cpython":
+		add("python")
+		add("cpython")
+	case "spring_boot", "springboot":
+		add("spring_boot")
+		add("spring-boot")
+		add("springboot")
+	case "spring_framework", "springframework":
+		add("spring_framework")
+		add("spring-framework")
+		add("springframework")
+	case "log4j_core", "log4j":
+		add("log4j")
+		add("log4j_core")
+		add("log4j-core")
+	}
+	return out
+}
+
 // VersionInRange reports whether version falls inside ANY stored range for
-// (cve, product). Evaluates every disjoint range stored in ranges_json when present.
+// (cve, product). Normalizes common product aliases and evaluates every disjoint
+// range stored in ranges_json when present.
 func (s *Store) VersionInRange(ctx context.Context, cveID, product, version string) (in, comparable bool) {
+	aliases := productRangeAliases(product)
+	if len(aliases) == 0 {
+		return false, false
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT version_start_incl, version_start_excl,
 		version_end_incl, version_end_excl, COALESCE(ranges_json::text, '') FROM vuln_cpe_products
-		WHERE cve_id=$1 AND product=$2
+		WHERE cve_id=$1 AND LOWER(product) = ANY($2::text[])
 		  AND (version_start_incl IS NOT NULL OR version_start_excl IS NOT NULL
 		    OR version_end_incl IS NOT NULL OR version_end_excl IS NOT NULL OR ranges_json IS NOT NULL)`,
-		strings.ToUpper(strings.TrimSpace(cveID)), strings.ToLower(strings.TrimSpace(product)))
+		strings.ToUpper(strings.TrimSpace(cveID)), marshalTextArray(aliases))
 	if err != nil {
 		return false, false
 	}

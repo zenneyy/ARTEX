@@ -615,11 +615,11 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			}
 			cpuThr := req.BenchmarkCPUThreshold
 			if cpuThr <= 0 {
-				cpuThr = 50.0
+				cpuThr = DefaultBenchmarkCPUPct
 			}
 			rssThr := req.BenchmarkRSSThreshold
 			if rssThr <= 0 {
-				rssThr = 50.0
+				rssThr = DefaultBenchmarkRSSPct
 			}
 			benchReceipt, berr := e.RunPatchBenchmark(ctx, BenchmarkRequest{
 				UnpatchedBinary: req.TargetBinary,

@@ -956,6 +956,12 @@ func probeHTTP2RequestSmuggling(ctx context.Context, client *http.Client, target
 }
 
 func sendRawHTTP11Probe(ctx context.Context, client *http.Client, u *url.URL, rawWire string, timeout time.Duration) (int, time.Duration, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = 3500 * time.Millisecond
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	conn, err := dialHTTP11DesyncConn(dialCtx, client, u)
@@ -963,18 +969,38 @@ func sendRawHTTP11Probe(ctx context.Context, client *http.Client, u *url.URL, ra
 		return 0, 0, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	stopWatch := context.AfterFunc(dialCtx, func() {
+		_ = conn.Close()
+	})
+	defer stopWatch()
+
+	deadline := time.Now().Add(timeout)
+	if d, ok := dialCtx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
 	t0 := time.Now()
 	if _, err := io.WriteString(conn, rawWire); err != nil {
 		return 0, time.Since(t0), err
 	}
+	reqMethod := http.MethodPost
+	if sp := strings.IndexByte(rawWire, ' '); sp > 0 && sp <= 16 {
+		cand := strings.ToUpper(strings.TrimSpace(rawWire[:sp]))
+		if cand != "" {
+			reqMethod = cand
+		}
+	}
 	br := bufio.NewReader(conn)
-	resp, rerr := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+	resp, rerr := http.ReadResponse(br, &http.Request{Method: reqMethod})
 	el := time.Since(t0)
 	if rerr != nil {
 		return 0, el, rerr
 	}
-	_ = resp.Body.Close()
+	// Do not block inside resp.Body.Close() draining an unbounded chunked or keep-alive
+	// response from a desync probe; defer conn.Close() terminates the single-use socket cleanly.
+	if resp.Body != nil && resp.ContentLength == 0 && len(resp.TransferEncoding) == 0 && resp.StatusCode != http.StatusSwitchingProtocols {
+		_ = resp.Body.Close()
+	}
 	return resp.StatusCode, el, nil
 }
 

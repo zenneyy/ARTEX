@@ -77,6 +77,8 @@ type Engine struct {
 	vulnMu       sync.RWMutex
 	vulnStore    *vulnintel.Store
 	templatesDir string
+	onEnrichedMu sync.RWMutex
+	onEnriched   func(EnrichedEvent)
 
 	jobs   chan job
 	cool   *cooldownCache
@@ -269,6 +271,41 @@ func (e *Engine) SetVulnIntel(st *vulnintel.Store, templatesDir string) {
 	e.vulnMu.Unlock()
 }
 
+// EnrichedEndpoint describes an HTTP endpoint discovered during passive/HTML/JS/OpenAPI enrichment.
+type EnrichedEndpoint struct {
+	URL    string `json:"url"`
+	Method string `json:"method"`
+}
+
+// EnrichedEvent carries discovered technologies and endpoints from a completed HTTP enrichment probe.
+type EnrichedEvent struct {
+	AssetID      int64              `json:"asset_id"`
+	URL          string             `json:"url"`
+	Host         string             `json:"host"`
+	Technologies []string           `json:"technologies,omitempty"`
+	Endpoints    []EnrichedEndpoint `json:"endpoints,omitempty"`
+}
+
+// SetOnEnriched registers a callback invoked after an HTTP probe discovers technologies or endpoints.
+func (e *Engine) SetOnEnriched(fn func(EnrichedEvent)) {
+	if e == nil {
+		return
+	}
+	e.onEnrichedMu.Lock()
+	e.onEnriched = fn
+	e.onEnrichedMu.Unlock()
+}
+
+func (e *Engine) hasOnEnriched() bool {
+	if e == nil {
+		return false
+	}
+	e.onEnrichedMu.RLock()
+	has := e.onEnriched != nil
+	e.onEnrichedMu.RUnlock()
+	return has
+}
+
 // SetVerifyTLS updates TLS certificate verification behavior for subsequent HTTP enrichment requests.
 func (e *Engine) SetVerifyTLS(verify bool) {
 	if e == nil {
@@ -456,7 +493,9 @@ func buildClientWithConfig(proxy func() string, verifyTLS bool, timeout time.Dur
 
 // ResolveDomain enqueues a DNS resolution for a domain asset (ungated). host is the
 // FQDN. No-op for an empty engine.
-func (e *Engine) ResolveDomain(id int64, host string) { e.enqueue(job{kind: jobDNS, id: id, arg: host}) }
+func (e *Engine) ResolveDomain(id int64, host string) {
+	e.enqueue(job{kind: jobDNS, id: id, arg: host})
+}
 
 // ResolveDomainWithGate enqueues DNS resolution bounded by an additional per-task scope/policy gate.
 func (e *Engine) ResolveDomainWithGate(id int64, host string, gate func(rawURL string) bool) {
@@ -464,7 +503,9 @@ func (e *Engine) ResolveDomainWithGate(id int64, host string, gate func(rawURL s
 }
 
 // ProbeSite enqueues an HTTP probe for a web-asset (site). rawURL is the site URL.
-func (e *Engine) ProbeSite(id int64, rawURL string) { e.enqueue(job{kind: jobHTTP, id: id, arg: rawURL}) }
+func (e *Engine) ProbeSite(id int64, rawURL string) {
+	e.enqueue(job{kind: jobHTTP, id: id, arg: rawURL})
+}
 
 // ProbeSiteWithGate enqueues an HTTP probe bounded by a per-task scope, ProgramProfile, and Stealth gate.
 func (e *Engine) ProbeSiteWithGate(id int64, rawURL string, gate func(rawURL string) bool) {
@@ -868,7 +909,26 @@ func (e *Engine) doHTTPWithGateErr(id int64, rawURL string, gate func(rawURL str
 			Extra:         extra,
 		})
 		recordErr(uerr)
-		recordErr(e.discoverArtifacts(reqCtx, rawURL, resp.Header.Get("Content-Type"), body, gate))
+	}
+	hasCallback := e.hasOnEnriched()
+	if e.as == nil && !hasCallback {
+		return firstErr
+	}
+	discoveredEPs, dErr := e.discoverArtifacts(reqCtx, rawURL, resp.Header.Get("Content-Type"), body, gate)
+	recordErr(dErr)
+	if len(techs) > 0 || len(discoveredEPs) > 0 {
+		e.onEnrichedMu.RLock()
+		cb := e.onEnriched
+		e.onEnrichedMu.RUnlock()
+		if cb != nil {
+			cb(EnrichedEvent{
+				AssetID:      id,
+				URL:          rawURL,
+				Host:         host,
+				Technologies: append([]string(nil), techs...),
+				Endpoints:    discoveredEPs,
+			})
+		}
 	}
 	return firstErr
 }
@@ -893,14 +953,24 @@ func applyOpsecHeaders(req *http.Request, host string) {
 	}
 }
 
-func (e *Engine) discoverArtifacts(ctx context.Context, baseRawURL, contentType string, body []byte, gate func(string) bool) error {
+func (e *Engine) discoverArtifacts(ctx context.Context, baseRawURL, contentType string, body []byte, gate func(string) bool) ([]EnrichedEndpoint, error) {
 	baseU, err := url.Parse(baseRawURL)
-	if err != nil || baseU.Scheme == "" || baseU.Host == "" || e.as == nil {
-		return nil
+	if err != nil || baseU.Scheme == "" || baseU.Host == "" {
+		return nil, nil
 	}
 	var firstErr error
+	var discoveredList []EnrichedEndpoint
+	recordedEP := map[string]bool{}
 	recordEndpoint := func(epURL, method string) {
 		if epURL == "" || method == "" {
+			return
+		}
+		k := method + " " + epURL
+		if !recordedEP[k] {
+			recordedEP[k] = true
+			discoveredList = append(discoveredList, EnrichedEndpoint{URL: epURL, Method: method})
+		}
+		if e.as == nil {
 			return
 		}
 		_, uerr := e.as.UpsertEndpoint(db.UpsertEndpointReq{
@@ -977,7 +1047,7 @@ func (e *Engine) discoverArtifacts(ctx context.Context, baseRawURL, contentType 
 	// On root/landing URLs, fetch robots.txt & sitemap.xml once per host cooldown.
 	if baseU.Path == "" || baseU.Path == "/" {
 		origin := baseU.Scheme + "://" + baseU.Host
-		if e.aux.acquire("robots:"+origin) {
+		if e.aux.acquire("robots:" + origin) {
 			if rb := e.fetchAux(ctx, origin+"/robots.txt", gate); len(rb) > 0 {
 				paths, sitemaps := parseRobotsTxt(rb)
 				for _, p := range paths {
@@ -995,7 +1065,7 @@ func (e *Engine) discoverArtifacts(ctx context.Context, baseRawURL, contentType 
 				}
 			}
 		}
-		if e.aux.acquire("sitemap:"+origin) {
+		if e.aux.acquire("sitemap:" + origin) {
 			if smBody := e.fetchAux(ctx, origin+"/sitemap.xml", gate); len(smBody) > 0 {
 				for _, loc := range parseSitemapXML(smBody) {
 					addEndpoint(loc, http.MethodGet)
@@ -1028,7 +1098,7 @@ func (e *Engine) discoverArtifacts(ctx context.Context, baseRawURL, contentType 
 			}
 		}
 	}
-	return firstErr
+	return discoveredList, firstErr
 }
 
 func (e *Engine) fetchAux(ctx context.Context, targetURL string, gate func(string) bool) []byte {

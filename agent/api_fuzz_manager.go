@@ -105,22 +105,34 @@ type APIFuzzSummary struct {
 	StagnationEvents []APIFuzzStagnation `json:"stagnation_events,omitempty"`
 }
 
+// APIFuzzBrainState captures the Python APIFuzzBrainEngine deduplication and dependency state for checkpoints.
+type APIFuzzBrainState struct {
+	SeenShapes        [][]any                     `json:"seen_shapes,omitempty"`
+	LiveVars          map[string][]map[string]any `json:"live_vars,omitempty"`
+	SolvedValidations []string                    `json:"solved_validations,omitempty"`
+	TotalEmitted      int                         `json:"total_emitted,omitempty"`
+	TotalResults      int                         `json:"total_results,omitempty"`
+}
+
 // APIFuzzStartRequest configures an asynchronous API FuzzBrain campaign.
 type APIFuzzStartRequest struct {
-	SessionID        string
-	TaskID           int64
-	RunDir           string
-	HarnessPath      string
-	BaseURL          string
-	MaxRequests      int
-	MaxTimeSec       int
-	PlateauSec       int
-	Workers          int
-	RPSLimit         float64
-	DryRun           bool
-	RouteThroughBurp *bool
-	AllowDestructive bool
-	DisableRace      bool
+	SessionID         string
+	TaskID            int64
+	RunDir            string
+	HarnessPath       string
+	BaseURL           string
+	MaxRequests       int
+	MaxTimeSec        int
+	PlateauSec        int
+	Workers           int
+	RPSLimit          float64
+	DryRun            bool
+	RouteThroughBurp  *bool
+	AllowDestructive  bool
+	DisableRace       bool
+	InitialState      *APIFuzzBrainState
+	RestoredAnomalies []APIFuzzAnomaly
+	ConsumedRequests  int64
 }
 
 // APIFuzzAuthFunc enforces ScopeEngine/BountyScopePolicy, SSRF DNS/IP rules, dry-run, and program RPS on every probe.
@@ -205,6 +217,9 @@ type managedAPIFuzzSession struct {
 	authFailsByRole     map[string]int
 	lastAuthRefreshUnix map[string]int64
 	consecWAFBlocks     atomic.Int64
+	brainState          *APIFuzzBrainState
+	snapshotWaiters     []chan APIFuzzBrainState
+	restoreStateFile    string
 
 	queueMu            sync.Mutex
 	probeQueue         []apiBrainProbe
@@ -506,6 +521,25 @@ func (m *APIFuzzManager) StartSession(
 	}
 
 	workDir := filepath.Dir(req.HarnessPath)
+	var restoreStateFile string
+	if req.InitialState != nil {
+		if sb, mErr := json.Marshal(req.InitialState); mErr == nil {
+			safeSID := strings.Map(func(r rune) rune {
+				if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+					return r
+				}
+				return '_'
+			}, req.SessionID)
+			if safeSID == "" {
+				safeSID = "session"
+			}
+			candState := filepath.Join(workDir, fmt.Sprintf(".apifuzz_state_%s_%s.json", safeSID, randomHex(3)))
+			if wErr := os.WriteFile(candState, sb, 0o600); wErr == nil {
+				restoreStateFile = candState
+				cmdArgs = append(cmdArgs, "--state-file", restoreStateFile)
+			}
+		}
+	}
 	streamEnv := EffectiveCapabilityEnv(req.TaskID)
 	streamEnv = append(streamEnv, ExportProgramProfileEnv(GetTaskProgramProfile(req.TaskID), req.DryRun)...)
 	stream, err := sandbox.ActiveRunner().StartStream(daemonCtx, sandbox.ExecRequest{
@@ -515,6 +549,9 @@ func (m *APIFuzzManager) StartSession(
 		Env:        streamEnv,
 	})
 	if err != nil {
+		if restoreStateFile != "" {
+			_ = os.Remove(restoreStateFile)
+		}
 		m.mu.Unlock()
 		cancel()
 		return nil, fmt.Errorf("start api_fuzz_brain stream: %w", err)
@@ -578,6 +615,25 @@ func (m *APIFuzzManager) StartSession(
 		lastAuthRefreshUnix: make(map[string]int64),
 		probeWake:           make(chan struct{}, 1),
 		done:                make(chan struct{}),
+		restoreStateFile:    restoreStateFile,
+	}
+	if req.InitialState != nil {
+		sess.brainState = cloneAPIFuzzBrainState(req.InitialState)
+	}
+	if req.ConsumedRequests > 0 {
+		sess.telemetry.TotalRequests = req.ConsumedRequests
+	}
+	if len(req.RestoredAnomalies) > 0 {
+		for _, a := range req.RestoredAnomalies {
+			if a.DedupKey != "" {
+				if _, dup := sess.anomalyByDedup[a.DedupKey]; dup {
+					continue
+				}
+				sess.anomalyByDedup[a.DedupKey] = len(sess.anomalies)
+			}
+			sess.anomalies = append(sess.anomalies, a)
+		}
+		sess.telemetry.AnomaliesFound = len(sess.anomalies)
 	}
 	m.sessions[req.SessionID] = sess
 	m.mu.Unlock()
@@ -595,6 +651,9 @@ func (m *APIFuzzManager) superviseSession(ctx context.Context, sess *managedAPIF
 		sess.closed.Store(true)
 		close(sess.done)
 		_ = sess.stream.Close()
+		if sess.restoreStateFile != "" {
+			_ = os.Remove(sess.restoreStateFile)
+		}
 		sess.mu.Lock()
 		sess.telemetry.IsRunning = false
 		if sess.telemetry.Status == "running" {
@@ -731,6 +790,25 @@ func (m *APIFuzzManager) superviseSession(ctx context.Context, sess *managedAPIF
 								cb("crs_api_stagnation", sess.sessionID, fmt.Sprintf("session=%s stagnation_sec=%.1f unique_shapes=%d endpoints_tested=%d", sess.sessionID, stag.StagnationSeconds, shapes, epTested))
 							}
 						}
+					case "STATE_SNAPSHOT":
+						if rawState, ok := evt["state"]; ok && rawState != nil {
+							if sb, mErr := json.Marshal(rawState); mErr == nil {
+								var st APIFuzzBrainState
+								if json.Unmarshal(sb, &st) == nil {
+									sess.mu.Lock()
+									sess.brainState = &st
+									waiters := sess.snapshotWaiters
+									sess.snapshotWaiters = nil
+									sess.mu.Unlock()
+									for _, ch := range waiters {
+										select {
+										case ch <- *cloneAPIFuzzBrainState(&st):
+										default:
+										}
+									}
+								}
+							}
+						}
 					case "TELEMETRY", "BRAIN_DONE":
 						sess.mu.Lock()
 						if v, ok := evt["unique_shapes"].(float64); ok {
@@ -745,6 +823,14 @@ func (m *APIFuzzManager) superviseSession(ctx context.Context, sess *managedAPIF
 						sess.telemetry.RuntimeSeconds = time.Since(sess.started).Seconds()
 						if evType == "BRAIN_DONE" {
 							sess.telemetry.Status = "completed"
+							if rawState, ok := evt["state"]; ok && rawState != nil {
+								if sb, mErr := json.Marshal(rawState); mErr == nil {
+									var st APIFuzzBrainState
+									if json.Unmarshal(sb, &st) == nil {
+										sess.brainState = &st
+									}
+								}
+							}
 						}
 						sess.mu.Unlock()
 						if evType == "BRAIN_DONE" {
@@ -2059,6 +2145,144 @@ func (m *APIFuzzManager) ListSessions() []APIFuzzTelemetry {
 		}
 	}
 	return out
+}
+
+func cloneAPIFuzzBrainState(st *APIFuzzBrainState) *APIFuzzBrainState {
+	if st == nil {
+		return nil
+	}
+	cp := &APIFuzzBrainState{
+		TotalEmitted:      st.TotalEmitted,
+		TotalResults:      st.TotalResults,
+		SolvedValidations: append([]string(nil), st.SolvedValidations...),
+	}
+	if len(st.SeenShapes) > 0 {
+		cp.SeenShapes = make([][]any, len(st.SeenShapes))
+		for i, item := range st.SeenShapes {
+			cp.SeenShapes[i] = append([]any(nil), item...)
+		}
+	}
+	if len(st.LiveVars) > 0 {
+		cp.LiveVars = make(map[string][]map[string]any, len(st.LiveVars))
+		for k, vals := range st.LiveVars {
+			list := make([]map[string]any, len(vals))
+			for i, v := range vals {
+				mCopy := make(map[string]any, len(v))
+				for mk, mv := range v {
+					mCopy[mk] = mv
+				}
+				list[i] = mCopy
+			}
+			cp.LiveVars[k] = list
+		}
+	}
+	return cp
+}
+
+// RefreshSnapshots requests a bounded state snapshot from any active API FuzzBrain subprocesses.
+func (m *APIFuzzManager) RefreshSnapshots(timeout time.Duration) {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	var active []*managedAPIFuzzSession
+	for _, s := range m.sessions {
+		if s.isRunning() && s.stream != nil {
+			active = append(active, s)
+		}
+	}
+	m.mu.RUnlock()
+	if len(active) == 0 {
+		return
+	}
+	if timeout <= 0 {
+		timeout = 250 * time.Millisecond
+	}
+	for _, sess := range active {
+		ch := make(chan APIFuzzBrainState, 1)
+		sess.mu.Lock()
+		sess.snapshotWaiters = append(sess.snapshotWaiters, ch)
+		sess.mu.Unlock()
+		sess.writeMu.Lock()
+		wErr := sess.stream.StdinWrite([]byte("{\"event\":\"SNAPSHOT\"}\n"))
+		sess.writeMu.Unlock()
+		if wErr != nil {
+			continue
+		}
+		t := time.NewTimer(timeout)
+		select {
+		case <-ch:
+		case <-sess.done:
+		case <-t.C:
+		}
+		t.Stop()
+	}
+}
+
+// CachedSessionSnapshot returns the latest cached brain state, anomalies, and consumed requests for sessionID.
+func (m *APIFuzzManager) CachedSessionSnapshot(sessionID string) (*APIFuzzBrainState, []APIFuzzAnomaly, int64, bool) {
+	if m == nil || sessionID == "" {
+		return nil, nil, 0, false
+	}
+	sess, ok := m.lookupSession(sessionID)
+	if !ok || sess == nil {
+		return nil, nil, 0, false
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	anoms := make([]APIFuzzAnomaly, len(sess.anomalies))
+	copy(anoms, sess.anomalies)
+	return cloneAPIFuzzBrainState(sess.brainState), anoms, sess.telemetry.TotalRequests, true
+}
+
+// RestoreArchivedSession restores an archived API fuzzing session's anomalies, request count, and brain state
+// when resuming from checkpoint without restarting an active daemon (e.g. exhausted budget or offline restore).
+func (m *APIFuzzManager) RestoreArchivedSession(req APIFuzzStartRequest, state *APIFuzzBrainState, anomalies []APIFuzzAnomaly, consumedRequests int64) {
+	if m == nil || strings.TrimSpace(req.SessionID) == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, active := m.sessions[req.SessionID]; active {
+		return
+	}
+	if _, stopped := m.stopped[req.SessionID]; stopped {
+		return
+	}
+	doneCh := make(chan struct{})
+	close(doneCh)
+	sess := &managedAPIFuzzSession{
+		sessionID:        req.SessionID,
+		taskID:           req.TaskID,
+		runDir:           req.RunDir,
+		baseURL:          req.BaseURL,
+		harnessPath:      req.HarnessPath,
+		dryRun:           req.DryRun,
+		allowDestructive: req.AllowDestructive,
+		allowRace:        !req.DisableRace,
+		done:             doneCh,
+		anomalyByDedup:   make(map[string]int),
+		brainState:       cloneAPIFuzzBrainState(state),
+		telemetry: APIFuzzTelemetry{
+			SessionID:      req.SessionID,
+			IsRunning:      false,
+			BaseURL:        req.BaseURL,
+			TotalRequests:  consumedRequests,
+			AnomaliesFound: len(anomalies),
+			Status:         "restored_archived",
+		},
+	}
+	for _, a := range anomalies {
+		if a.DedupKey != "" {
+			if _, dup := sess.anomalyByDedup[a.DedupKey]; dup {
+				continue
+			}
+			sess.anomalyByDedup[a.DedupKey] = len(sess.anomalies)
+		}
+		sess.anomalies = append(sess.anomalies, a)
+	}
+	sess.telemetry.AnomaliesFound = len(sess.anomalies)
+	m.stopped[req.SessionID] = sess
 }
 
 func extractResponseResourceVars(body string) map[string]string {

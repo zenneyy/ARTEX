@@ -36,8 +36,9 @@ func TestRecentCriticalSelection(t *testing.T) {
 	}{
 		{"CRITICAL 9.8 进", f64(9.8), false, true},
 		{"CRITICAL 9.0 进（边界）", f64(9.0), false, true},
-		{"HIGH 9.5 进（分数够）", f64(9.5), false, true},
-		{"HIGH 8.9 不进", f64(8.9), false, false},
+		{"HIGH 8.9 进", f64(8.9), false, true},
+		{"HIGH 7.0 进（边界）", f64(7.0), false, true},
+		{"MEDIUM 6.9 不进", f64(6.9), false, false},
 		{"MEDIUM 5.0 不进", f64(5.0), false, false},
 		{"KEV 进（分数不高）", f64(7.5), true, true},
 		{"KEV 进（无分数）", nil, true, true},
@@ -73,7 +74,7 @@ func TestVersionRangeUndeterminedDetection(t *testing.T) {
 
 	// 有明确版本区间的（真实 NVD 形态）。
 	withRange := CVE{
-		ID: "CVE-2021-41773",
+		ID:       "CVE-2021-41773",
 		Criteria: []string{"cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*"},
 		Ranges: []CPERange{{
 			Criteria:       "cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*",

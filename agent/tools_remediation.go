@@ -122,6 +122,10 @@ func (t *ToolSet) remediationVerifyDualCriteria() actool.CoreTool {
 					"type":        "string",
 					"description": "Vulnerability class of the defect.",
 				},
+				"crash_trace": map[string]any{
+					"type":        "string",
+					"description": "Optional AddressSanitizer or debugger crash trace for fault-line localization.",
+				},
 				"fault_line": map[string]any{
 					"type":        "integer",
 					"description": "Line number where defect manifests.",
@@ -138,6 +142,30 @@ func (t *ToolSet) remediationVerifyDualCriteria() actool.CoreTool {
 					"type":        "boolean",
 					"description": "Whether to permanently apply the verified patch to host source upon success.",
 				},
+				"enable_diff_fuzz": map[string]any{
+					"type":        "boolean",
+					"description": "Enable differential fuzzing counterexample loop (unpatched vs patched) after PoV neutralization.",
+				},
+				"corpus_dir": map[string]any{
+					"type":        "string",
+					"description": "Optional benign corpus directory used by differential fuzzing.",
+				},
+				"pov_seed": map[string]any{
+					"type":        "string",
+					"description": "Optional PoV seed file path mutated by differential fuzzing.",
+				},
+				"diff_mode": map[string]any{
+					"type":        "string",
+					"description": "Differential fuzzing execution mode: stdin (default) | cli_arg | file.",
+				},
+				"diff_cli_args_template": map[string]any{
+					"type":        "string",
+					"description": "Optional CLI argument template using {input} or {file} for differential fuzzing.",
+				},
+				"diff_max_inputs": map[string]any{
+					"type":        "integer",
+					"description": "Maximum mutated inputs for differential fuzzing.",
+				},
 				"enable_benchmark_gate": map[string]any{
 					"type":        "boolean",
 					"description": "Explicitly enforce Criterion 3 micro-benchmark CPU/RSS overhead gate (auto-enabled whenever compiled executables are rebuilt).",
@@ -149,6 +177,18 @@ func (t *ToolSet) remediationVerifyDualCriteria() actool.CoreTool {
 				"benchmark_args": map[string]any{
 					"type":        "string",
 					"description": "Optional benign CLI arguments passed during Criterion 3 benchmark verification.",
+				},
+				"benchmark_iterations": map[string]any{
+					"type":        "integer",
+					"description": "Number of Criterion 3 micro-benchmark iterations (default 10).",
+				},
+				"benchmark_cpu_threshold_pct": map[string]any{
+					"type":        "number",
+					"description": "Maximum allowed CPU time overhead percentage for Criterion 3 benchmark gate (default 5.0%).",
+				},
+				"benchmark_rss_threshold_pct": map[string]any{
+					"type":        "number",
+					"description": "Maximum allowed peak RSS memory overhead percentage for Criterion 3 benchmark gate (default 10.0%).",
 				},
 				"out_dir": map[string]any{
 					"type":        "string",
@@ -173,6 +213,21 @@ func (t *ToolSet) remediationVerifyDualCriteria() actool.CoreTool {
 			}
 			if in.PoVScript, pErr = t.resolveConfinedBinToolPath(ctx, in.PoVScript, "", false); pErr != nil {
 				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.CorpusDir != "" {
+				if in.CorpusDir, pErr = t.resolveConfinedBinToolPath(ctx, in.CorpusDir, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.PoVSeed != "" {
+				if in.PoVSeed, pErr = t.resolveConfinedBinToolPath(ctx, in.PoVSeed, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.BenchmarkInputFile != "" {
+				if in.BenchmarkInputFile, pErr = t.resolveConfinedBinToolPath(ctx, in.BenchmarkInputFile, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
 			}
 			if in.OutDir != "" {
 				if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {

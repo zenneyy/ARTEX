@@ -144,15 +144,18 @@ func (d *DB) SimilarHTTPEndpoints(taskID int64, rootDomain string, simhash int64
 		return nil, nil
 	}
 	limit = resolveQueryLimit(limit, 5, 0)
-	rows, err := d.Query(`
-SELECT id, url, COALESCE(page_title,''), COALESCE(array_to_json(technologies)::text,'[]')
-FROM assets
-WHERE root_domain = $1 AND type IN ('service', 'endpoint') AND simhash <> 0 AND id <> $2
-  AND $3 = ANY(task_ids)
-  AND bit_count((simhash # $4)::bit(64)) <= 6
-ORDER BY bit_count((simhash # $4)::bit(64)) ASC, id ASC
+	rows, err := d.Query(`WITH `+contextCoverageCTE+`
+SELECT a.id, a.url, COALESCE(a.page_title,''), COALESCE(array_to_json(a.technologies)::text,'[]')
+FROM assets a
+WHERE a.root_domain = $2 AND a.type IN ('service', 'endpoint') AND a.simhash <> 0 AND a.id <> $3
+  AND (
+    EXISTS (SELECT 1 FROM context_tasks ct WHERE ct.task_id = ANY(a.task_ids))
+    OR a.id IN (SELECT id FROM target)
+  )
+  AND bit_count((a.simhash # $4)::bit(64)) <= 6
+ORDER BY bit_count((a.simhash # $4)::bit(64)) ASC, a.id ASC
 LIMIT $5`,
-		rootDomain, excludeID, taskID, simhash, limit)
+		taskID, rootDomain, excludeID, simhash, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -183,13 +186,17 @@ func (d *DB) SimilarTechEndpoints(taskID int64, techs []string, excludeID int64,
 	if limit <= 0 {
 		limit = 2
 	}
-	rows, err := d.Query(`
-SELECT id, COALESCE(url,''), COALESCE(page_title,''), COALESCE(array_to_json(technologies)::text,'[]')
-FROM assets
-WHERE $1 = ANY(task_ids) AND id <> $2
-  AND type IN ('endpoint','service','app')
-  AND technologies && $3::text[]
-ORDER BY (COALESCE(url,'') <> '') DESC, id DESC
+	rows, err := d.Query(`WITH `+contextCoverageCTE+`
+SELECT a.id, COALESCE(a.url,''), COALESCE(a.page_title,''), COALESCE(array_to_json(a.technologies)::text,'[]')
+FROM assets a
+WHERE a.id <> $2
+  AND a.type IN ('endpoint','service','app')
+  AND a.technologies && $3::text[]
+  AND (
+    EXISTS (SELECT 1 FROM context_tasks ct WHERE ct.task_id = ANY(a.task_ids))
+    OR a.id IN (SELECT id FROM target)
+  )
+ORDER BY (COALESCE(a.url,'') <> '') DESC, a.id DESC
 LIMIT $4`, taskID, excludeID, techs, limit)
 	if err != nil {
 		return nil, err

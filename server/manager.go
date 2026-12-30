@@ -869,6 +869,10 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	agent.SetVulnIntelStore(m.vulnintel)
 	agent.SetNucleiTemplatesDir(m.nucleiDir)
 	agent.SetPATTRepoDir(m.pattDir)
+	if m.enrich != nil {
+		m.enrich.SetVulnIntel(m.vulnintel, m.nucleiDir)
+		m.enrich.SetOnEnriched(m.handleEnrichedEvent)
+	}
 	if !vulnSyncDisabled && (strings.TrimSpace(os.Getenv("ARTEX_PATT_AUTO_SYNC")) == "1" || pg.GetBool("patt_auto_sync", false)) {
 		go m.runPATTAutoSync()
 	}
@@ -914,6 +918,112 @@ func (m *Manager) OAST() *port_oast.OAST {
 		return nil
 	}
 	return m.oast
+}
+
+// handleEnrichedEvent forwards HTTP enrichment technologies and discovered endpoints
+// to active scoped tasks' CRSRuntime and PatchWatchStore SBOM without violating task isolation.
+func (m *Manager) handleEnrichedEvent(ev enrich.EnrichedEvent) {
+	if m == nil || (len(ev.Technologies) == 0 && len(ev.Endpoints) == 0) {
+		return
+	}
+	baseCtx := m.lifeCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+	defer cancel()
+
+	m.mu.RLock()
+	activeTasks := make([]*Task, 0, len(m.tasks))
+	for _, t := range m.tasks {
+		if t != nil {
+			activeTasks = append(activeTasks, t)
+		}
+	}
+	m.mu.RUnlock()
+	if len(activeTasks) == 0 {
+		return
+	}
+
+	var pw *pgdb.PatchWatchStore
+	if m.pg != nil {
+		pw = pgdb.NewPatchWatchStore(m.pg)
+	}
+
+	for _, t := range activeTasks {
+		life := t.lifecycleSnapshot()
+		if life.Paused || isTerminalStatus(life.Status) {
+			continue
+		}
+		taskID, err := strconv.ParseInt(t.ID, 10, 64)
+		if err != nil || taskID <= 0 {
+			continue
+		}
+		if t.Guard != nil && t.Guard.ScopeEngine() != nil {
+			if err := t.Guard.ScopeEngine().CheckTarget(ctx, ev.URL); err != nil {
+				continue
+			}
+			// If this task has AllowUnlistedHosts (no explicit scope rows), only attribute when its CRSRuntime is already live and this is the sole active task or host matches.
+			if t.Guard.ScopeEngine().GetPolicy().AllowUnlistedHosts && len(activeTasks) > 1 && agent.PeekTaskCRSRuntime(taskID) == nil {
+				continue
+			}
+		} else if len(activeTasks) > 1 && agent.PeekTaskCRSRuntime(taskID) == nil {
+			continue
+		}
+
+		if rt := agent.PeekTaskCRSRuntime(taskID); rt != nil {
+			for _, tech := range ev.Technologies {
+				_, prod, ver := vulnintel.ParseTechBanner(tech)
+				if prod == "" {
+					prod = strings.TrimSpace(tech)
+				}
+				if prod != "" {
+					rt.RecordTechFingerprint(agent.CRSTechFingerprint{
+						Target:  ev.URL,
+						Tech:    prod,
+						Version: ver,
+					})
+				}
+			}
+			for _, ep := range ev.Endpoints {
+				if ep.URL == "" {
+					continue
+				}
+				rt.QueueEndpoint(agent.CRSSeedEndpoint{
+					Method: ep.Method,
+					URL:    ep.URL,
+					Source: "enrich",
+				})
+			}
+		}
+
+		if pw != nil {
+			for _, tech := range ev.Technologies {
+				vendor, prod, ver := vulnintel.ParseTechBanner(tech)
+				if prod == "" {
+					prod = strings.TrimSpace(tech)
+				}
+				if prod == "" {
+					continue
+				}
+				_ = pw.UpsertTechSBOM(ctx, pgdb.AssetTechSBOM{
+					TaskID:      taskID,
+					AssetID:     ev.AssetID,
+					Domain:      ev.Host,
+					Ecosystem:   "web",
+					Vendor:      vendor,
+					Product:     prod,
+					Version:     ver,
+					SourceProbe: "enrich",
+					PatchStatus: "unknown",
+					Evidence: map[string]any{
+						"url":    ev.URL,
+						"banner": tech,
+					},
+				})
+			}
+		}
+	}
 }
 
 // TrafficEnabled reports whether traffic capture is on (default off). When off,

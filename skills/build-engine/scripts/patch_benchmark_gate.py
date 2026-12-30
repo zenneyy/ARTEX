@@ -50,16 +50,17 @@ def measure_execution(
     args_list: List[str],
     input_bytes: bytes,
     timeout_sec: float = 10.0,
-) -> Tuple[float, int, int]:
+) -> Tuple[float, int, int, bool]:
     """
-    Executes binary once and returns (duration_ms, peak_rss_kb, exit_code).
+    Executes binary once and returns (duration_ms, peak_rss_kb, exit_code, rss_measured).
     Uses Linux /usr/bin/time -f %M when available, or resource.getrusage child maxrss fallback.
     """
     if not os.path.isfile(binary_path):
-        return 0.0, 0, -997
+        return 0.0, 0, -997, False
     eff_timeout = _scaled_timeout(timeout_sec)
     start_ns = time.perf_counter_ns()
     rss_kb = 0
+    rss_measured = False
     try:
         cmd = [binary_path] + args_list
         time_bin = "/usr/bin/time"
@@ -80,6 +81,7 @@ def measure_execution(
                         val = lines[-1].strip() if lines else ""
                         if val.isdigit():
                             rss_kb = int(val)
+                            rss_measured = True
                 except Exception:
                     pass
             finally:
@@ -96,14 +98,16 @@ def measure_execution(
             try:
                 import resource
                 rss_kb = int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+                rss_measured = True
             except Exception:
                 rss_kb = 0
+                rss_measured = False
         duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
-        return duration_ms, rss_kb, proc.returncode
+        return duration_ms, rss_kb, proc.returncode, rss_measured
     except subprocess.TimeoutExpired:
-        return round(eff_timeout * 1000.0, 3), rss_kb, -999
+        return round(eff_timeout * 1000.0, 3), rss_kb, -999, rss_measured
     except Exception:
-        return 0.0, 0, -998
+        return 0.0, 0, -998, False
 
 
 def benchmark_pair_interleaved(
@@ -113,7 +117,7 @@ def benchmark_pair_interleaved(
     input_bytes: bytes,
     iterations: int,
     timeout_sec: float = 10.0,
-) -> Tuple[List[float], List[int], List[int], List[float], List[int], List[int]]:
+) -> Tuple[List[float], List[int], List[int], List[float], List[int], List[int], bool]:
     """Run interleaved warmup + pairs (unpatched, patched) to cancel transient host load bias."""
     measure_execution(unpatched, args_list, input_bytes, timeout_sec=timeout_sec)
     measure_execution(patched, args_list, input_bytes, timeout_sec=timeout_sec)
@@ -124,20 +128,23 @@ def benchmark_pair_interleaved(
     p_times: List[float] = []
     p_rss: List[int] = []
     p_codes: List[int] = []
+    rss_measured_all = True
     for i in range(max(1, iterations)):
         if i % 2 == 0:
-            du, ru, cu = measure_execution(unpatched, args_list, input_bytes, timeout_sec=timeout_sec)
-            dp, rp, cp = measure_execution(patched, args_list, input_bytes, timeout_sec=timeout_sec)
+            du, ru, cu, rmu = measure_execution(unpatched, args_list, input_bytes, timeout_sec=timeout_sec)
+            dp, rp, cp, rmp = measure_execution(patched, args_list, input_bytes, timeout_sec=timeout_sec)
         else:
-            dp, rp, cp = measure_execution(patched, args_list, input_bytes, timeout_sec=timeout_sec)
-            du, ru, cu = measure_execution(unpatched, args_list, input_bytes, timeout_sec=timeout_sec)
+            dp, rp, cp, rmp = measure_execution(patched, args_list, input_bytes, timeout_sec=timeout_sec)
+            du, ru, cu, rmu = measure_execution(unpatched, args_list, input_bytes, timeout_sec=timeout_sec)
+        if not rmu or not rmp:
+            rss_measured_all = False
         u_times.append(du)
         u_rss.append(ru)
         u_codes.append(cu)
         p_times.append(dp)
         p_rss.append(rp)
         p_codes.append(cp)
-    return u_times, u_rss, u_codes, p_times, p_rss, p_codes
+    return u_times, u_rss, u_codes, p_times, p_rss, p_codes, rss_measured_all
 
 
 def run_benchmark_gate(
@@ -163,6 +170,7 @@ def run_benchmark_gate(
                 "unpatched_rss_kb": 0,
                 "patched_rss_kb": 0,
                 "rss_delta_pct": 0.0,
+                "rss_measured": False,
                 "threshold_cpu_pct": cpu_threshold_pct,
                 "threshold_rss_pct": rss_threshold_pct,
                 "iterations": 0,
@@ -173,7 +181,7 @@ def run_benchmark_gate(
         with open(input_file, "rb") as f:
             input_bytes = f.read()
 
-    u_times, u_rss_list, u_codes, p_times, p_rss_list, p_codes = benchmark_pair_interleaved(
+    u_times, u_rss_list, u_codes, p_times, p_rss_list, p_codes, rss_measured = benchmark_pair_interleaved(
         unpatched, patched, args_list, input_bytes, iterations, timeout_sec=timeout_sec
     )
 
@@ -202,6 +210,7 @@ def run_benchmark_gate(
             "unpatched_rss_kb": u_rss,
             "patched_rss_kb": p_rss,
             "rss_delta_pct": rss_delta_pct,
+            "rss_measured": rss_measured,
             "threshold_cpu_pct": cpu_threshold_pct,
             "threshold_rss_pct": rss_threshold_pct,
             "unpatched_exit_codes": u_codes,
@@ -213,9 +222,11 @@ def run_benchmark_gate(
     if cpu_exceeded:
         # Confirm with a second interleaved sample batch so transient host jitter cannot reject valid patches.
         confirm_iters = max(3, min(10, iterations))
-        u_t2, u_r2, u_c2, p_t2, p_r2, p_c2 = benchmark_pair_interleaved(
+        u_t2, u_r2, u_c2, p_t2, p_r2, p_c2, rm2 = benchmark_pair_interleaved(
             unpatched, patched, args_list, input_bytes, confirm_iters, timeout_sec=timeout_sec
         )
+        if not rm2:
+            rss_measured = False
         u_times.extend(u_t2)
         u_rss_list.extend(u_r2)
         u_codes.extend(u_c2)
@@ -237,6 +248,7 @@ def run_benchmark_gate(
                 "unpatched_rss_kb": u_rss,
                 "patched_rss_kb": p_rss,
                 "rss_delta_pct": rss_delta_pct,
+                "rss_measured": rss_measured,
                 "threshold_cpu_pct": cpu_threshold_pct,
                 "threshold_rss_pct": rss_threshold_pct,
                 "unpatched_exit_codes": u_codes,
@@ -253,7 +265,7 @@ def run_benchmark_gate(
     if cpu_exceeded:
         passed = False
         evaluation = f"REJECTED_HIGH_CPU_OVERHEAD: {time_delta_pct}% exceeds {cpu_threshold_pct}% ceiling"
-    elif rss_delta_pct > rss_threshold_pct:
+    elif rss_measured and rss_delta_pct > rss_threshold_pct:
         passed = False
         evaluation = f"REJECTED_HIGH_MEMORY_OVERHEAD: {rss_delta_pct}% exceeds {rss_threshold_pct}% ceiling"
 
@@ -267,6 +279,7 @@ def run_benchmark_gate(
         "unpatched_rss_kb": u_rss,
         "patched_rss_kb": p_rss,
         "rss_delta_pct": rss_delta_pct,
+        "rss_measured": rss_measured,
         "threshold_cpu_pct": cpu_threshold_pct,
         "threshold_rss_pct": rss_threshold_pct,
         "unpatched_exit_codes": u_codes,

@@ -1468,7 +1468,9 @@ func (t *ToolSet) jsAudit() actool.CoreTool {
 				for _, u := range urls {
 					rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: u, Source: "js_audit"})
 				}
-				ingestJSAuditArtifactsToCRS(t, out)
+				// Do not ingest report.json pre-Bash before js_audit.py writes disk outputs;
+				// track out_dir so post-Bash HarvestReconArtifacts ingests dom_xss_candidates and sign_candidates.
+				rt.TrackJSAuditOutDir(out)
 			}
 			quoted := make([]string, len(urls))
 			for i, u := range urls {

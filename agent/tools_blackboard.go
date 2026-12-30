@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -212,41 +213,94 @@ func injectBreakthroughSeeds(taskID int64, strategy string, customHints []string
 	return injected
 }
 
+func isNativeBinaryLang(lang string) bool {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "c", "cpp", "c++", "cc", "cxx", "h", "hpp", "hh", "hxx", "rust", "rs", "go", "golang", "zig", "asm", "s", "native", "c/c++":
+		return true
+	default:
+		return false
+	}
+}
+
+func inferNativeLangFromFiles(files ...string) string {
+	for _, f := range files {
+		ext := strings.ToLower(filepath.Ext(strings.TrimSpace(f)))
+		switch ext {
+		case ".c", ".h":
+			return "c"
+		case ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx":
+			return "cpp"
+		case ".rs":
+			return "rust"
+		case ".go":
+			return "go"
+		}
+	}
+	return ""
+}
+
+func detectBinaryTargetKind(binPath string) string {
+	low := strings.ToLower(strings.TrimSpace(binPath))
+	switch {
+	case strings.HasSuffix(low, ".exe"), strings.HasSuffix(low, ".dll"):
+		return "pe"
+	case strings.HasSuffix(low, ".so"):
+		return "jni_so"
+	default:
+		return "elf"
+	}
+}
+
 // classifyStaticSink returns the seed plane ("binary" or "http") and canonical sink class + HTTP template payload.
-func classifyStaticSink(raw string) (plane string, sinkClass string, httpTemplate string) {
+// When an optional native language (c/cpp/rust/go) is passed, sinks stay on the "binary" plane.
+func classifyStaticSink(raw string, lang ...string) (plane string, sinkClass string, httpTemplate string) {
 	low := strings.ToLower(strings.TrimSpace(raw))
 	switch {
 	case strings.Contains(low, "system(") || strings.Contains(low, "popen") || strings.Contains(low, "exec.command") || strings.Contains(low, "runtime.getruntime") || strings.Contains(low, "processbuilder") || strings.Contains(low, "child_process") || strings.Contains(low, "subprocess") || strings.Contains(low, "shell_exec") || strings.Contains(low, "passthru") || strings.Contains(low, "command::new") || strings.Contains(low, "os.system") || strings.Contains(low, "exec(") || strings.Contains(low, "cmdi"):
-		return "http", "CMDI", ";echo __ARTEX_CMD__;id"
+		plane, sinkClass, httpTemplate = "http", "CMDI", ";echo __ARTEX_CMD__;id"
 	case strings.Contains(low, "ssti") || strings.Contains(low, "render_template") || strings.Contains(low, "jinja") || strings.Contains(low, "twig") || strings.Contains(low, "freemarker") || strings.Contains(low, "eval(") || strings.Contains(low, "template"):
-		return "http", "SSTI", "{{1337*7331}}"
+		plane, sinkClass, httpTemplate = "http", "SSTI", "{{1337*7331}}"
 	case strings.Contains(low, "sql") || strings.Contains(low, ".query(") || strings.Contains(low, "db.query") || strings.Contains(low, "queryraw") || strings.Contains(low, "select ") || strings.Contains(low, "gorm") || strings.Contains(low, "jdbc") || strings.Contains(low, "pdo->"):
-		return "http", "SQLI", "' OR 1=1--"
+		plane, sinkClass, httpTemplate = "http", "SQLI", "' OR 1=1--"
 	case strings.Contains(low, "ssrf") || strings.Contains(low, "http.get") || strings.Contains(low, "urllib") || strings.Contains(low, "curl") || strings.Contains(low, "fetch(") || strings.Contains(low, "axios"):
-		return "http", "SSRF", "__OAST_URL__"
+		plane, sinkClass, httpTemplate = "http", "SSRF", "__OAST_URL__"
 	case strings.Contains(low, "innerhtml") || strings.Contains(low, "dangerouslysetinnerhtml") || strings.Contains(low, "document.write") || strings.Contains(low, "outerhtml") || strings.Contains(low, "xss"):
-		return "http", "XSS", "<svg/onload=alert(1)>"
+		plane, sinkClass, httpTemplate = "http", "XSS", "<svg/onload=alert(1)>"
 	case strings.Contains(low, "__proto__") || strings.Contains(low, "prototype") || strings.Contains(low, "deepmerge") || strings.Contains(low, "lodash.merge"):
-		return "http", "PROTOTYPE_POLLUTION", `{"__proto__":{"polluted":"artex"}}`
+		plane, sinkClass, httpTemplate = "http", "PROTOTYPE_POLLUTION", `{"__proto__":{"polluted":"artex"}}`
 	case strings.Contains(low, "send_file") || strings.Contains(low, "sendfile") || strings.Contains(low, "fs.readfile") || strings.Contains(low, "os.readfile") || strings.Contains(low, "os.open") || strings.Contains(low, "filepath") || strings.Contains(low, "file_get_contents"):
-		return "http", "TRAVERSAL", "../../../../../../etc/passwd"
+		plane, sinkClass, httpTemplate = "http", "TRAVERSAL", "../../../../../../etc/passwd"
 	case strings.Contains(low, "xml") || strings.Contains(low, "xxe") || strings.Contains(low, "saxparser") || strings.Contains(low, "domparser") || strings.Contains(low, "documentbuilder") || strings.Contains(low, "etree"):
-		return "http", "DESER_XXE", "<!DOCTYPE x [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><x>&xxe;</x>"
+		plane, sinkClass, httpTemplate = "http", "DESER_XXE", "<!DOCTYPE x [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><x>&xxe;</x>"
 	case strings.Contains(low, "yaml"):
-		return "http", "DESER", "!!python/object/apply:str ['artex_yaml_deser']"
+		plane, sinkClass, httpTemplate = "http", "DESER", "!!python/object/apply:str ['artex_yaml_deser']"
 	case strings.Contains(low, "pickle") || strings.Contains(low, "unserialize") || strings.Contains(low, "objectinputstream") || strings.Contains(low, "readobject") || strings.Contains(low, "fastjson") || strings.Contains(low, "jackson") || strings.Contains(low, "unmarshal") || strings.Contains(low, "deser"):
-		return "http", "DESER", `{"@type":"java.net.Inet4Address","val":"__OAST_URL__"}`
-	case strings.Contains(low, "memcpy") || strings.Contains(low, "strcpy") || strings.Contains(low, "sprintf") || strings.Contains(low, "gets") || strings.Contains(low, "malloc") || strings.Contains(low, "free"):
-		return "binary", "MEMORY", ""
+		plane, sinkClass, httpTemplate = "http", "DESER", `{"@type":"java.net.Inet4Address","val":"__OAST_URL__"}`
+	case strings.Contains(low, "memcpy") || strings.Contains(low, "strcpy") || strings.Contains(low, "strncpy") || strings.Contains(low, "sprintf") || strings.Contains(low, "snprintf") || strings.Contains(low, "strcat") || strings.Contains(low, "strncat") || strings.Contains(low, "gets") || strings.Contains(low, "scanf") || strings.Contains(low, "malloc") || strings.Contains(low, "realloc") || strings.Contains(low, "free"):
+		plane, sinkClass, httpTemplate = "binary", "MEMORY", ""
+	case strings.Contains(low, "printf(") || strings.Contains(low, "fprintf("):
+		plane, sinkClass, httpTemplate = "binary", "FORMAT_STRING", ""
 	default:
-		return "binary", "GENERIC_SINK", ""
+		plane, sinkClass, httpTemplate = "binary", "GENERIC_SINK", ""
 	}
+	if len(lang) > 0 && isNativeBinaryLang(lang[0]) {
+		plane = "binary"
+		httpTemplate = ""
+	}
+	return plane, sinkClass, httpTemplate
 }
 
 // forwardStaticSinksToFuzzers converts source-audit / CPG taint findings into strictly
 // plane-separated seeds: raw byte seeds -> FuzzMgr (binary plane), HTTP templates -> APIFuzzMgr (http plane),
 // and queues seeds onto CRSRuntime when daemons have not started yet so startup drains them automatically.
 func forwardStaticSinksToFuzzers(t *ToolSet, sourceTool string, patterns, sinks, endpoints []string) []map[string]any {
+	return forwardStaticSinksToFuzzersWithLang(t, sourceTool, "", patterns, sinks, endpoints)
+}
+
+// forwardStaticSinksToFuzzersWithLang extends forwardStaticSinksToFuzzers with source language awareness
+// and optional native binary targets so C/C++/Rust/Go sinks emit CRSBinaryTarget / harness-synthesis
+// directives rather than raw C snippet HTTP or RawBytes seeds.
+func forwardStaticSinksToFuzzersWithLang(t *ToolSet, sourceTool, lang string, patterns, sinks, endpoints []string, binaryTargets ...string) []map[string]any {
 	if t == nil {
 		return nil
 	}
@@ -261,8 +315,31 @@ func forwardStaticSinksToFuzzers(t *ToolSet, sourceTool string, patterns, sinks,
 	var forwarded []map[string]any
 	seenBin := map[string]bool{}
 	seenHTTP := map[string]bool{}
+	seenDirectives := map[string]bool{}
 	var binSeeds []CRSSeedPayload
 	var httpSeeds []CRSSeedPayload
+	nativeLang := isNativeBinaryLang(lang)
+
+	if nativeLang {
+		for _, bt := range binaryTargets {
+			bt = strings.TrimSpace(bt)
+			if bt == "" {
+				continue
+			}
+			if rt.QueueBinaryTarget(CRSBinaryTarget{
+				Path:   bt,
+				Kind:   detectBinaryTargetKind(bt),
+				Source: sourceTool,
+			}) {
+				forwarded = append(forwarded, map[string]any{
+					"engine":        "crs_binary_targets",
+					"binary":        bt,
+					"language":      strings.ToLower(strings.TrimSpace(lang)),
+					"queued_target": true,
+				})
+			}
+		}
+	}
 
 	enqueueRaw := func(raw string) {
 		raw = strings.TrimSpace(raw)
@@ -270,7 +347,7 @@ func forwardStaticSinksToFuzzers(t *ToolSet, sourceTool string, patterns, sinks,
 			return
 		}
 		raw = truncateUTF8Bytes(raw, 256)
-		plane, sClass, httpTmpl := classifyStaticSink(raw)
+		plane, sClass, httpTmpl := classifyStaticSink(raw, lang)
 		if plane == "http" && httpTmpl != "" {
 			key := sClass + "|" + httpTmpl + "|" + raw
 			if !seenHTTP[key] {
@@ -285,6 +362,23 @@ func forwardStaticSinksToFuzzers(t *ToolSet, sourceTool string, patterns, sinks,
 				})
 			}
 			// Never mix HTTP JSON/SQL strings into binary fuzzing byte buffers unless pattern is also raw/memory.
+			return
+		}
+		if nativeLang {
+			// C/C++/Rust/Go sinks stay on the binary plane as harness-synthesis / target directives
+			// rather than queueing raw C source text as fuzzing input bytes.
+			dKey := sClass + "|" + raw
+			if !seenDirectives[dKey] {
+				seenDirectives[dKey] = true
+				forwarded = append(forwarded, map[string]any{
+					"engine":           "harness_synthesis_directive",
+					"plane":            "binary",
+					"language":         strings.ToLower(strings.TrimSpace(lang)),
+					"sink_class":       sClass,
+					"sink":             raw,
+					"recommended_tool": "build_synthesize_viable_harness",
+				})
+			}
 			return
 		}
 		if !seenBin[raw] {

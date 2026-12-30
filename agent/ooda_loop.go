@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // OODAState classifies the current phase in the autonomous cyber reasoning cycle.
@@ -460,8 +463,80 @@ func specialistForMissingCapability(missing string, goal Primitive) SpecialistRo
 	}
 }
 
+type oodaTaskStoreEntry struct {
+	ts     *db.ExplorationStore
+	as     *db.AssetStore
+	notify func()
+}
+
+var (
+	oodaTaskStoresMu sync.RWMutex
+	oodaTaskStores   = make(map[int64]oodaTaskStoreEntry)
+)
+
+// RegisterTaskOODAStores binds a task's live ExplorationStore/AssetStore/notify callback
+// so background OODA breakthroughs resolve the real *db.ExplorationStore instead of nil.
+func RegisterTaskOODAStores(taskID int64, ts *db.ExplorationStore, as *db.AssetStore, notify func()) {
+	if taskID <= 0 {
+		return
+	}
+	oodaTaskStoresMu.Lock()
+	defer oodaTaskStoresMu.Unlock()
+	if ts == nil && as == nil && notify == nil {
+		delete(oodaTaskStores, taskID)
+		return
+	}
+	cur := oodaTaskStores[taskID]
+	if ts != nil {
+		cur.ts = ts
+	}
+	if as != nil {
+		cur.as = as
+	}
+	if notify != nil {
+		cur.notify = notify
+	}
+	oodaTaskStores[taskID] = cur
+}
+
+func resolveTaskOODAStores(ctx context.Context, taskID int64) (*db.ExplorationStore, *db.AssetStore, func()) {
+	if taskID <= 0 {
+		return nil, nil, nil
+	}
+	oodaTaskStoresMu.RLock()
+	cur := oodaTaskStores[taskID]
+	oodaTaskStoresMu.RUnlock()
+	if cur.ts == nil {
+		tmp := NewToolSet(nil, "ooda-breakthrough")
+		tmp.SetTaskID(taskID)
+		hydrateQuickBurpToolSet(ctx, tmp)
+		if tmp.ts != nil || tmp.as != nil || tmp.notify != nil {
+			RegisterTaskOODAStores(taskID, tmp.ts, tmp.as, tmp.notify)
+			if tmp.ts != nil {
+				cur.ts = tmp.ts
+			}
+			if cur.as == nil && tmp.as != nil {
+				cur.as = tmp.as
+			}
+			if cur.notify == nil && tmp.notify != nil {
+				cur.notify = tmp.notify
+			}
+		}
+	}
+	return cur.ts, cur.as, cur.notify
+}
+
 // ExecuteBreakthrough dispatches an autonomous breakthrough mutation to break coverage plateaus.
 func (e *OODALoopEngine) ExecuteBreakthrough(ctx context.Context, taskID int64, strategy string) (map[string]any, error) {
+	ts, as, notify := resolveTaskOODAStores(ctx, taskID)
+	return e.ExecuteBreakthroughWithStores(ctx, ts, as, taskID, strategy, notify)
+}
+
+// ExecuteBreakthroughWithStores runs ExecuteBreakthrough using explicitly resolved task stores.
+func (e *OODALoopEngine) ExecuteBreakthroughWithStores(ctx context.Context, ts *db.ExplorationStore, as *db.AssetStore, taskID int64, strategy string, notify func()) (map[string]any, error) {
+	if ts == nil && taskID > 0 {
+		ts, as, notify = resolveTaskOODAStores(ctx, taskID)
+	}
 	res, err := e.executeBreakthroughCore(ctx, taskID, strategy, true)
 	if err != nil || res == nil || taskID <= 0 {
 		return res, err
@@ -477,12 +552,12 @@ func (e *OODALoopEngine) ExecuteBreakthrough(ctx context.Context, taskID int64, 
 		if rt.PG != nil {
 			snap := tb.ComputeSnapshot(rt.PG)
 			if len(snap.ReadyChains) > 0 {
-				if prom, perr := PromoteTaskExploitChain(ctx, rt.PG, nil, nil, taskID, snap.ReadyChains[0].GoalPrimitive.ID, nil); perr == nil && prom != nil {
+				if prom, perr := PromoteTaskExploitChain(ctx, rt.PG, ts, as, taskID, snap.ReadyChains[0].GoalPrimitive.ID, notify); perr == nil && prom != nil {
 					res["promoted_chain"] = prom
 				}
 			}
 			if len(snap.IncompleteChains) > 0 {
-				if br, berr := BridgeIncompleteChains(ctx, rt.PG, nil, nil, taskID, 0, "", nil); berr == nil && br != nil {
+				if br, berr := BridgeIncompleteChains(ctx, rt.PG, ts, as, taskID, 0, "", notify); berr == nil && br != nil {
 					res["bridged_chains"] = br
 				}
 			}

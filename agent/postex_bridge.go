@@ -64,6 +64,7 @@ func (t *ToolSet) postExploitHandoff() actool.CoreTool {
 			"target_url":      str("关联授权目标 URL"),
 			"extracted_auth":  map[string]any{"type": "object", "description": "可选：提取到的认证头（如 Authorization/Cookie）"},
 			"principal_tier":  str("可选：凭据权限层级（admin/user/cloud_aws/cloud_k8s）"),
+			"auto_dispatch":   boolp("可选：在 PostExFullAuthorized 模式下自动向探索图派发去重后的下一跳专业意图（默认 true）"),
 		}, "domain", "target_url"),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
@@ -72,6 +73,7 @@ func (t *ToolSet) postExploitHandoff() actool.CoreTool {
 				TargetURL      string            `json:"target_url"`
 				ExtractedAuth  map[string]string `json:"extracted_auth"`
 				PrincipalTier  string            `json:"principal_tier"`
+				AutoDispatch   *bool             `json:"auto_dispatch"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
@@ -143,33 +145,83 @@ func (t *ToolSet) postExploitHandoff() actool.CoreTool {
 			}
 
 			// Full Authorized Pentest / PrivateLab Mode
+			domainKey := strings.ToLower(strings.TrimSpace(in.Domain))
 			var nextHopHints []string
-			switch strings.ToLower(strings.TrimSpace(in.Domain)) {
+			var nextSpecialist SpecialistRole
+			var nextDim string
+			switch domainKey {
 			case "web", "api":
 				nextHopHints = []string{"web_test_auth_matrix", "api_fuzz_start_daemon", "blackboard_promote_chain"}
+				nextSpecialist = RoleChaining
+				nextDim = dimAuthz
 			case "cloud_k8s":
 				nextHopHints = []string{"cloud_audit_surface", "k8s_surface_audit", "blackboard_promote_chain"}
+				nextSpecialist = RoleExploitArchitect
+				nextDim = dimCloud
 			case "android_apk":
 				nextHopHints = []string{"api_fuzz_inject_seed", "web_test_auth_matrix", "api_fuzz_start_daemon"}
+				nextSpecialist = RoleChaining
+				nextDim = dimMobile
 			default:
 				nextHopHints = []string{"infra_middleware_audit", "c2_tasks", "blackboard_promote_chain"}
+				nextSpecialist = RoleExploitArchitect
+				nextDim = dimLateral
 			}
-			t.persistPrimitive(0, Primitive{
+			regPrim := t.persistPrimitive(0, Primitive{
 				Class:      ClassLateralMovement,
 				Name:       fmt.Sprintf("Post-Exploit Authorized Handoff (%s)", in.Domain),
 				Confidence: "verified",
 				SourceNode: t.ownerNode,
 				Yields:     []Capability{{Type: "LATERAL", Key: "AUTHORIZED_POSTEX", Value: targetURL}},
-				Context:    map[string]any{"marker": verifiedMarker, "domain": in.Domain, "next": nextHopHints},
+				Context:    map[string]any{"marker": verifiedMarker, "domain": in.Domain, "url": targetURL, "next": nextHopHints},
 			}, true)
-			return jsonResult(map[string]any{
+
+			autoDispatch := true
+			if in.AutoDispatch != nil {
+				autoDispatch = *in.AutoDispatch
+			}
+			var dispatchedIntentID int64
+			var intentCreated bool
+			if autoDispatch && t.ts != nil {
+				tierLabel := strings.TrimSpace(in.PrincipalTier)
+				if tierLabel == "" {
+					tierLabel = "authenticated"
+				}
+				summary := fmt.Sprintf("后渗透下一跳推进 [%s/%s] (%s): 围绕已验证标记 %s 复用 %s 凭据并执行 %s (primitive %s)",
+					domainKey, tierLabel, targetURL, verifiedMarker, tierLabel, strings.Join(nextHopHints, " / "), regPrim.ID)
+				if iid, created, derr := t.dispatchBlackboardIntentWithItem(intentItem{
+					Summary:         summary,
+					Dimension:       nextDim,
+					Specialist:      string(nextSpecialist),
+					Priority:        9,
+					GoalPrimitiveID: regPrim.ID,
+					Hypothesis:      fmt.Sprintf("Authorized post-exploitation handoff on %s (%s) escalates verified access to next-hop %s targets.", targetURL, domainKey, tierLabel),
+					SuccessCriteria: fmt.Sprintf("Complete %s escalation and record L3/L4 proof or chain promotion for %s.", strings.Join(nextHopHints, ", "), regPrim.ID),
+				}, 0, t.ownerNode); derr == nil && iid > 0 {
+					dispatchedIntentID = iid
+					intentCreated = created
+					actions = append(actions, "dispatched_next_hop_intent")
+					if t.taskID > 0 && regPrim.ID != "" {
+						GetTaskBlackboard(t.taskID).MarkChainPromoted(regPrim.ID, iid)
+					}
+				}
+			}
+
+			out := map[string]any{
 				"status":           "completed_full_authorized_postex",
 				"posture":          string(posture),
 				"lateral_allowed":  true,
 				"mutation_allowed": true,
 				"actions":          actions,
 				"recommended_next": nextHopHints,
-			})
+				"auto_dispatch":    autoDispatch,
+				"primitive_id":     regPrim.ID,
+			}
+			if dispatchedIntentID > 0 {
+				out["dispatched_intent_id"] = dispatchedIntentID
+				out["intent_created"] = intentCreated
+			}
+			return jsonResult(out)
 		},
 	)
 }

@@ -38,7 +38,7 @@ func (s *ExplorationStore) MergeIntentPayload(id int64, fields map[string]any) e
 	}
 	raw, _ := json.Marshal(fields)
 	_, err := s.db.Exec(`UPDATE exploration_nodes
-SET payload = COALESCE(payload,'{}'::jsonb) || $1::jsonb
+SET payload = COALESCE(payload,'{}'::jsonb) || $1::jsonb, content_version = content_version + 1
 WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, string(raw), id, s.expID)
 	return err
 }
