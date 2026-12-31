@@ -759,7 +759,11 @@ func TestPlan1B_ForgeVerifyChainPoV_VariantFanoutOnPass(t *testing.T) {
 	FindingAssetInfoFn = func(int64) (string, int64, []string, string, int64, bool) {
 		return "", 0, nil, "", 0, false
 	}
+	var gotSimhash int64
+	var gotRootDomain string
 	SimilarEndpointsFn = func(tid int64, rd string, sh int64, ex int64, lim int) ([]db.Asset, error) {
+		gotSimhash = sh
+		gotRootDomain = rd
 		return []db.Asset{{ID: simAssetID, URL: "https://variant-chain.invalid/api/v1/item/2"}}, nil
 	}
 	SimilarTechEndpointsFn = func(int64, []string, int64, int) ([]db.Asset, error) {
@@ -808,9 +812,9 @@ func TestPlan1B_ForgeVerifyChainPoV_VariantFanoutOnPass(t *testing.T) {
 		t.Fatalf("forge_verify_chain_pov call err: %v", err)
 	}
 	var out struct {
-		Verified               bool   `json:"verified"`
-		VariantIntentsDispatched int   `json:"variant_intents_dispatched"`
-		VariantNote            string `json:"variant_note"`
+		Verified                 bool   `json:"verified"`
+		VariantIntentsDispatched int    `json:"variant_intents_dispatched"`
+		VariantNote              string `json:"variant_note"`
 	}
 	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
 		t.Fatalf("unmarshal response: %v (%s)", err, res.Flatten())
@@ -818,7 +822,50 @@ func TestPlan1B_ForgeVerifyChainPoV_VariantFanoutOnPass(t *testing.T) {
 	if !out.Verified {
 		t.Fatalf("expected verified=true, got %s", res.Flatten())
 	}
+	if gotSimhash == 0 || gotRootDomain != "variant-chain.invalid" {
+		t.Fatalf("expected non-zero simhash and rootDomain=variant-chain.invalid from AssetStore fallback, got simhash=%d rd=%q", gotSimhash, gotRootDomain)
+	}
 	if out.VariantIntentsDispatched <= 0 || out.VariantNote == "" {
 		t.Fatalf("expected variant_intents_dispatched > 0 and variant_note set, got %+v", out)
+	}
+}
+
+func TestPlan1B_ResolveVariantAssetContext_ZeroFindingIDFallsBackToTaskRootAndTechs(t *testing.T) {
+	prevInfoFn := FindingAssetInfoFn
+	prevSimFn := SimilarEndpointsFn
+	prevTechFn := SimilarTechEndpointsFn
+	prevRootFn := TaskRootAndTechsFn
+	t.Cleanup(func() {
+		FindingAssetInfoFn = prevInfoFn
+		SimilarEndpointsFn = prevSimFn
+		SimilarTechEndpointsFn = prevTechFn
+		TaskRootAndTechsFn = prevRootFn
+	})
+
+	FindingAssetInfoFn = func(int64) (string, int64, []string, string, int64, bool) {
+		return "", 0, nil, "", 0, false
+	}
+	TaskRootAndTechsFn = func(int64) (string, []string) {
+		return "variant-chain.invalid", []string{"gin"}
+	}
+	SimilarEndpointsFn = func(int64, string, int64, int64, int) ([]db.Asset, error) {
+		return nil, nil
+	}
+	SimilarTechEndpointsFn = func(_ int64, techs []string, ex int64, lim int) ([]db.Asset, error) {
+		if len(techs) == 0 || techs[0] != "gin" || ex != 42 || lim <= 0 {
+			return nil, fmt.Errorf("unexpected args techs=%v ex=%d lim=%d", techs, ex, lim)
+		}
+		return []db.Asset{{ID: 99, URL: "https://variant-chain.invalid/api/v1/item/2"}}, nil
+	}
+
+	ts := NewToolSet(nil, "variant-unit-test")
+	ts.SetTaskID(7711)
+	rd, sh, techs, srcID, ok := resolveVariantAssetContext(ts, 0, []int64{42})
+	if !ok || rd != "variant-chain.invalid" || sh != 0 || srcID != 42 || len(techs) != 1 || techs[0] != "gin" {
+		t.Fatalf("unexpected context: ok=%v rd=%q sh=%d srcID=%d techs=%v", ok, rd, sh, srcID, techs)
+	}
+	cands := variantCandidates(ts.taskID, rd, sh, techs, srcID)
+	if len(cands) != 1 || cands[0].asset.ID != 99 || cands[0].kind != "tech_stack" {
+		t.Fatalf("expected tech_stack candidate #99, got %+v", cands)
 	}
 }

@@ -361,13 +361,7 @@ func DispatchVariantIntentsWithLedger(ts *ToolSet, vulnClass, severity, evidence
 			}
 		}
 	}
-	findingID := findingNodeID
-	rootDomain, simhash, techs, _, srcAssetID, ok := FindingAssetInfoFn(findingID)
-	if (!ok || srcAssetID == 0) && len(assetIDs) > 0 && assetIDs[0] > 0 && TaskRootAndTechsFn != nil && ts.taskID > 0 {
-		srcAssetID = assetIDs[0]
-		rootDomain, techs = TaskRootAndTechsFn(ts.taskID)
-		ok = rootDomain != "" || len(techs) > 0
-	}
+	rootDomain, simhash, techs, srcAssetID, ok := resolveVariantAssetContext(ts, findingNodeID, assetIDs)
 	if !ok || srcAssetID == 0 {
 		return 0, ""
 	}
@@ -433,6 +427,65 @@ func DispatchVariantIntentsWithLedger(ts *ToolSet, vulnClass, severity, evidence
 }
 
 func itoaVariant(n int) string { return strconv.Itoa(n) }
+
+// resolveVariantAssetContext resolves rootDomain, structural simhash, technologies, and
+// source asset ID for variant fan-out. When findingNodeID == 0 (for example, direct chain
+// verification before report_finding), it falls back to AssetStore.GetByIDs and TaskRootAndTechsFn
+// so both endpoint SimHash and tech-stack variant hunting remain active.
+func resolveVariantAssetContext(ts *ToolSet, findingNodeID int64, assetIDs []int64) (string, int64, []string, int64, bool) {
+	var (
+		rootDomain string
+		simhash    int64
+		techs      []string
+		srcAssetID int64
+		ok         bool
+	)
+	if FindingAssetInfoFn != nil && findingNodeID > 0 {
+		rootDomain, simhash, techs, _, srcAssetID, ok = FindingAssetInfoFn(findingNodeID)
+	}
+	if (!ok || srcAssetID == 0 || simhash == 0) && len(assetIDs) > 0 && assetIDs[0] > 0 && ts != nil {
+		if srcAssetID == 0 {
+			srcAssetID = assetIDs[0]
+		}
+		if ts.as != nil {
+			if assets, err := ts.as.GetByIDs(assetIDs); err == nil {
+				for _, a := range assets {
+					if a == nil || a.ID == 0 {
+						continue
+					}
+					if rootDomain == "" {
+						if a.RootDomain != "" {
+							rootDomain = a.RootDomain
+						} else if a.Type == "root_domain" && a.Domain != "" {
+							rootDomain = a.Domain
+						}
+					}
+					if simhash == 0 && a.URL != "" {
+						var cl int64
+						if a.ContentLength != nil {
+							cl = *a.ContentLength
+						}
+						simhash = db.URLStructureSimhash(a.URL, a.PageTitle, cl)
+					}
+					if len(techs) == 0 && len(a.Technologies) > 0 {
+						techs = append([]string(nil), a.Technologies...)
+					}
+				}
+			}
+		}
+		if (rootDomain == "" || len(techs) == 0) && TaskRootAndTechsFn != nil && ts.taskID > 0 {
+			rd, tk := TaskRootAndTechsFn(ts.taskID)
+			if rootDomain == "" {
+				rootDomain = rd
+			}
+			if len(techs) == 0 {
+				techs = tk
+			}
+		}
+		ok = srcAssetID > 0 && (rootDomain != "" || len(techs) > 0)
+	}
+	return rootDomain, simhash, techs, srcAssetID, ok
+}
 
 // PlaybookInjectEnabledFn settings 开关（默认开）：planner 态势是否注入历史先例。
 var PlaybookInjectEnabledFn func() bool
