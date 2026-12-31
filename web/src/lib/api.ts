@@ -2814,6 +2814,18 @@ export const api = {
     post<import("./types").AndroidLabPairResponse>("/settings/android-lab/pair", payload),
   syncAndroidLab: (payload?: Partial<import("./types").AndroidLabConfig> & { task_id?: number }) =>
     post<import("./types").AndroidLabSyncResponse>("/settings/android-lab/sync", payload ?? {}),
+  androidLabDeviceActions: () => get<import("./types").AndroidDeviceActionsResponse>("/settings/android-lab/actions"),
+  pushAndroidLabActions: (payload: {
+    serial?: string;
+    adb_socket?: string;
+    device_mode?: string;
+    frida_port?: number;
+    proxy_mode?: string;
+    proxy_url?: string;
+    actions: string[];
+    params?: Record<string, string>;
+    task_id?: number;
+  }) => post<import("./types").AndroidPushActionsResponse>("/settings/android-lab/actions/push", payload),
   androidLabSnapshot: (payload: { action: "list" | "save" | "load"; name?: string; task_id?: number }) =>
     post<{
       ok: boolean;

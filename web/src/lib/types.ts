@@ -4419,6 +4419,9 @@ export interface DiscoveredAndroidDevice {
   serial: string;
   state: string;
   model?: string;
+  manufacturer?: string;
+  brand?: string;
+  device_code?: string;
   product?: string;
   device_name?: string;
   transport?: "usb" | "tcp" | "emulator" | string;
@@ -4427,10 +4430,60 @@ export interface DiscoveredAndroidDevice {
   adb_socket?: string;
   api_level?: string;
   android_release?: string;
+  security_patch?: string;
+  build_id?: string;
   abilist?: string;
   root_ok: boolean;
+  root_identity?: string;
+  selinux?: string;
   play_store_installed: boolean;
   frida_ok: boolean;
+  frida_binary_path?: string;
+  frida_pid?: string;
+  system_ca_count?: number;
+  battery_level?: number;
+  battery_charging?: boolean;
+  ip_address?: string;
+  http_proxy?: string;
+  screen_awake?: boolean;
+  top_activity?: string;
+  scanned_at?: string;
+}
+
+export interface AndroidDeviceActionSpec {
+  id: string;
+  label: string;
+  description: string;
+  category: "frida" | "network" | "app" | "forensics" | "device" | string;
+  requires_root: boolean;
+  avd_only?: boolean;
+  needs_param?: boolean;
+  param_key?: string;
+  param_label?: string;
+  param_placeholder?: string;
+}
+
+export interface AndroidDeviceActionsResponse {
+  ok: boolean;
+  actions: AndroidDeviceActionSpec[];
+}
+
+export interface AndroidDeviceActionResult {
+  id: string;
+  label: string;
+  ok: boolean;
+  command?: string;
+  output?: string;
+  error?: string;
+  duration_ms: number;
+}
+
+export interface AndroidPushActionsResponse {
+  ok: boolean;
+  serial: string;
+  results: AndroidDeviceActionResult[];
+  probe?: AndroidLabTestResult;
+  devices?: DiscoveredAndroidDevice[];
 }
 
 export interface AndroidLabDiscoverResponse {

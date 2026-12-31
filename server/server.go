@@ -1959,6 +1959,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/settings/android-lab/discover", s.discoverAndroidLabDevices)
 	mux.HandleFunc("POST /api/settings/android-lab/pair", s.pairAndroidLabDevice)
 	mux.HandleFunc("POST /api/settings/android-lab/sync", s.syncAndroidLab)
+	mux.HandleFunc("GET /api/settings/android-lab/actions", s.getAndroidLabDeviceActions)
+	mux.HandleFunc("POST /api/settings/android-lab/actions/push", s.pushAndroidLabDeviceActions)
 	mux.HandleFunc("POST /api/settings/android-lab/snapshot", s.androidLabSnapshotAction)
 	mux.HandleFunc("POST /api/settings/android-lab/proxy", s.androidLabProxyAction)
 	mux.HandleFunc("GET /api/android-lab/events", s.androidLabEvents)

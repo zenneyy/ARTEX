@@ -5,12 +5,14 @@ import * as React from "react";
 import Link from "next/link";
 
 import {
+  ActivityIcon,
   CheckCircle2Icon,
   ExternalLinkIcon,
   Link2Icon,
   RadarIcon,
   RefreshCwIcon,
   RotateCcwIcon,
+  SendIcon,
   SmartphoneIcon,
   WifiIcon,
   XCircleIcon,
@@ -20,12 +22,27 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
-import type { AndroidLabConfig, AndroidLabTestResult, DiscoveredAndroidDevice } from "@/lib/types";
+import type {
+  AndroidDeviceActionResult,
+  AndroidDeviceActionSpec,
+  AndroidLabConfig,
+  AndroidLabTestResult,
+  DiscoveredAndroidDevice,
+} from "@/lib/types";
 
 const DEFAULT_CFG: AndroidLabConfig = {
   enabled: false,
@@ -71,6 +88,17 @@ function formatDeviceOption(dev: DiscoveredAndroidDevice): string {
   return `${dev.serial} [${kindLabel}${model}${apiVer}${rootTag}] — ${dev.state}`;
 }
 
+function formatFridaTelemetryStatus(dev: DiscoveredAndroidDevice): string {
+  if (dev.frida_ok) {
+    const pid = dev.frida_pid?.trim();
+    return pid ? `运行中 (PID ${pid})` : "运行中";
+  }
+  if (dev.frida_binary_path) {
+    return `未运行 (${dev.frida_binary_path})`;
+  }
+  return "未部署";
+}
+
 export function AndroidLabCard() {
   const [cfg, setCfg] = React.useState<AndroidLabConfig>(DEFAULT_CFG);
   const [saving, setSaving] = React.useState(false);
@@ -82,6 +110,13 @@ export function AndroidLabCard() {
   const [probe, setProbe] = React.useState<AndroidLabTestResult | null>(null);
   const [devices, setDevices] = React.useState<DiscoveredAndroidDevice[]>([]);
   const [syncActions, setSyncActions] = React.useState<string[]>([]);
+  const [actionsOpen, setActionsOpen] = React.useState(false);
+  const [actionCatalog, setActionCatalog] = React.useState<AndroidDeviceActionSpec[]>([]);
+  const [loadingActions, setLoadingActions] = React.useState(false);
+  const [selectedActionIds, setSelectedActionIds] = React.useState<string[]>(["start_frida", "apply_proxy"]);
+  const [actionParams, setActionParams] = React.useState<Record<string, string>>({});
+  const [pushingActions, setPushingActions] = React.useState(false);
+  const [pushResults, setPushResults] = React.useState<AndroidDeviceActionResult[]>([]);
   const [pairAddr, setPairAddr] = React.useState("");
   const [pairCode, setPairCode] = React.useState("");
   const customTouchedRef = React.useRef(false);
@@ -283,6 +318,78 @@ export function AndroidLabCard() {
       wifi_addr: !picked.is_emulator && picked.transport === "tcp" ? picked.serial : prev.wifi_addr,
     }));
   }
+
+  const activeScannedDevice =
+    devices.find((d) => d.serial === cfg.serial) || devices.find((d) => d.state === "device") || devices[0] || null;
+
+  async function onOpenActionsModal() {
+    setActionsOpen(true);
+    if (actionCatalog.length > 0) return;
+    setLoadingActions(true);
+    try {
+      const res = await api.androidLabDeviceActions();
+      if (Array.isArray(res.actions)) {
+        setActionCatalog(res.actions);
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "加载设备动作列表失败");
+    } finally {
+      setLoadingActions(false);
+    }
+  }
+
+  function toggleActionSelection(actionId: string) {
+    setSelectedActionIds((prev) =>
+      prev.includes(actionId) ? prev.filter((id) => id !== actionId) : [...prev, actionId],
+    );
+  }
+
+  async function onPushSelectedActions() {
+    if (selectedActionIds.length === 0) {
+      toast.error("请至少勾选 1 个要推送到手机的动作");
+      return;
+    }
+    setPushingActions(true);
+    try {
+      const res = await api.pushAndroidLabActions({
+        serial: cfg.serial || activeScannedDevice?.serial,
+        adb_socket: cfg.adb_socket,
+        device_mode: cfg.device_mode,
+        frida_port: cfg.frida_port,
+        proxy_mode: cfg.proxy_mode,
+        proxy_url: cfg.proxy_url,
+        actions: selectedActionIds,
+        params: actionParams,
+      });
+      setPushResults(res.results || []);
+      if (res.probe) setProbe(res.probe);
+      if (Array.isArray(res.devices)) setDevices(res.devices);
+      const okCount = (res.results || []).filter((item) => item.ok).length;
+      const total = (res.results || []).length;
+      if (res.ok) {
+        toast.success(`已向 ${res.serial} 推送并完成 ${okCount}/${total} 项动作`);
+        setActionsOpen(false);
+      } else {
+        toast.warning(`推送完成 ${okCount}/${total} 项，部分动作存在失败，请查看详情`);
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "动作推送失败");
+    } finally {
+      setPushingActions(false);
+    }
+  }
+
+  const requiredParamSpecs = React.useMemo(() => {
+    const seen = new Set<string>();
+    const list: AndroidDeviceActionSpec[] = [];
+    for (const spec of actionCatalog) {
+      if (!selectedActionIds.includes(spec.id) || !spec.needs_param || !spec.param_key) continue;
+      if (seen.has(spec.param_key)) continue;
+      seen.add(spec.param_key);
+      list.push(spec);
+    }
+    return list;
+  }, [actionCatalog, selectedActionIds]);
 
   const targetSummary = cfg.device_kind === "physical" ? "已 Root 物理真机" : "AOSP AVD 模拟器";
 
@@ -634,13 +741,138 @@ export function AndroidLabCard() {
           >
             <WifiIcon className="mr-1.5 size-3.5" /> 应用代理
           </Button>
+          <Button type="button" size="sm" variant="default" onClick={() => void onOpenActionsModal()}>
+            <SendIcon className="mr-1.5 size-3.5" /> 可用动作 / 推送到手机
+          </Button>
         </div>
+
+        {activeScannedDevice && (
+          <div className="space-y-2 rounded-md border bg-muted/25 p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-medium">
+                <ActivityIcon className="size-3.5 text-emerald-500" />
+                <span>实时设备详情</span>
+                <Badge variant="outline" className="font-mono text-[11px]">
+                  {activeScannedDevice.brand || activeScannedDevice.manufacturer
+                    ? `${activeScannedDevice.brand || activeScannedDevice.manufacturer} `
+                    : ""}
+                  {activeScannedDevice.model || activeScannedDevice.serial}
+                </Badge>
+                <Badge variant={activeScannedDevice.state === "device" ? "secondary" : "destructive"}>
+                  {activeScannedDevice.state}
+                </Badge>
+              </div>
+              {activeScannedDevice.scanned_at && (
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  扫描时间：{new Date(activeScannedDevice.scanned_at).toLocaleTimeString()}
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-x-4 gap-y-1.5 font-mono text-[11px] sm:grid-cols-2 lg:grid-cols-3">
+              <div>
+                <span className="text-muted-foreground">Serial: </span>
+                <span>{activeScannedDevice.serial}</span>
+                {activeScannedDevice.transport ? ` (${activeScannedDevice.transport})` : ""}
+              </div>
+              <div>
+                <span className="text-muted-foreground">系统版本: </span>
+                <span>
+                  Android {activeScannedDevice.android_release || "?"} · API {activeScannedDevice.api_level || "?"}
+                </span>
+              </div>
+              <div>
+                <span className="text-muted-foreground">架构 ABI: </span>
+                <span>{activeScannedDevice.abilist || "未知"}</span>
+              </div>
+              <div>
+                <span className="text-muted-foreground">Root / SELinux: </span>
+                <span>
+                  {activeScannedDevice.root_ok ? "uid=0 (Root)" : "未 Root"}
+                  {activeScannedDevice.selinux ? ` · ${activeScannedDevice.selinux}` : ""}
+                </span>
+              </div>
+              <div>
+                <span className="text-muted-foreground">Frida 进程: </span>
+                <span
+                  className={
+                    activeScannedDevice.frida_ok
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : "text-amber-600 dark:text-amber-400"
+                  }
+                >
+                  {formatFridaTelemetryStatus(activeScannedDevice)}
+                </span>
+              </div>
+              <div>
+                <span className="text-muted-foreground">System CAs: </span>
+                <span>{activeScannedDevice.system_ca_count ?? 0}</span>
+              </div>
+              <div>
+                <span className="text-muted-foreground">设备 IP: </span>
+                <span>{activeScannedDevice.ip_address || "未获取到"}</span>
+              </div>
+              <div>
+                <span className="text-muted-foreground">全局 HTTP 代理: </span>
+                <span>{activeScannedDevice.http_proxy || "直连 (:0)"}</span>
+              </div>
+              <div>
+                <span className="text-muted-foreground">电量 / 屏幕: </span>
+                <span>
+                  {activeScannedDevice.battery_level !== undefined ? `${activeScannedDevice.battery_level}%` : "?"}
+                  {activeScannedDevice.battery_charging ? " (充电中)" : ""}
+                  {activeScannedDevice.screen_awake !== undefined
+                    ? ` · ${activeScannedDevice.screen_awake ? "亮屏" : "息屏"}`
+                    : ""}
+                </span>
+              </div>
+              {activeScannedDevice.security_patch && (
+                <div>
+                  <span className="text-muted-foreground">安全补丁: </span>
+                  <span>{activeScannedDevice.security_patch}</span>
+                </div>
+              )}
+              {activeScannedDevice.build_id && (
+                <div className="truncate">
+                  <span className="text-muted-foreground">Build: </span>
+                  <span title={activeScannedDevice.build_id}>{activeScannedDevice.build_id}</span>
+                </div>
+              )}
+              {activeScannedDevice.top_activity && (
+                <div className="truncate sm:col-span-2 lg:col-span-3">
+                  <span className="text-muted-foreground">前台 Activity: </span>
+                  <span title={activeScannedDevice.top_activity}>{activeScannedDevice.top_activity}</span>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {syncActions.length > 0 && (
           <div className="rounded-md border bg-muted/20 px-3 py-2 font-mono text-[11px] text-muted-foreground">
             {syncActions.map((act) => (
               <div key={act}>• {act}</div>
             ))}
+          </div>
+        )}
+
+        {pushResults.length > 0 && (
+          <div className="space-y-1.5 rounded-md border bg-muted/20 p-3 text-xs">
+            <div className="font-medium text-xs">最近一次手机动作推送结果</div>
+            <div className="space-y-1 font-mono text-[11px]">
+              {pushResults.map((r) => (
+                <div key={`${r.id}-${r.duration_ms}`} className="rounded border bg-background/60 px-2 py-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={r.ok ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"}>
+                      {r.ok ? "✓" : "✗"} {r.label} ({r.duration_ms}ms)
+                    </span>
+                  </div>
+                  {r.command && <div className="text-muted-foreground">$ {r.command}</div>}
+                  {r.output && <div className="whitespace-pre-wrap text-foreground/90">{r.output}</div>}
+                  {r.error && <div className="whitespace-pre-wrap text-destructive">{r.error}</div>}
+                </div>
+              ))}
+            </div>
           </div>
         )}
 
@@ -694,6 +926,112 @@ export function AndroidLabCard() {
           </div>
         )}
       </CardContent>
+
+      <Dialog open={actionsOpen} onOpenChange={setActionsOpen}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base">
+              <SendIcon className="size-4 text-primary" />向 Android 手机推送可用动作
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              勾选需要下发到目标设备（
+              <span className="font-mono">{cfg.serial || activeScannedDevice?.serial || "未选择"}</span>
+              ）的操作并一次性推送执行。
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="max-h-[55vh] space-y-2 overflow-y-auto pr-1">
+            {loadingActions ? (
+              <div className="py-6 text-center text-muted-foreground text-xs">正在加载设备可用动作...</div>
+            ) : (
+              actionCatalog.map((act) => {
+                const disabled = Boolean(act.avd_only && isPhysicalTarget);
+                const checked = selectedActionIds.includes(act.id);
+                return (
+                  <label
+                    key={act.id}
+                    htmlFor={`action-chk-${act.id}`}
+                    className={`flex cursor-pointer items-start gap-3 rounded-md border p-2.5 text-xs transition-colors ${
+                      checked ? "border-primary/60 bg-primary/5" : "hover:bg-muted/40"
+                    } ${disabled ? "cursor-not-allowed opacity-50" : ""}`}
+                  >
+                    <Checkbox
+                      id={`action-chk-${act.id}`}
+                      checked={checked}
+                      disabled={disabled}
+                      onCheckedChange={() => {
+                        if (!disabled) toggleActionSelection(act.id);
+                      }}
+                      className="mt-0.5"
+                    />
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium">{act.label}</span>
+                        <Badge variant="outline" className="text-[10px]">
+                          {act.category}
+                        </Badge>
+                        {act.requires_root && (
+                          <Badge variant="secondary" className="text-[10px]">
+                            Root
+                          </Badge>
+                        )}
+                        {act.avd_only && (
+                          <Badge variant="outline" className="text-[10px]">
+                            仅 AVD
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">{act.description}</div>
+                    </div>
+                  </label>
+                );
+              })
+            )}
+          </div>
+
+          {requiredParamSpecs.length > 0 && (
+            <div className="grid grid-cols-1 gap-2 rounded-md border bg-muted/20 p-3 md:grid-cols-2">
+              {requiredParamSpecs.map((spec) => {
+                const key = spec.param_key || "";
+                return (
+                  <div key={key} className="space-y-1">
+                    <Label htmlFor={`action-param-${key}`} className="text-xs">
+                      {spec.param_label || key}
+                    </Label>
+                    <Input
+                      id={`action-param-${key}`}
+                      className="h-8 font-mono text-xs"
+                      placeholder={spec.param_placeholder || ""}
+                      value={actionParams[key] || ""}
+                      onChange={(e) =>
+                        setActionParams((prev) => ({
+                          ...prev,
+                          [key]: e.target.value,
+                        }))
+                      }
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setActionsOpen(false)}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={pushingActions || selectedActionIds.length === 0}
+              onClick={() => void onPushSelectedActions()}
+            >
+              <SendIcon className={`mr-1.5 size-3.5 ${pushingActions ? "animate-pulse" : ""}`} />
+              {pushingActions ? "正在推送..." : `推送选中的 ${selectedActionIds.length} 项动作`}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </Card>
   );
 }

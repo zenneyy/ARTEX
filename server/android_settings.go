@@ -2,6 +2,10 @@ package server
 
 import (
 	"context"
+	"crypto/md5"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"os"
@@ -47,6 +51,9 @@ type DiscoveredAndroidDevice struct {
 	Serial             string `json:"serial"`
 	State              string `json:"state"`
 	Model              string `json:"model,omitempty"`
+	Manufacturer       string `json:"manufacturer,omitempty"`
+	Brand              string `json:"brand,omitempty"`
+	DeviceCode         string `json:"device_code,omitempty"`
 	Product            string `json:"product,omitempty"`
 	DeviceName         string `json:"device_name,omitempty"`
 	Transport          string `json:"transport,omitempty"` // usb | tcp | emulator
@@ -55,10 +62,24 @@ type DiscoveredAndroidDevice struct {
 	ADBSocket          string `json:"adb_socket,omitempty"`
 	API                string `json:"api_level,omitempty"`
 	AndroidRelease     string `json:"android_release,omitempty"`
+	SecurityPatch      string `json:"security_patch,omitempty"`
+	BuildID            string `json:"build_id,omitempty"`
 	ABI                string `json:"abilist,omitempty"`
 	RootOK             bool   `json:"root_ok"`
+	RootIdentity       string `json:"root_identity,omitempty"`
+	SELinux            string `json:"selinux,omitempty"`
 	PlayStoreInstalled bool   `json:"play_store_installed"`
 	FridaOK            bool   `json:"frida_ok"`
+	FridaBinaryPath    string `json:"frida_binary_path,omitempty"`
+	FridaPID           string `json:"frida_pid,omitempty"`
+	SystemCACount      int    `json:"system_ca_count"`
+	BatteryLevel       *int   `json:"battery_level,omitempty"`
+	BatteryCharging    bool   `json:"battery_charging,omitempty"`
+	IPAddress          string `json:"ip_address,omitempty"`
+	HTTPProxy          string `json:"http_proxy,omitempty"`
+	ScreenAwake        *bool  `json:"screen_awake,omitempty"`
+	TopActivity        string `json:"top_activity,omitempty"`
+	ScannedAt          string `json:"scanned_at,omitempty"`
 }
 
 func (s *Server) initAndroidLabSettings() {
@@ -753,7 +774,7 @@ func (s *Server) enumerateAndroidDevices(ctx context.Context, preferredSocket st
 			}
 			var propMu sync.Mutex
 			var pWG sync.WaitGroup
-			pWG.Add(7)
+			pWG.Add(8)
 			go func() {
 				defer pWG.Done()
 				if m := getP("ro.product.model"); m != "" {
@@ -795,9 +816,11 @@ func (s *Server) enumerateAndroidDevices(ctx context.Context, preferredSocket st
 			go func() {
 				defer pWG.Done()
 				if idOut, idErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "su -c id 2>/dev/null || id"); idErr == nil {
-					ok := strings.Contains(string(idOut), "uid=0")
+					idStr := strings.TrimSpace(string(idOut))
+					ok := strings.Contains(idStr, "uid=0")
 					propMu.Lock()
 					devices[slot].RootOK = ok
+					devices[slot].RootIdentity = idStr
 					propMu.Unlock()
 				}
 			}()
@@ -809,6 +832,32 @@ func (s *Server) enumerateAndroidDevices(ctx context.Context, preferredSocket st
 					devices[slot].PlayStoreInstalled = ok
 					propMu.Unlock()
 				}
+			}()
+			go func() {
+				defer pWG.Done()
+				telemScript := `echo "ARTEX_MFG=$(getprop ro.product.manufacturer)"` + "\n" +
+					`echo "ARTEX_BRAND=$(getprop ro.product.brand)"` + "\n" +
+					`echo "ARTEX_DEV=$(getprop ro.product.device)"` + "\n" +
+					`echo "ARTEX_PATCH=$(getprop ro.build.version.security_patch)"` + "\n" +
+					`echo "ARTEX_BUILD=$(getprop ro.build.display.id)"` + "\n" +
+					`echo "ARTEX_SELINUX=$(getenforce 2>/dev/null)"` + "\n" +
+					`echo "ARTEX_PROXY=$(settings get global http_proxy 2>/dev/null)"` + "\n" +
+					`echo "ARTEX_CA=$(ls /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts 2>/dev/null | wc -l)"` + "\n" +
+					`FB=""; for p in /data/local/tmp/frida-server* /data/adb/modules/*frida*/frida-server* /data/adb/frida-server* /system/bin/frida-server; do if [ -x "$p" ]; then FB="$p"; break; fi; done` + "\n" +
+					`echo "ARTEX_FBIN=$FB"` + "\n" +
+					`echo "ARTEX_FPID=$(pgrep -f '[f]rida-server' 2>/dev/null | head -n1 || pidof frida-server 2>/dev/null)"` + "\n" +
+					`echo "ARTEX_IP=$(ip -4 -o addr show 2>/dev/null | awk '$2 != "lo" {print $4; exit}' | cut -d/ -f1)"` + "\n" +
+					`echo "ARTEX_BAT=$(dumpsys battery 2>/dev/null | awk '/level:/{l=$2} /AC powered:/{ac=$3} /USB powered:/{usb=$3} END{print l":"ac":"usb}')"` + "\n" +
+					`echo "ARTEX_WAKE=$(dumpsys power 2>/dev/null | grep -m1 'mWakefulness=' | tr -d '\r')"` + "\n" +
+					`echo "ARTEX_TOP=$(dumpsys activity activities 2>/dev/null | grep -E 'mResumedActivity|topResumedActivity' | head -n1 | tr -d '\r')"`
+				tOut, tErr := s.runAndroidLabADB(ctx, devCfg, 3*time.Second, "shell", telemScript)
+				if tErr != nil && len(tOut) == 0 {
+					return
+				}
+				propMu.Lock()
+				applyAndroidDeviceTelemetry(&devices[slot], string(tOut))
+				devices[slot].ScannedAt = time.Now().UTC().Format(time.RFC3339)
+				propMu.Unlock()
 			}()
 			pWG.Wait()
 		}(slot, dev, sock)
@@ -933,21 +982,31 @@ func (s *Server) bootstrapRootedFridaServer(ctx context.Context, cfg agent.Andro
 		return false, "no executable frida-server found under /data/local/tmp or /data/adb"
 	}
 
-	listenFlag := ""
+	listenFlag := fmt.Sprintf("-l 127.0.0.1:%d ", port)
 	if !isEmulator && strings.Contains(cfg.Serial, ":") && cfg.ADBSocket == "" {
 		// Physical Wi-Fi phone reached across container egress_net needs 0.0.0.0 listener.
 		listenFlag = fmt.Sprintf("-l 0.0.0.0:%d ", port)
 	}
-	startCmd := fmt.Sprintf(`su -c 'pkill -f frida-server 2>/dev/null || true; nohup %s %s-D </dev/null >/dev/null 2>&1 &'`, binPath, listenFlag)
+	// Bracket pattern `[f]rida-server` stops pkill from matching this shell's own cmdline (exit 143).
+	startCmd := fmt.Sprintf(
+		`su -c 'pkill -f "[f]rida-server" 2>/dev/null || killall -q frida-server 2>/dev/null || true; sleep 0.2; if command -v setsid >/dev/null 2>&1; then setsid %s %s-D </dev/null >/dev/null 2>&1 & else nohup %s %s-D </dev/null >/dev/null 2>&1 & fi'`,
+		binPath, listenFlag, binPath, listenFlag,
+	)
 	if _, sErr := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", startCmd); sErr != nil {
 		return false, fmt.Sprintf("failed to launch %s: %v", binPath, sErr)
 	}
 	select {
 	case <-ctx.Done():
 		return false, ctx.Err().Error()
-	case <-time.After(800 * time.Millisecond):
+	case <-time.After(900 * time.Millisecond):
 	}
-	return true, fmt.Sprintf("started %s", binPath)
+	chkOut, _ := s.runAndroidLabADB(ctx, cfg, 3*time.Second, "shell", `pgrep -f "[f]rida-server" 2>/dev/null || pidof frida-server 2>/dev/null || true`)
+	pid := strings.TrimSpace(string(chkOut))
+	if pid == "" {
+		verOut, verErr := s.runAndroidLabADB(ctx, cfg, 3*time.Second, "shell", fmt.Sprintf(`su -c '%s --version' 2>&1`, binPath))
+		return false, fmt.Sprintf("%s exited immediately after launch (%s %v)", binPath, strings.TrimSpace(string(verOut)), verErr)
+	}
+	return true, fmt.Sprintf("started %s (pid %s)", binPath, strings.Fields(pid)[0])
 }
 
 func (s *Server) syncAndroidLab(w http.ResponseWriter, r *http.Request) {
@@ -1598,5 +1657,745 @@ func (s *Server) androidLabPlaygroundRun(w http.ResponseWriter, r *http.Request)
 		"ok":     err == nil,
 		"event":  ev,
 		"output": outStr,
+	})
+}
+
+
+func applyAndroidDeviceTelemetry(dev *DiscoveredAndroidDevice, raw string) {
+	if dev == nil || raw == "" {
+		return
+	}
+	for _, ln := range strings.Split(raw, "\n") {
+		ln = strings.TrimSpace(ln)
+		k, v, ok := strings.Cut(ln, "=")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch k {
+		case "ARTEX_MFG":
+			if v != "" {
+				dev.Manufacturer = v
+			}
+		case "ARTEX_BRAND":
+			if v != "" {
+				dev.Brand = v
+			}
+		case "ARTEX_DEV":
+			if v != "" {
+				dev.DeviceCode = v
+			}
+		case "ARTEX_PATCH":
+			if v != "" {
+				dev.SecurityPatch = v
+			}
+		case "ARTEX_BUILD":
+			if v != "" {
+				dev.BuildID = v
+			}
+		case "ARTEX_SELINUX":
+			if v != "" {
+				dev.SELinux = v
+			}
+		case "ARTEX_PROXY":
+			if v == "null" || v == ":0" {
+				dev.HTTPProxy = ""
+			} else {
+				dev.HTTPProxy = v
+			}
+		case "ARTEX_CA":
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				dev.SystemCACount = n
+			}
+		case "ARTEX_FBIN":
+			if v != "" {
+				dev.FridaBinaryPath = v
+			}
+		case "ARTEX_FPID":
+			if fields := strings.Fields(v); len(fields) > 0 {
+				dev.FridaPID = fields[0]
+				dev.FridaOK = true
+			}
+		case "ARTEX_IP":
+			if v != "" {
+				dev.IPAddress = v
+			}
+		case "ARTEX_BAT":
+			parts := strings.Split(v, ":")
+			if len(parts) >= 1 && parts[0] != "" {
+				if lvl, err := strconv.Atoi(strings.TrimSpace(parts[0])); err == nil && lvl >= 0 && lvl <= 100 {
+					dev.BatteryLevel = &lvl
+				}
+			}
+			if len(parts) >= 3 {
+				dev.BatteryCharging = strings.EqualFold(parts[1], "true") || strings.EqualFold(parts[2], "true")
+			}
+		case "ARTEX_WAKE":
+			if v != "" {
+				awake := strings.Contains(strings.ToLower(v), "awake")
+				dev.ScreenAwake = &awake
+			}
+		case "ARTEX_TOP":
+			if v != "" {
+				for _, tok := range strings.Fields(v) {
+					if strings.Contains(tok, "/") && !strings.Contains(tok, "=") {
+						dev.TopActivity = strings.TrimSuffix(tok, "}")
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+// AndroidDeviceActionSpec describes a pushable operational action exposed in Settings.
+type AndroidDeviceActionSpec struct {
+	ID               string `json:"id"`
+	Label            string `json:"label"`
+	Description      string `json:"description"`
+	Category         string `json:"category"` // frida | network | app | forensics | device
+	RequiresRoot     bool   `json:"requires_root"`
+	AvdOnly          bool   `json:"avd_only,omitempty"`
+	NeedsParam       bool   `json:"needs_param,omitempty"`
+	ParamKey         string `json:"param_key,omitempty"`
+	ParamLabel       string `json:"param_label,omitempty"`
+	ParamPlaceholder string `json:"param_placeholder,omitempty"`
+}
+
+// AndroidDeviceActionResult holds the execution result of one pushed device action.
+type AndroidDeviceActionResult struct {
+	ID         string `json:"id"`
+	Label      string `json:"label"`
+	OK         bool   `json:"ok"`
+	Command    string `json:"command,omitempty"`
+	Output     string `json:"output,omitempty"`
+	Error      string `json:"error,omitempty"`
+	DurationMS int64  `json:"duration_ms"`
+}
+
+func androidDeviceActionCatalog() []AndroidDeviceActionSpec {
+	return []AndroidDeviceActionSpec{
+		{
+			ID:           "start_frida",
+			Label:        "启动 frida-server 并转发端口",
+			Description:  "安全重启 Root 设备上的 frida-server 守护进程，建立 adb forward 并通过 frida-ps 验证连通性。",
+			Category:     "frida",
+			RequiresRoot: true,
+		},
+		{
+			ID:           "stop_frida",
+			Label:        "停止 frida-server",
+			Description:  "停止手机上正在运行的 frida-server 进程。",
+			Category:     "frida",
+			RequiresRoot: true,
+		},
+		{
+			ID:          "apply_proxy",
+			Label:       "下发并启用 MITM 代理",
+			Description: "建立 adb reverse 反向隧道并将设备全局 HTTP 代理切换至 ARTEX / Burp / 自定义代理。",
+			Category:    "network",
+		},
+		{
+			ID:          "clear_proxy",
+			Label:       "清除设备全局 HTTP 代理",
+			Description: "将 Android global http_proxy 重置为直连 (:0)。",
+			Category:    "network",
+		},
+		{
+			ID:          "push_ca_cert",
+			Label:       "推送 ARTEX MITM 根证书到手机",
+			Description: "将 mitmproxy-ca-cert.pem 推送到 /sdcard/Download/artex-ca.crt，并在已 Root 设备同步 <hash>.0 信任证书。",
+			Category:    "network",
+		},
+		{
+			ID:          "keep_awake",
+			Label:       "USB 调试常亮防休眠",
+			Description: "执行 svc power stayon usb，防止测试期间手机锁屏导致 USB / ADB 断连。",
+			Category:    "device",
+		},
+		{
+			ID:               "launch_app",
+			Label:            "启动目标应用",
+			Description:      "通过 monkey Launcher Intent 在手机前台拉起指定包名应用。",
+			Category:         "app",
+			NeedsParam:       true,
+			ParamKey:         "package",
+			ParamLabel:       "应用包名 (Package)",
+			ParamPlaceholder: "com.example.app",
+		},
+		{
+			ID:               "force_stop_app",
+			Label:            "强行停止目标应用",
+			Description:      "执行 am force-stop，在 Frida spawn 或洁净会话前清理应用进程。",
+			Category:         "app",
+			NeedsParam:       true,
+			ParamKey:         "package",
+			ParamLabel:       "应用包名 (Package)",
+			ParamPlaceholder: "com.example.app",
+		},
+		{
+			ID:               "pull_apk",
+			Label:            "提取目标应用 Base + Split APK",
+			Description:      "通过 pm path 查找真机安装路径并将全部 APK 分片拉取到 ARTEX 服务端工作区。",
+			Category:         "app",
+			NeedsParam:       true,
+			ParamKey:         "package",
+			ParamLabel:       "应用包名 (Package)",
+			ParamPlaceholder: "com.example.app",
+		},
+		{
+			ID:               "install_apk",
+			Label:            "向手机推送并安装 APK",
+			Description:      "将 ARTEX 工作区内的 APK 文件推送安装到设备并授予全部运行时权限 (-r -d -g)。",
+			Category:         "app",
+			NeedsParam:       true,
+			ParamKey:         "apk_path",
+			ParamLabel:       "服务端 APK 路径",
+			ParamPlaceholder: "uploads/target.apk 或 /app/data/android_pulled/.../base.apk",
+		},
+		{
+			ID:               "inspect_storage",
+			Label:            "检查应用私有存储目录",
+			Description:      "以 Root 权限列出 /data/data/<pkg>/shared_prefs、databases 与 files。",
+			Category:         "forensics",
+			RequiresRoot:     true,
+			NeedsParam:       true,
+			ParamKey:         "package",
+			ParamLabel:       "应用包名 (Package)",
+			ParamPlaceholder: "com.example.app",
+		},
+		{
+			ID:               "fire_deeplink",
+			Label:            "向手机推送 Deep Link Intent",
+			Description:      "触发 android.intent.action.VIEW，验证自定义 Scheme 或 App Link 路由。",
+			Category:         "app",
+			NeedsParam:       true,
+			ParamKey:         "uri",
+			ParamLabel:       "Deep Link URI",
+			ParamPlaceholder: "myapp://auth/callback?token=test",
+		},
+		{
+			ID:          "logcat_tail",
+			Label:       "抓取最新 Logcat 快照",
+			Description: "提取设备最近 80 行系统与应用日志用于快速排障。",
+			Category:    "forensics",
+		},
+		{
+			ID:          "load_avd_snapshot",
+			Label:       "恢复 AVD 基线快照",
+			Description: "仅适用于 AOSP AVD 模拟器，一键回滚到已配置的干净基线快照。",
+			Category:    "device",
+			AvdOnly:     true,
+		},
+	}
+}
+
+func (s *Server) getAndroidLabDeviceActions(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, 200, map[string]any{
+		"ok":      true,
+		"actions": androidDeviceActionCatalog(),
+	})
+}
+
+func (s *Server) resolveARTEXDataDir() string {
+	if s != nil {
+		if strings.TrimSpace(s.dataDir) != "" {
+			return strings.TrimSpace(s.dataDir)
+		}
+		if s.m != nil && strings.TrimSpace(s.m.dir) != "" {
+			return strings.TrimSpace(s.m.dir)
+		}
+	}
+	return os.TempDir()
+}
+
+func (s *Server) resolveARTEXMitmCAPath() string {
+	baseDir := s.resolveARTEXDataDir()
+	candidates := []string{
+		strings.TrimSpace(os.Getenv("ARTEX_MITM_CA_PATH")),
+		filepath.Join(baseDir, "traffic", "_ca", "mitmproxy-ca-cert.pem"),
+		filepath.Join(baseDir, "traffic", "_ca", "mitmproxy-ca-cert.cer"),
+		filepath.Join(baseDir, "_ca", "mitmproxy-ca-cert.pem"),
+		"/app/data/traffic/_ca/mitmproxy-ca-cert.pem",
+	}
+	for _, p := range candidates {
+		if p == "" {
+			continue
+		}
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Size() > 0 {
+			return p
+		}
+	}
+	return ""
+}
+
+func androidCASubjectHashFilename(pemData []byte) (string, error) {
+	for len(pemData) > 0 {
+		var blk *pem.Block
+		blk, pemData = pem.Decode(pemData)
+		if blk == nil {
+			break
+		}
+		if blk.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil {
+			return "", err
+		}
+		sum := md5.Sum(cert.RawSubject)
+		h := binary.LittleEndian.Uint32(sum[:4])
+		return fmt.Sprintf("%08x.0", h), nil
+	}
+	return "", fmt.Errorf("no X509 certificate block found in PEM")
+}
+
+func resolveSafeARTEXAPKPath(rawPath, baseDir string) (string, error) {
+	p := strings.TrimSpace(rawPath)
+	if p == "" || strings.ContainsAny(p, ";|&`$()<>\"\n\r\x00") {
+		return "", fmt.Errorf("invalid apk_path")
+	}
+	if !strings.HasSuffix(strings.ToLower(p), ".apk") {
+		return "", fmt.Errorf("apk_path must end with .apk")
+	}
+	cleanBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", err
+	}
+	candidate := p
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(cleanBase, p)
+	}
+	absCand, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", err
+	}
+	realCand, err := filepath.EvalSymlinks(absCand)
+	if err != nil {
+		return "", fmt.Errorf("APK file not accessible: %w", err)
+	}
+	st, err := os.Stat(realCand)
+	if err != nil || st.IsDir() {
+		return "", fmt.Errorf("APK path must reference an existing file")
+	}
+	allowedRoots := []string{cleanBase, os.TempDir()}
+	if realBase, bErr := filepath.EvalSymlinks(cleanBase); bErr == nil {
+		allowedRoots = append(allowedRoots, realBase)
+	}
+	if realTmp, tErr := filepath.EvalSymlinks(os.TempDir()); tErr == nil {
+		allowedRoots = append(allowedRoots, realTmp)
+	}
+	inside := false
+	for _, root := range allowedRoots {
+		rel, rErr := filepath.Rel(root, realCand)
+		if rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			inside = true
+			break
+		}
+	}
+	if !inside {
+		return "", fmt.Errorf("apk_path must reside inside ARTEX data directory (%s)", cleanBase)
+	}
+	return realCand, nil
+}
+
+func (s *Server) pushAndroidLabDeviceActions(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Serial     string            `json:"serial"`
+		ADBSocket  string            `json:"adb_socket"`
+		DeviceMode string            `json:"device_mode"`
+		FridaPort  int               `json:"frida_port"`
+		ProxyMode  string            `json:"proxy_mode"`
+		ProxyURL   string            `json:"proxy_url"`
+		Actions    []string          `json:"actions"`
+		Params     map[string]string `json:"params"`
+		TaskID     int64             `json:"task_id"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if len(req.Actions) == 0 {
+		writeErr(w, 400, "select at least one action to push")
+		return
+	}
+	if !isValidADBToken(req.Serial) || !isValidADBToken(req.ADBSocket) {
+		writeErr(w, 400, "invalid serial or adb_socket")
+		return
+	}
+
+	cfg := agent.CurrentAndroidLabConfig()
+	if strings.TrimSpace(req.Serial) != "" {
+		cfg.Serial = strings.TrimSpace(req.Serial)
+	}
+	if req.ADBSocket != "" {
+		cfg.ADBSocket = strings.TrimSpace(req.ADBSocket)
+	}
+	if strings.TrimSpace(req.DeviceMode) != "" {
+		cfg.DeviceMode = strings.ToLower(strings.TrimSpace(req.DeviceMode))
+	}
+	if req.FridaPort > 0 && req.FridaPort <= 65535 {
+		cfg.FridaPort = req.FridaPort
+	}
+	if strings.TrimSpace(req.ProxyMode) != "" {
+		cfg.ProxyMode = strings.ToLower(strings.TrimSpace(req.ProxyMode))
+	}
+	if strings.TrimSpace(req.ProxyURL) != "" {
+		cfg.ProxyURL = strings.TrimSpace(req.ProxyURL)
+	}
+	cfg = agent.NormalizeAndroidLabConfig(cfg)
+	if cfg.Serial == "" {
+		writeErr(w, 400, "no target Android device serial configured; scan and select a device first")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	// Verify device state and type up-front
+	stOut, stErr := s.runAndroidLabADB(ctx, cfg, 5*time.Second, "get-state")
+	if stErr != nil || strings.TrimSpace(string(stOut)) != "device" {
+		writeErr(w, 502, fmt.Sprintf("target device %s not ready (%s %v)", cfg.Serial, strings.TrimSpace(string(stOut)), stErr))
+		return
+	}
+	isEmu := strings.HasPrefix(strings.ToLower(cfg.Serial), "emulator-") || cfg.DeviceMode == "avd"
+	if qOut, qErr := s.runAndroidLabADB(ctx, cfg, 3*time.Second, "shell", "getprop", "ro.kernel.qemu"); qErr == nil {
+		if strings.TrimSpace(string(qOut)) == "1" {
+			isEmu = true
+		} else if !strings.HasPrefix(strings.ToLower(cfg.Serial), "emulator-") {
+			isEmu = false
+		}
+	}
+
+	catalog := androidDeviceActionCatalog()
+	specMap := make(map[string]AndroidDeviceActionSpec, len(catalog))
+	for _, spec := range catalog {
+		specMap[spec.ID] = spec
+	}
+	noShellMeta := func(val string) bool {
+		return !strings.ContainsAny(val, ";|&`$()<>\"\n\r\x00")
+	}
+
+	seen := map[string]bool{}
+	var ordered []string
+	for _, rawID := range req.Actions {
+		id := strings.ToLower(strings.TrimSpace(rawID))
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ordered = append(ordered, id)
+	}
+
+	results := make([]AndroidDeviceActionResult, 0, len(ordered))
+	allOK := true
+	baseDir := s.resolveARTEXDataDir()
+
+	for _, id := range ordered {
+		spec, known := specMap[id]
+		if !known {
+			results = append(results, AndroidDeviceActionResult{
+				ID:    id,
+				Label: id,
+				OK:    false,
+				Error: "unknown action id",
+			})
+			allOK = false
+			continue
+		}
+		startedAt := time.Now()
+		res := AndroidDeviceActionResult{
+			ID:    spec.ID,
+			Label: spec.Label,
+		}
+
+		switch spec.ID {
+		case "start_frida":
+			fridaTarget, useForward := resolveFridaTargetForConfig(cfg, isEmu)
+			started, note := s.bootstrapRootedFridaServer(ctx, cfg, isEmu)
+			if useForward {
+				_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "forward", fmt.Sprintf("tcp:%d", cfg.FridaPort), fmt.Sprintf("tcp:%d", cfg.FridaPort))
+			}
+			fOut, fErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+				Program: "frida-ps",
+				Args:    []string{"-H", fridaTarget},
+				Env:     agent.AndroidLabExecEnv(cfg),
+				Timeout: 6 * time.Second,
+			})
+			res.Command = fmt.Sprintf("adb forward tcp:%d tcp:%d && frida-ps -H %s", cfg.FridaPort, cfg.FridaPort, fridaTarget)
+			if started && fErr == nil && strings.Contains(string(fOut), "PID") {
+				cnt := max(0, len(strings.Split(strings.TrimSpace(string(fOut)), "\n"))-2)
+				res.OK = true
+				res.Output = fmt.Sprintf("%s; frida-ps verified %d running processes on %s", note, cnt, fridaTarget)
+			} else {
+				res.OK = false
+				errText := strings.TrimSpace(string(fOut))
+				if errText == "" && fErr != nil {
+					errText = fErr.Error()
+				}
+				res.Error = fmt.Sprintf("%s (%s)", note, errText)
+			}
+
+		case "stop_frida":
+			res.Command = `adb shell "su -c 'pkill -f \"[f]rida-server\" 2>/dev/null || killall -q frida-server 2>/dev/null || true'"`
+			out, err := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", `su -c 'pkill -f "[f]rida-server" 2>/dev/null || killall -q frida-server 2>/dev/null || true'`)
+			if err != nil {
+				res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
+			} else {
+				res.OK = true
+				res.Output = "stopped frida-server on device"
+			}
+
+		case "apply_proxy":
+			proxyAddr, proxyPort := agent.ResolveAndroidProxyTarget(cfg)
+			if proxyAddr == "" || proxyPort <= 0 {
+				res.Error = "proxy_mode is off or proxy_url is empty"
+			} else {
+				_, _ = s.runAndroidLabADB(ctx, cfg, 5*time.Second, "reverse", fmt.Sprintf("tcp:%d", proxyPort), fmt.Sprintf("tcp:%d", proxyPort))
+				out, err := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", "settings", "put", "global", "http_proxy", proxyAddr)
+				res.Command = fmt.Sprintf("adb reverse tcp:%d tcp:%d && adb shell settings put global http_proxy %s", proxyPort, proxyPort, proxyAddr)
+				if err != nil {
+					res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
+				} else {
+					res.OK = true
+					res.Output = fmt.Sprintf("global http_proxy wired -> %s", proxyAddr)
+				}
+			}
+
+		case "clear_proxy":
+			res.Command = "adb shell settings put global http_proxy :0"
+			out, err := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", "settings", "put", "global", "http_proxy", ":0")
+			if err != nil {
+				res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
+			} else {
+				res.OK = true
+				res.Output = "reset device global http_proxy to :0"
+			}
+
+		case "push_ca_cert":
+			caPath := s.resolveARTEXMitmCAPath()
+			if caPath == "" {
+				res.Error = "ARTEX MITM CA file not found (mitmproxy-ca-cert.pem); start Traffic Agent first"
+			} else {
+				res.Command = fmt.Sprintf("adb push %s /sdcard/Download/artex-ca.crt", caPath)
+				out, err := s.runAndroidLabADB(ctx, cfg, 10*time.Second, "push", caPath, "/sdcard/Download/artex-ca.crt")
+				if err != nil {
+					res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
+				} else {
+					notes := []string{"pushed /sdcard/Download/artex-ca.crt"}
+					if rawPEM, rErr := os.ReadFile(caPath); rErr == nil {
+						if hashName, hErr := androidCASubjectHashFilename(rawPEM); hErr == nil {
+							tmpDev := "/data/local/tmp/" + hashName
+							if _, tpErr := s.runAndroidLabADB(ctx, cfg, 8*time.Second, "push", caPath, tmpDev); tpErr == nil {
+								syncCmd := fmt.Sprintf(
+									`su -c 'mkdir -p /data/misc/user/0/cacerts-added && cp %s /data/misc/user/0/cacerts-added/%s && chmod 644 /data/misc/user/0/cacerts-added/%s && chown system:system /data/misc/user/0/cacerts-added/%s 2>/dev/null; for d in /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts; do if [ -w "$d" ] && cp %s "$d/%s" 2>/dev/null; then chmod 644 "$d/%s"; echo "SYNCED:$d/%s"; fi; done'`,
+									tmpDev, hashName, hashName, hashName, tmpDev, hashName, hashName, hashName,
+								)
+								if sOut, sErr := s.runAndroidLabADB(ctx, cfg, 8*time.Second, "shell", syncCmd); sErr == nil {
+									notes = append(notes, fmt.Sprintf("synced %s (%s)", hashName, strings.TrimSpace(string(sOut))))
+								} else {
+									notes = append(notes, fmt.Sprintf("user store staged %s (install via Settings or AlwaysTrustUserCerts reboot if system store read-only)", hashName))
+								}
+							}
+						}
+					}
+					res.OK = true
+					res.Output = strings.Join(notes, "; ")
+				}
+			}
+
+		case "keep_awake":
+			res.Command = "adb shell svc power stayon usb"
+			out, err := s.runAndroidLabADB(ctx, cfg, 5*time.Second, "shell", "svc", "power", "stayon", "usb")
+			if err != nil {
+				res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
+			} else {
+				res.OK = true
+				res.Output = "enabled USB stay-awake mode (svc power stayon usb)"
+			}
+
+		case "launch_app":
+			pkg := strings.TrimSpace(req.Params["package"])
+			if !agent.IsValidAndroidPackageName(pkg) {
+				res.Error = "valid package parameter is required (e.g. com.example.app)"
+			} else {
+				res.Command = fmt.Sprintf("adb shell monkey -p %s -c android.intent.category.LAUNCHER 1", pkg)
+				out, err := s.runAndroidLabADB(ctx, cfg, 10*time.Second, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1")
+				if err != nil {
+					res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
+				} else {
+					res.OK = true
+					res.Output = strings.TrimSpace(string(out))
+				}
+			}
+
+		case "force_stop_app":
+			pkg := strings.TrimSpace(req.Params["package"])
+			if !agent.IsValidAndroidPackageName(pkg) {
+				res.Error = "valid package parameter is required"
+			} else {
+				res.Command = fmt.Sprintf("adb shell am force-stop %s", pkg)
+				out, err := s.runAndroidLabADB(ctx, cfg, 8*time.Second, "shell", "am", "force-stop", pkg)
+				if err != nil {
+					res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
+				} else {
+					res.OK = true
+					res.Output = "force-stopped " + pkg
+				}
+			}
+
+		case "pull_apk":
+			pkg := strings.TrimSpace(req.Params["package"])
+			if !agent.IsValidAndroidPackageName(pkg) {
+				res.Error = "valid package parameter is required"
+			} else {
+				pmOut, pmErr := s.runAndroidLabADB(ctx, cfg, 10*time.Second, "shell", "pm", "path", pkg)
+				if pmErr != nil || !strings.Contains(string(pmOut), "package:") {
+					res.Error = fmt.Sprintf("package %s not installed (%s)", pkg, strings.TrimSpace(string(pmOut)))
+				} else {
+					destDir := filepath.Join(baseDir, "android_pulled", pkg)
+					if req.TaskID > 0 {
+						destDir = filepath.Join(baseDir, "tasks", strconv.FormatInt(req.TaskID, 10), "uploads", "apk_pulled_"+pkg)
+					}
+					if mkErr := os.MkdirAll(destDir, 0o750); mkErr != nil {
+						res.Error = mkErr.Error()
+					} else {
+						var pulled []string
+						for _, ln := range strings.Split(string(pmOut), "\n") {
+							ln = strings.TrimSpace(ln)
+							if !strings.HasPrefix(ln, "package:") {
+								continue
+							}
+							devPath := strings.TrimSpace(strings.TrimPrefix(ln, "package:"))
+							if devPath == "" || !noShellMeta(devPath) {
+								continue
+							}
+							localFile := filepath.Join(destDir, filepath.Base(devPath))
+							if _, pErr := s.runAndroidLabADB(ctx, cfg, 25*time.Second, "pull", devPath, localFile); pErr == nil {
+								pulled = append(pulled, localFile)
+							}
+						}
+						res.Command = fmt.Sprintf("adb shell pm path %s && adb pull <splits> %s", pkg, destDir)
+						if len(pulled) == 0 {
+							res.Error = "failed to pull any APK splits"
+						} else {
+							res.OK = true
+							res.Output = fmt.Sprintf("pulled %d APK file(s) to %s", len(pulled), destDir)
+						}
+					}
+				}
+			}
+
+		case "install_apk":
+			apkResolved, pErr := resolveSafeARTEXAPKPath(req.Params["apk_path"], baseDir)
+			if pErr != nil {
+				res.Error = pErr.Error()
+			} else {
+				res.Command = fmt.Sprintf("adb install -r -d -g %s", apkResolved)
+				out, err := s.runAndroidLabADB(ctx, cfg, 40*time.Second, "install", "-r", "-d", "-g", apkResolved)
+				if err != nil {
+					res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
+				} else {
+					res.OK = true
+					res.Output = strings.TrimSpace(string(out))
+				}
+			}
+
+		case "inspect_storage":
+			pkg := strings.TrimSpace(req.Params["package"])
+			if !agent.IsValidAndroidPackageName(pkg) {
+				res.Error = "valid package parameter is required"
+			} else {
+				res.Command = fmt.Sprintf("adb shell \"su -c 'ls -la /data/data/%s/shared_prefs /data/data/%s/databases /data/data/%s/files 2>/dev/null'\"", pkg, pkg, pkg)
+				out, err := s.runAndroidLabADB(ctx, cfg, 10*time.Second, "shell", fmt.Sprintf("su -c 'ls -la /data/data/%s/shared_prefs /data/data/%s/databases /data/data/%s/files 2>/dev/null'", pkg, pkg, pkg))
+				if err != nil && len(out) == 0 {
+					res.Error = err.Error()
+				} else {
+					res.OK = true
+					res.Output = strings.TrimSpace(string(out))
+					if res.Output == "" {
+						res.Output = "(empty or inaccessible private data dirs)"
+					}
+				}
+			}
+
+		case "fire_deeplink":
+			uri := strings.TrimSpace(req.Params["uri"])
+			if uri == "" || !noShellMeta(uri) {
+				res.Error = "valid Deep Link uri parameter is required"
+			} else {
+				res.Command = fmt.Sprintf("adb shell am start -W -a android.intent.action.VIEW -d '%s'", uri)
+				out, err := s.runAndroidLabADB(ctx, cfg, 10*time.Second, "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", uri)
+				if err != nil {
+					res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
+				} else {
+					res.OK = true
+					res.Output = strings.TrimSpace(string(out))
+				}
+			}
+
+		case "logcat_tail":
+			res.Command = "adb logcat -d -t 80"
+			out, err := s.runAndroidLabADB(ctx, cfg, 8*time.Second, "logcat", "-d", "-t", "80")
+			if err != nil {
+				res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
+			} else {
+				res.OK = true
+				res.Output = strings.TrimSpace(string(out))
+			}
+
+		case "load_avd_snapshot":
+			if !isEmu {
+				res.Error = "target is a physical device; AVD snapshots apply only to emulators"
+			} else {
+				snapName := cfg.SnapshotName
+				if !reSafeSnapshotName.MatchString(snapName) {
+					snapName = "clean_rooted_base"
+				}
+				res.Command = "adb emu avd snapshot load " + snapName
+				out, err := s.runAndroidLabADB(ctx, cfg, 25*time.Second, "emu", "avd", "snapshot", "load", snapName)
+				if err != nil {
+					res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
+				} else {
+					res.OK = true
+					res.Output = strings.TrimSpace(string(out))
+				}
+			}
+		}
+
+		res.DurationMS = time.Since(startedAt).Milliseconds()
+		if !res.OK {
+			allOK = false
+		}
+		results = append(results, res)
+
+		evStatus := "success"
+		snippet := res.Output
+		if !res.OK {
+			evStatus = "blocked"
+			snippet = res.Error
+		}
+		agent.PublishAndroidLiveEvent(agent.AndroidLiveEvent{
+			TaskID:        req.TaskID,
+			Kind:          "action_event",
+			Phase:         "DeviceAction",
+			Title:         res.Label,
+			What:          fmt.Sprintf("Pushed action %s to %s.", res.ID, cfg.Serial),
+			Command:       res.Command,
+			Status:        evStatus,
+			OutputSnippet: snippet,
+			Package:       strings.TrimSpace(req.Params["package"]),
+		})
+	}
+
+	// Refresh live telemetry and probe state immediately after pushing actions.
+	devices, _, _ := s.enumerateAndroidDevices(ctx, cfg.ADBSocket)
+	probe := s.runAndroidLabProbe(ctx, cfg)
+	writeJSON(w, 200, map[string]any{
+		"ok":      allOK,
+		"serial":  cfg.Serial,
+		"results": results,
+		"probe":   probe,
+		"devices": devices,
 	})
 }
