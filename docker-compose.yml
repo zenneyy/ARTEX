@@ -155,6 +155,8 @@ services:
     profiles: ["android"]
     network_mode: host
     user: "0:0"
+    device_cgroup_rules:
+      - "c 189:* rmw"
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
@@ -167,6 +169,7 @@ services:
         exec socat "TCP-LISTEN:5037,bind=$${BIND_IP},fork,reuseaddr" TCP:127.0.0.1:5038
     volumes:
       - /dev/bus/usb:/dev/bus/usb
+      - adb_keys:/root/.android
     restart: unless-stopped
 
 networks:
@@ -179,3 +182,4 @@ volumes:
   artex_secrets:
   runner_ipc:
   patt_corpus:
+  adb_keys:
