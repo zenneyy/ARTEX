@@ -179,13 +179,22 @@ func runADBOnSocket(ctx context.Context, adbSocket string, timeout time.Duration
 	})
 }
 
+func inContainerRuntime() bool {
+	_, err := os.Stat("/.dockerenv")
+	return err == nil
+}
+
 func candidateADBSockets(preferred string) []string {
+	pref := strings.TrimSpace(preferred)
+	envSock := strings.TrimSpace(os.Getenv("ARTEX_ANDROID_ADB_SOCKET"))
 	raw := []string{
-		strings.TrimSpace(preferred),
-		strings.TrimSpace(os.Getenv("ARTEX_ANDROID_ADB_SOCKET")),
-		"",
-		"tcp:host.docker.internal:5037",
+		pref,
+		envSock,
 	}
+	if !inContainerRuntime() || (pref == "" && envSock == "") {
+		raw = append(raw, "")
+	}
+	raw = append(raw, "tcp:host.docker.internal:5037")
 	seen := map[string]bool{}
 	out := make([]string, 0, len(raw))
 	for _, s := range raw {

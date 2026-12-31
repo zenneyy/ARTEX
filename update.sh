@@ -132,8 +132,14 @@ detect_compose_args(){
 }
 
 prepare_android_bridge_if_needed(){
-  if [ "$ENABLE_ANDROID" = "1" ] && command -v adb >/dev/null 2>&1; then
-    adb kill-server 2>/dev/null || true
+  if [ "$ENABLE_ANDROID" = "1" ]; then
+    docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} stop artex-adb >/dev/null 2>&1 || true
+    if command -v adb >/dev/null 2>&1; then
+      adb kill-server 2>/dev/null || true
+    fi
+    if command -v pgrep >/dev/null 2>&1 && pgrep -x adb >/dev/null 2>&1; then
+      run_root pkill -x adb 2>/dev/null || true
+    fi
   fi
 }
 

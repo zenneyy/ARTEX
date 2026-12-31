@@ -221,9 +221,13 @@ install_docker(){
   COMPOSE_ARGS=()
   if [ "$ENABLE_ANDROID" = "1" ]; then
     COMPOSE_ARGS=(--profile android)
+    docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} stop artex-adb >/dev/null 2>&1 || true
     if command -v adb >/dev/null 2>&1; then
       info "Stopping any host adb daemon so isolated artex-adb sidecar owns :5037..."
       adb kill-server 2>/dev/null || true
+    fi
+    if command -v pgrep >/dev/null 2>&1 && pgrep -x adb >/dev/null 2>&1; then
+      run_root pkill -x adb 2>/dev/null || true
     fi
   fi
 
