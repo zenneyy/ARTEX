@@ -62,6 +62,27 @@ func quotePOSIXSingleArg(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
+func (s *Server) putAndroidGlobalSetting(ctx context.Context, cfg agent.AndroidLabConfig, key, value string) ([]byte, error) {
+	if strings.ContainsAny(key, " ;|&`$()<>\"'\t\r\n\x00") || strings.ContainsAny(value, ";|&`$()<>\"'\t\r\n\x00") {
+		return nil, fmt.Errorf("invalid Android setting parameter")
+	}
+	// OEMs like Realme/ColorOS/OPPO/Xiaomi deny `settings put global` from non-root `shell`
+	// with SecurityException: WRITE_SECURE_SETTINGS. Elevate via `su -c` automatically when rooted.
+	out, err := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", "settings", "put", "global", key, value)
+	if err == nil && !strings.Contains(string(out), "SecurityException") && !strings.Contains(string(out), "Permission denial") {
+		return out, nil
+	}
+	suCmd := fmt.Sprintf("su -c %s", quotePOSIXSingleArg("settings put global "+key+" "+value))
+	suOut, suErr := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", suCmd)
+	if suErr == nil && !strings.Contains(string(suOut), "SecurityException") && !strings.Contains(string(suOut), "Permission denial") {
+		return suOut, nil
+	}
+	if len(suOut) > 0 && suErr != nil {
+		return suOut, suErr
+	}
+	return out, err
+}
+
 // DiscoveredAndroidDevice represents an attached Android emulator or rooted physical device
 // enumerated via `adb devices -l` and lightweight property inspection.
 type DiscoveredAndroidDevice struct {
@@ -783,7 +804,7 @@ func (s *Server) enumerateAndroidDevices(ctx context.Context, preferredSocket st
 				Serial:    d.Serial,
 			}
 			getP := func(prop string) string {
-				b, pErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "getprop", prop)
+				b, pErr := s.runAndroidLabADB(ctx, devCfg, 4*time.Second, "shell", "getprop", prop)
 				if pErr != nil {
 					return ""
 				}
@@ -852,7 +873,12 @@ func (s *Server) enumerateAndroidDevices(ctx context.Context, preferredSocket st
 			}()
 			go func() {
 				defer pWG.Done()
-				telemScript := `echo "ARTEX_MFG=$(getprop ro.product.manufacturer)"` + "\n" +
+				telemScript := `echo "ARTEX_MODEL=$(getprop ro.product.model)"` + "\n" +
+					`echo "ARTEX_SDK=$(getprop ro.build.version.sdk)"` + "\n" +
+					`echo "ARTEX_REL=$(getprop ro.build.version.release)"` + "\n" +
+					`echo "ARTEX_ABI=$(getprop ro.product.cpu.abilist)"` + "\n" +
+					`echo "ARTEX_QEMU=$(getprop ro.kernel.qemu)"` + "\n" +
+					`echo "ARTEX_MFG=$(getprop ro.product.manufacturer)"` + "\n" +
 					`echo "ARTEX_BRAND=$(getprop ro.product.brand)"` + "\n" +
 					`echo "ARTEX_DEV=$(getprop ro.product.device)"` + "\n" +
 					`echo "ARTEX_PATCH=$(getprop ro.build.version.security_patch)"` + "\n" +
@@ -862,12 +888,12 @@ func (s *Server) enumerateAndroidDevices(ctx context.Context, preferredSocket st
 					`echo "ARTEX_CA=$(ls /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts 2>/dev/null | wc -l)"` + "\n" +
 					`FB=""; for p in /data/local/tmp/frida-server* /data/adb/modules/*frida*/frida-server* /data/adb/frida-server* /system/bin/frida-server; do if [ -x "$p" ]; then FB="$p"; break; fi; done` + "\n" +
 					`echo "ARTEX_FBIN=$FB"` + "\n" +
-					`echo "ARTEX_FPID=$(pgrep -f '[f]rida-server' 2>/dev/null | head -n1 || pidof frida-server 2>/dev/null)"` + "\n" +
+					`echo "ARTEX_FPID=$(ps -A -o PID,NAME 2>/dev/null | awk '$2 ~ /^frida-server/ {print $1; exit}' || pidof frida-server 2>/dev/null)"` + "\n" +
 					`echo "ARTEX_IP=$(ip -4 -o addr show 2>/dev/null | awk '$2 != "lo" {print $4; exit}' | cut -d/ -f1)"` + "\n" +
 					`echo "ARTEX_BAT=$(dumpsys battery 2>/dev/null | awk '/level:/{l=$2} /AC powered:/{ac=$3} /USB powered:/{usb=$3} END{print l":"ac":"usb}')"` + "\n" +
 					`echo "ARTEX_WAKE=$(dumpsys power 2>/dev/null | grep -m1 'mWakefulness=' | tr -d '\r')"` + "\n" +
 					`echo "ARTEX_TOP=$(dumpsys activity activities 2>/dev/null | grep -E 'mResumedActivity|topResumedActivity' | head -n1 | tr -d '\r')"`
-				tOut, tErr := s.runAndroidLabADB(ctx, devCfg, 3*time.Second, "shell", telemScript)
+				tOut, tErr := s.runAndroidLabADB(ctx, devCfg, 4*time.Second, "shell", telemScript)
 				if tErr != nil && len(tOut) == 0 {
 					return
 				}
@@ -1004,9 +1030,17 @@ func (s *Server) bootstrapRootedFridaServer(ctx context.Context, cfg agent.Andro
 		// Physical Wi-Fi phone reached across container egress_net needs 0.0.0.0 listener.
 		listenFlag = fmt.Sprintf("-l 0.0.0.0:%d ", port)
 	}
-	// Bracket pattern `[f]rida-server` stops pkill from matching this shell's own cmdline (exit 143).
+	// Run pkill in its own command with NO literal `frida-server` anywhere in cmdline
+	// (putting `pkill -f "[f]rida-server"` in the same `sh -c` string as `/data/local/tmp/frida-server`
+	// causes pkill -f to match its own parent shell cmdline and terminate with exit status 143).
+	_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "shell", `su -c 'pkill -f "[f]rida-server" 2>/dev/null || true'`)
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err().Error()
+	case <-time.After(200 * time.Millisecond):
+	}
 	startCmd := fmt.Sprintf(
-		`su -c 'pkill -f "[f]rida-server" 2>/dev/null || killall -q frida-server 2>/dev/null || true; sleep 0.2; if command -v setsid >/dev/null 2>&1; then setsid %s %s-D </dev/null >/dev/null 2>&1 & else nohup %s %s-D </dev/null >/dev/null 2>&1 & fi'`,
+		`su -c 'if command -v setsid >/dev/null 2>&1; then setsid %s %s-D </dev/null >/data/local/tmp/.artex-frida.log 2>&1 & else nohup %s %s-D </dev/null >/data/local/tmp/.artex-frida.log 2>&1 & fi'`,
 		binPath, listenFlag, binPath, listenFlag,
 	)
 	if _, sErr := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", startCmd); sErr != nil {
@@ -1017,11 +1051,12 @@ func (s *Server) bootstrapRootedFridaServer(ctx context.Context, cfg agent.Andro
 		return false, ctx.Err().Error()
 	case <-time.After(900 * time.Millisecond):
 	}
-	chkOut, _ := s.runAndroidLabADB(ctx, cfg, 3*time.Second, "shell", `pgrep -f "[f]rida-server" 2>/dev/null || pidof frida-server 2>/dev/null || true`)
+	chkOut, _ := s.runAndroidLabADB(ctx, cfg, 3*time.Second, "shell", `pgrep -f "[f]rida-server" 2>/dev/null || true`)
 	pid := strings.TrimSpace(string(chkOut))
 	if pid == "" {
+		logOut, _ := s.runAndroidLabADB(ctx, cfg, 3*time.Second, "shell", `cat /data/local/tmp/.artex-frida.log 2>/dev/null || true`)
 		verOut, verErr := s.runAndroidLabADB(ctx, cfg, 3*time.Second, "shell", fmt.Sprintf(`su -c '%s --version' 2>&1`, binPath))
-		return false, fmt.Sprintf("%s exited immediately after launch (%s %v)", binPath, strings.TrimSpace(string(verOut)), verErr)
+		return false, fmt.Sprintf("%s exited after launch (%s; %s %v)", binPath, strings.TrimSpace(string(logOut)), strings.TrimSpace(string(verOut)), verErr)
 	}
 	return true, fmt.Sprintf("started %s (pid %s)", binPath, strings.Fields(pid)[0])
 }
@@ -1232,8 +1267,11 @@ func (s *Server) syncAndroidLab(w http.ResponseWriter, r *http.Request) {
 	if cfg.ProxyMode != "off" {
 		if pAddr, pPort := agent.ResolveAndroidProxyTarget(cfg); pAddr != "" && pPort > 0 {
 			_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "reverse", fmt.Sprintf("tcp:%d", pPort), fmt.Sprintf("tcp:%d", pPort))
-			_, _ = s.runAndroidLabADB(ctx, cfg, 5*time.Second, "shell", "settings", "put", "global", "http_proxy", pAddr)
-			actions = append(actions, fmt.Sprintf("proxy wired -> %s (adb reverse tcp:%d)", pAddr, pPort))
+			if pOut, pErr := s.putAndroidGlobalSetting(ctx, cfg, "http_proxy", pAddr); pErr != nil {
+				actions = append(actions, fmt.Sprintf("proxy reverse tcp:%d wired, global http_proxy failed: %s (%v)", pPort, strings.TrimSpace(string(pOut)), pErr))
+			} else {
+				actions = append(actions, fmt.Sprintf("proxy wired -> %s (adb reverse tcp:%d)", pAddr, pPort))
+			}
 		}
 	}
 
@@ -1397,7 +1435,7 @@ func (s *Server) androidLabProxyAction(w http.ResponseWriter, r *http.Request) {
 
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	if action == "clear" {
-		out, err := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", "settings", "put", "global", "http_proxy", ":0")
+		out, err := s.putAndroidGlobalSetting(ctx, cfg, "http_proxy", ":0")
 		if err != nil {
 			writeErr(w, 502, fmt.Sprintf("clear proxy failed: %s (%v)", strings.TrimSpace(string(out)), err))
 			return
@@ -1422,7 +1460,7 @@ func (s *Server) androidLabProxyAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = s.runAndroidLabADB(ctx, cfg, 5*time.Second, "reverse", fmt.Sprintf("tcp:%d", proxyPort), fmt.Sprintf("tcp:%d", proxyPort))
-	out, err := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", "settings", "put", "global", "http_proxy", proxyAddr)
+	out, err := s.putAndroidGlobalSetting(ctx, cfg, "http_proxy", proxyAddr)
 	if err != nil {
 		writeErr(w, 502, fmt.Sprintf("apply proxy failed: %s (%v)", strings.TrimSpace(string(out)), err))
 		return
@@ -1677,7 +1715,6 @@ func (s *Server) androidLabPlaygroundRun(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-
 func applyAndroidDeviceTelemetry(dev *DiscoveredAndroidDevice, raw string) {
 	if dev == nil || raw == "" {
 		return
@@ -1690,6 +1727,27 @@ func applyAndroidDeviceTelemetry(dev *DiscoveredAndroidDevice, raw string) {
 		}
 		v = strings.TrimSpace(v)
 		switch k {
+		case "ARTEX_MODEL":
+			if dev.Model == "" && v != "" {
+				dev.Model = v
+			}
+		case "ARTEX_SDK":
+			if dev.API == "" && v != "" {
+				dev.API = v
+			}
+		case "ARTEX_REL":
+			if dev.AndroidRelease == "" && v != "" {
+				dev.AndroidRelease = v
+			}
+		case "ARTEX_ABI":
+			if dev.ABI == "" && v != "" {
+				dev.ABI = v
+			}
+		case "ARTEX_QEMU":
+			if v == "1" {
+				dev.IsEmulator = true
+				dev.DeviceKind = "avd"
+			}
 		case "ARTEX_MFG":
 			if v != "" {
 				dev.Manufacturer = v
@@ -2154,8 +2212,8 @@ func (s *Server) pushAndroidLabDeviceActions(w http.ResponseWriter, r *http.Requ
 			}
 
 		case "stop_frida":
-			res.Command = `adb shell "su -c 'pkill -f \"[f]rida-server\" 2>/dev/null || killall -q frida-server 2>/dev/null || true'"`
-			out, err := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", `su -c 'pkill -f "[f]rida-server" 2>/dev/null || killall -q frida-server 2>/dev/null || true'`)
+			res.Command = `adb shell "su -c 'pkill -f \"[f]rida-server\" 2>/dev/null || true'"`
+			out, err := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", `su -c 'pkill -f "[f]rida-server" 2>/dev/null || true'`)
 			if err != nil {
 				res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
 			} else {
@@ -2169,7 +2227,7 @@ func (s *Server) pushAndroidLabDeviceActions(w http.ResponseWriter, r *http.Requ
 				res.Error = "proxy_mode is off or proxy_url is empty"
 			} else {
 				_, _ = s.runAndroidLabADB(ctx, cfg, 5*time.Second, "reverse", fmt.Sprintf("tcp:%d", proxyPort), fmt.Sprintf("tcp:%d", proxyPort))
-				out, err := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", "settings", "put", "global", "http_proxy", proxyAddr)
+				out, err := s.putAndroidGlobalSetting(ctx, cfg, "http_proxy", proxyAddr)
 				res.Command = fmt.Sprintf("adb reverse tcp:%d tcp:%d && adb shell settings put global http_proxy %s", proxyPort, proxyPort, proxyAddr)
 				if err != nil {
 					res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
@@ -2181,7 +2239,7 @@ func (s *Server) pushAndroidLabDeviceActions(w http.ResponseWriter, r *http.Requ
 
 		case "clear_proxy":
 			res.Command = "adb shell settings put global http_proxy :0"
-			out, err := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", "settings", "put", "global", "http_proxy", ":0")
+			out, err := s.putAndroidGlobalSetting(ctx, cfg, "http_proxy", ":0")
 			if err != nil {
 				res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
 			} else {
@@ -2225,10 +2283,21 @@ func (s *Server) pushAndroidLabDeviceActions(w http.ResponseWriter, r *http.Requ
 			res.Command = "adb shell svc power stayon usb"
 			out, err := s.runAndroidLabADB(ctx, cfg, 5*time.Second, "shell", "svc", "power", "stayon", "usb")
 			if err != nil {
+				out, err = s.runAndroidLabADB(ctx, cfg, 5*time.Second, "shell", "su -c 'svc power stayon usb'")
+				if err == nil {
+					res.Command = `adb shell "su -c 'svc power stayon usb'"`
+				} else {
+					out, err = s.putAndroidGlobalSetting(ctx, cfg, "stay_on_while_plugged_in", "2")
+					if err == nil {
+						res.Command = `adb shell "su -c 'settings put global stay_on_while_plugged_in 2'"`
+					}
+				}
+			}
+			if err != nil {
 				res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
 			} else {
 				res.OK = true
-				res.Output = "enabled USB stay-awake mode (svc power stayon usb)"
+				res.Output = "enabled USB stay-awake mode (stay_on_while_plugged_in / svc power stayon usb)"
 			}
 
 		case "launch_app":

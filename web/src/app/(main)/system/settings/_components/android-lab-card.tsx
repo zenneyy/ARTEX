@@ -890,7 +890,7 @@ export function AndroidLabCard() {
               <Badge variant={probe.root_ok ? "secondary" : "outline"}>
                 Root (Magisk/KSU): {probe.root_ok ? "uid=0" : "否"}
               </Badge>
-              <Badge variant={probe.frida_ok ? "secondary" : "outline"}>
+              <Badge key={probe.frida_ok ? "frida-on" : "frida-off"} variant={probe.frida_ok ? "secondary" : "outline"}>
                 Frida: {probe.frida_ok ? `在线 (${probe.frida_process_count ?? 0} 进程)` : "未就绪"}
               </Badge>
               <Badge variant={probe.play_store_installed ? "secondary" : "outline"}>
@@ -905,7 +905,9 @@ export function AndroidLabCard() {
             )}
             {probe.error && <div className="text-destructive">{probe.error}</div>}
             {!probe.frida_ok && probe.frida_error && (
-              <div className="text-amber-600 dark:text-amber-400">Frida: {probe.frida_error}</div>
+              <div key="frida-err" className="text-amber-600 dark:text-amber-400">
+                Frida: {probe.frida_error}
+              </div>
             )}
             {probe.connection_checklist && (!probe.adb_connected || !probe.root_ok) && (
               <div className="space-y-1 border-t pt-2 text-[11px] text-muted-foreground">
