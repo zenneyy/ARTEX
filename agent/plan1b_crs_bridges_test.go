@@ -685,3 +685,64 @@ func TestPlan1B_BuildSynthesizeViableHarness_AutoQueuesBinaryTarget(t *testing.T
 		}
 	}
 }
+
+func TestPlan1B_EmitStaticFindingsToCRS_NativeCLangBinaryPlaneOnly(t *testing.T) {
+	const taskID int64 = 99408
+	CloseTaskCRSRuntime(taskID)
+	defer CloseTaskCRSRuntime(taskID)
+
+	rt := GetTaskCRSRuntime(taskID, nil)
+	ts := NewToolSet(nil, "static-c-emit-test")
+	ts.SetTaskID(taskID)
+	ts.AttachCRSRuntime(rt)
+
+	for _, tc := range []struct {
+		ruleID string
+		sink   string
+	}{
+		{ruleID: "c-cmdi", sink: "system(user_cmd)"},
+		{ruleID: "c-path", sink: "fopen(user_path, \"r\")"},
+		{ruleID: "c-ssrf", sink: "curl_easy_perform(curl_handle)"},
+	} {
+		fwd := emitStaticFindingsToCRS(
+			ts,
+			"sast_scan",
+			"c",
+			tc.ruleID,
+			"src/net.c",
+			42,
+			"recv(fd, buf, n, 0)",
+			tc.sink,
+			[]string{"/api/exec"},
+			"len < 64",
+			false,
+			"C sink candidate",
+		)
+		if len(fwd) == 0 {
+			t.Fatalf("expected harness_synthesis_directive for %s (%s)", tc.ruleID, tc.sink)
+		}
+		for _, item := range fwd {
+			if item["engine"] != "harness_synthesis_directive" || item["plane"] != "binary" || item["language"] != "c" {
+				t.Fatalf("expected binary-plane harness_synthesis_directive for lang=c (%s), got %+v", tc.sink, item)
+			}
+		}
+	}
+	if httpSeeds := rt.DrainHTTPSeeds(20); len(httpSeeds) != 0 {
+		t.Fatalf("lang=c sinks must never emit HTTP seeds, got %+v", httpSeeds)
+	}
+	if eps := rt.DrainEndpoints(20); len(eps) != 0 {
+		t.Fatalf("lang=c sinks must never queue HTTP endpoints, got %+v", eps)
+	}
+	if binSeeds := rt.DrainBinarySeeds(20); len(binSeeds) == 0 {
+		t.Fatalf("expected binary seeds queued from emitStaticFindingsToCRS for native C sinks")
+	}
+	if got := inferPatchVariantLang([]string{"src/net.c", "include/net.h"}); got != "c" {
+		t.Fatalf("inferPatchVariantLang single native lang = %q, want c", got)
+	}
+	if got := inferPatchVariantLang([]string{"src/net.c", "src/parser.cpp"}); !isNativeBinaryLang(got) {
+		t.Fatalf("inferPatchVariantLang mixed native langs = %q, want native lang", got)
+	}
+	if got := inferPatchVariantLang([]string{"src/net.c", "app/views.py"}); got != "" {
+		t.Fatalf("inferPatchVariantLang mixed native+web = %q, want empty", got)
+	}
+}

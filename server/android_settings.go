@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,7 +44,23 @@ var (
 	reSafeSnapshotName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 	reSafeADBToken     = regexp.MustCompile(`^[A-Za-z0-9._:\[\]-]{1,160}$`)
 	reSafePairCode     = regexp.MustCompile(`^[A-Za-z0-9_-]{4,16}$`)
+	reSafeURIScheme    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*$`)
 )
+
+func isSafeAndroidDeepLinkURI(uri string) bool {
+	if uri == "" || strings.ContainsAny(uri, ";|&`$()<>\"' \t\v\f\n\r\x00") {
+		return false
+	}
+	parsed, err := url.Parse(uri)
+	if err != nil || parsed == nil || !reSafeURIScheme.MatchString(parsed.Scheme) {
+		return false
+	}
+	return parsed.Opaque != "" || parsed.Host != "" || parsed.Path != ""
+}
+
+func quotePOSIXSingleArg(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
 
 // DiscoveredAndroidDevice represents an attached Android emulator or rooted physical device
 // enumerated via `adb devices -l` and lightweight property inspection.
@@ -1480,7 +1497,7 @@ func (s *Server) androidLabPlaygroundRun(w http.ResponseWriter, r *http.Request)
 
 	// Reject shell metacharacters in playground parameters strictly.
 	noShellMeta := func(val string) bool {
-		return !strings.ContainsAny(val, ";|&`$()<>\"\n\r\x00")
+		return !strings.ContainsAny(val, ";|&`$()<>\"' \t\v\f\n\r\x00")
 	}
 
 	action := strings.ToLower(strings.TrimSpace(req.Action))
@@ -2073,7 +2090,7 @@ func (s *Server) pushAndroidLabDeviceActions(w http.ResponseWriter, r *http.Requ
 		specMap[spec.ID] = spec
 	}
 	noShellMeta := func(val string) bool {
-		return !strings.ContainsAny(val, ";|&`$()<>\"\n\r\x00")
+		return !strings.ContainsAny(val, ";|&`$()<>\"' \t\v\f\n\r\x00")
 	}
 
 	seen := map[string]bool{}
@@ -2321,11 +2338,12 @@ func (s *Server) pushAndroidLabDeviceActions(w http.ResponseWriter, r *http.Requ
 
 		case "fire_deeplink":
 			uri := strings.TrimSpace(req.Params["uri"])
-			if uri == "" || !noShellMeta(uri) {
+			if !isSafeAndroidDeepLinkURI(uri) {
 				res.Error = "valid Deep Link uri parameter is required"
 			} else {
-				res.Command = fmt.Sprintf("adb shell am start -W -a android.intent.action.VIEW -d '%s'", uri)
-				out, err := s.runAndroidLabADB(ctx, cfg, 10*time.Second, "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", uri)
+				quotedURI := quotePOSIXSingleArg(uri)
+				res.Command = fmt.Sprintf("adb shell am start -W -a android.intent.action.VIEW -d %s", quotedURI)
+				out, err := s.runAndroidLabADB(ctx, cfg, 10*time.Second, "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", quotedURI)
 				if err != nil {
 					res.Error = fmt.Sprintf("%s (%v)", strings.TrimSpace(string(out)), err)
 				} else {

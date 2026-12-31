@@ -740,6 +740,45 @@ func (g *PrimitiveGraph) List() []Primitive {
 	return out
 }
 
+// inferConditionalPrimitiveRequires attaches canonical prerequisites when explicit
+// text cues match conditional scoping (post-auth/admin, internal/vpc/second-order, cache poison),
+// aligned with classifyBurpIssueForGraph. Callers should only apply this to non-verified findings
+// so verified findings never turn into unsatisfied IncompleteChains.
+func inferConditionalPrimitiveRequires(pClass PrimitiveClass, text string) []Requirement {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if low == "" {
+		return nil
+	}
+	isAuthScoped := strings.Contains(low, "authenticated") ||
+		strings.Contains(low, "post-auth") ||
+		strings.Contains(low, "admin only") ||
+		strings.Contains(low, "privileged")
+	isInternalPivot := strings.Contains(low, "internal") ||
+		strings.Contains(low, "vpc") ||
+		strings.Contains(low, "metadata") ||
+		strings.Contains(low, "second-order")
+
+	var reqs []Requirement
+	addReq := func(t, k string) {
+		for _, r := range reqs {
+			if strings.EqualFold(r.Type, t) && strings.EqualFold(r.Key, k) {
+				return
+			}
+		}
+		reqs = append(reqs, Requirement{Type: t, Key: k})
+	}
+
+	if strings.Contains(low, "cache poison") || pClass == ClassCachePoisoning {
+		addReq("CLIENT_EXECUTION", "DOM_SCRIPT_EXECUTION")
+	}
+	if isInternalPivot {
+		addReq("INTERNAL_ACCESS", "INTERNAL_NETWORK")
+	} else if isAuthScoped {
+		addReq("TOKEN", "ADMIN_SESSION")
+	}
+	return reqs
+}
+
 // inferDefaultPrimitiveYields attaches canonical capability outputs when a primitive omits explicit yields
 // so discovered findings can compose automatically into downstream N-hop chains.
 func inferDefaultPrimitiveYields(p *Primitive) {

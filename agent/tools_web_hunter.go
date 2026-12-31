@@ -3747,6 +3747,17 @@ func (t *ToolSet) archiveProofTranscripts(resMap map[string]any) []map[string]an
 	return refs
 }
 
+// isPassiveBurpVerifyIssueType returns true only for read-only/passive verification
+// categories permitted under dry_run mode (never active injection/mutation replays).
+func isPassiveBurpVerifyIssueType(issueType string) bool {
+	switch strings.ToLower(strings.TrimSpace(issueType)) {
+	case "cors", "header", "headers", "info", "disclosure", "tls", "ssl", "generic":
+		return true
+	default:
+		return false
+	}
+}
+
 // webBurpVerifyIssue runs deterministic baseline-vs-proof verification to eliminate false positives,
 // promotes/downgrades Primitive confidence, and persists verified proofs to ARTEX's traffic archive.
 func (t *ToolSet) webBurpVerifyIssue() actool.CoreTool {
@@ -3814,6 +3825,9 @@ func (t *ToolSet) webBurpVerifyIssue() actool.CoreTool {
 				if vErr := verifyProxiedTargetIPs(ctx, t.taskID, in.URL); vErr != nil {
 					return jsonResult(map[string]any{"error": vErr.Error()})
 				}
+			}
+			if (t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun)) && !isPassiveBurpVerifyIssueType(in.IssueType) {
+				return jsonResult(map[string]any{"error": "【Dry-Run 模式拦截】dry-run 模式禁止执行主动漏洞验证 replay (仅允许 cors/header/info/disclosure/tls/ssl/generic)"})
 			}
 			var argsMap map[string]any
 			_ = json.Unmarshal(input, &argsMap)

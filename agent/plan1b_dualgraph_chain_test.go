@@ -631,3 +631,194 @@ func TestPlan1B_CollectMissing_SelfProvidedRequirementNotDropped(t *testing.T) {
 		t.Fatalf("expected MissingRequirements=[TOKEN:ADMIN_SESSION], got %+v", snap.MissingRequirements)
 	}
 }
+
+func TestPlan1B_BuildPrimitiveFromFinding_ConditionalRequiresSafety(t *testing.T) {
+	const taskID int64 = 998707
+	defer CloseTaskCRSRuntime(taskID)
+
+	ts := NewToolSet(nil, "req-test")
+	ts.SetTaskID(taskID)
+
+	obsAuth := ts.buildPrimitiveFromFinding(
+		"auth_bypass",
+		"Post-auth admin only settings leak",
+		"Requires authenticated admin session",
+		"HTTP/1.1 200 OK",
+		"medium",
+		10, 1, 2, nil,
+	)
+	if len(obsAuth.Requires) != 1 || obsAuth.Requires[0].Type != "TOKEN" || obsAuth.Requires[0].Key != "ADMIN_SESSION" {
+		t.Fatalf("expected observed post-auth finding to require TOKEN:ADMIN_SESSION, got %+v", obsAuth.Requires)
+	}
+
+	obsInternal := ts.buildPrimitiveFromFinding(
+		"ssrf",
+		"Internal VPC metadata SSRF",
+		"Reachable via internal pivot",
+		"http://169.254.169.254/",
+		"high",
+		10, 3, 4, nil,
+	)
+	if len(obsInternal.Requires) != 1 || obsInternal.Requires[0].Type != "INTERNAL_ACCESS" || obsInternal.Requires[0].Key != "INTERNAL_NETWORK" {
+		t.Fatalf("expected observed internal finding to require INTERNAL_ACCESS:INTERNAL_NETWORK, got %+v", obsInternal.Requires)
+	}
+
+	obsCache := ts.buildPrimitiveFromFinding(
+		"cache_poisoning",
+		"Web cache poisoning via host header",
+		"Caches response",
+		"X-Cache: hit",
+		"medium",
+		10, 5, 6, nil,
+	)
+	if len(obsCache.Requires) != 1 || obsCache.Requires[0].Type != "CLIENT_EXECUTION" || obsCache.Requires[0].Key != "DOM_SCRIPT_EXECUTION" {
+		t.Fatalf("expected observed cache poisoning finding to require CLIENT_EXECUTION:DOM_SCRIPT_EXECUTION, got %+v", obsCache.Requires)
+	}
+
+	marker := MintValidationMarker(taskID, "validate")
+	ledger := NewToolOutputLedger()
+	ledger.Add(marker)
+	verifiedPrim := ts.buildPrimitiveFromFinding(
+		"auth_bypass",
+		"Post-auth admin only settings leak",
+		"Requires authenticated admin session",
+		"proof "+marker,
+		"high",
+		10, 7, 8, ledger,
+	)
+	if verifiedPrim.Confidence != "verified" {
+		t.Fatalf("expected valid marker to yield verified confidence, got %q", verifiedPrim.Confidence)
+	}
+	if len(verifiedPrim.Requires) != 0 {
+		t.Fatalf("expected verified finding not to receive inferred conditional Requires, got %+v", verifiedPrim.Requires)
+	}
+}
+
+func TestPlan1B_ForgeVerifyChainPoV_VariantFanoutOnPass(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	task, err := d.CreateTask(fmt.Sprintf("p1b-pov-variant-%d", time.Now().UnixNano()), "test chain pov variant fanout", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	t.Cleanup(func() {
+		CleanupTaskBountyGovernor(task.ID)
+		RegisterTaskOODAStores(task.ID, nil, nil, nil)
+		CloseTaskCRSRuntime(task.ID)
+		_ = d.DeleteTask(task.ID)
+	})
+
+	if _, err := SetTaskBountyPolicy(task.ID, guard.BountyScopePolicy{
+		ProgramName:     "DefaultProgram",
+		InScopeDomains:  []string{"127.0.0.1", "localhost", "variant-chain.invalid"},
+		AllowPrivateLab: true,
+	}); err != nil {
+		t.Fatalf("SetTaskBountyPolicy: %v", err)
+	}
+
+	as := d.Assets()
+	srcAssetID, err := as.UpsertEndpoint(db.UpsertEndpointReq{
+		URL:    "https://variant-chain.invalid/api/v1/item/1",
+		Method: "GET",
+		TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatalf("UpsertEndpoint src: %v", err)
+	}
+	simAssetID, err := as.UpsertEndpoint(db.UpsertEndpointReq{
+		URL:    "https://variant-chain.invalid/api/v1/item/2",
+		Method: "GET",
+		TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatalf("UpsertEndpoint sim: %v", err)
+	}
+	t.Cleanup(func() { _, _ = as.DeleteByIDs([]int64{srcAssetID, simAssetID}) })
+
+	prevVarFn := VariantIntentsEnabledFn
+	prevInfoFn := FindingAssetInfoFn
+	prevSimFn := SimilarEndpointsFn
+	prevTechFn := SimilarTechEndpointsFn
+	prevRootFn := TaskRootAndTechsFn
+	t.Cleanup(func() {
+		VariantIntentsEnabledFn = prevVarFn
+		FindingAssetInfoFn = prevInfoFn
+		SimilarEndpointsFn = prevSimFn
+		SimilarTechEndpointsFn = prevTechFn
+		TaskRootAndTechsFn = prevRootFn
+	})
+
+	VariantIntentsEnabledFn = func() bool { return true }
+	FindingAssetInfoFn = func(int64) (string, int64, []string, string, int64, bool) {
+		return "", 0, nil, "", 0, false
+	}
+	SimilarEndpointsFn = func(tid int64, rd string, sh int64, ex int64, lim int) ([]db.Asset, error) {
+		return []db.Asset{{ID: simAssetID, URL: "https://variant-chain.invalid/api/v1/item/2"}}, nil
+	}
+	SimilarTechEndpointsFn = func(int64, []string, int64, int) ([]db.Asset, error) {
+		return nil, nil
+	}
+	TaskRootAndTechsFn = func(int64) (string, []string) {
+		return "variant-chain.invalid", []string{"gin"}
+	}
+
+	exp := d.Exploration(task.ExplorationID)
+	ts := NewToolSet(exp, "chain-variant-test")
+	ts.SetTaskID(task.ID)
+	ts.SetAssetStore(as, d.Companies())
+
+	stepPrim := ts.persistPrimitive(srcAssetID, Primitive{
+		Class:      ClassInfoLeak,
+		Name:       "Token Leak",
+		Confidence: "observed",
+		AssetID:    srcAssetID,
+	}, false)
+	goalPrim := ts.persistPrimitive(srcAssetID, Primitive{
+		Class:      ClassAuthBypass,
+		Name:       "Admin Bypass",
+		Confidence: "observed",
+		AssetID:    srcAssetID,
+	}, false)
+
+	tool := ts.forgeVerifyChainPoV()
+	ledger := NewToolOutputLedger()
+	ctx := WithToolOutputs(context.Background(), ledger, EvidenceVerifyBlock)
+
+	payload, _ := json.Marshal(map[string]any{
+		"title":                   "Variant Chain Check",
+		"chain_goal_primitive_id": goalPrim.ID,
+		"steps": []map[string]any{
+			{"name": "Ping", "method": "GET", "url": srv.URL + "/ping", "primitive_id": stepPrim.ID},
+		},
+		"oracle": map[string]any{
+			"expect_status": []int{200},
+			"json_path":     "ok",
+			"json_equals":   "true",
+		},
+	})
+	res, err := tool.Call(ctx, payload, nil)
+	if err != nil {
+		t.Fatalf("forge_verify_chain_pov call err: %v", err)
+	}
+	var out struct {
+		Verified               bool   `json:"verified"`
+		VariantIntentsDispatched int   `json:"variant_intents_dispatched"`
+		VariantNote            string `json:"variant_note"`
+	}
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+		t.Fatalf("unmarshal response: %v (%s)", err, res.Flatten())
+	}
+	if !out.Verified {
+		t.Fatalf("expected verified=true, got %s", res.Flatten())
+	}
+	if out.VariantIntentsDispatched <= 0 || out.VariantNote == "" {
+		t.Fatalf("expected variant_intents_dispatched > 0 and variant_note set, got %+v", out)
+	}
+}

@@ -762,8 +762,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				// 唯一索引保证不会重复添加；重跑/重试同样是幂等 no-op。
 				// 资产覆盖度功能关闭时不再累积测试范围(分母)。
 				if coverageEnabled {
+					scopeAdded := false
 					for _, a := range assets {
-						_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP)
+						if err := as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP); err == nil {
+							scopeAdded = true
+						}
+					}
+					if scopeAdded && taskID > 0 {
+						notifyTaskScopeChanged(taskID)
 					}
 				}
 			}

@@ -436,3 +436,84 @@ func TestPlanner_StateAttackSurfaceDiscovery_AutoDispatch(t *testing.T) {
 		t.Fatalf("expected deduplicated intent #%d, got %+v", id1, res2)
 	}
 }
+
+func TestChatTailOptionsForTask_And_ChatInTaskAuthContext(t *testing.T) {
+	const tid int64 = 995520
+	RegisterTaskCapability(tid, db.CapabilityLevelUnlimited, db.StealthOff)
+	RegisterTaskProgramProfile(tid, &db.ProgramProfile{
+		ExploitationMode: db.ExploitationModeMaximumDestructive,
+	})
+	t.Cleanup(func() {
+		RegisterTaskCapability(tid, 0, "")
+		RegisterTaskProgramProfile(tid, nil)
+		CleanupTaskBountyGovernor(tid)
+	})
+
+	opts := ChatTailOptionsForTask(tid, db.ExploitationModeMaximumDestructive, PostExFullAuthorized, "/tmp/work")
+	if opts.TaskID != tid || opts.ExploitationMode != db.ExploitationModeMaximumDestructive || opts.PostExPosture != PostExFullAuthorized {
+		t.Fatalf("unexpected ChatTailOptionsForTask: %+v", opts)
+	}
+	capProf, _, mode, posture := resolveTailContext(opts)
+	if !capProf.IsUnlimited || mode != db.ExploitationModeMaximumDestructive || posture != PostExFullAuthorized {
+		t.Fatalf("unexpected resolveTailContext for ChatTailOptionsForTask: cap=%+v mode=%q posture=%q", capProf, mode, posture)
+	}
+
+	sys := chatSystemFor(tid, "pentest", "/tmp/data", "/tmp/work", ProfilePrompt{}, db.ExploitationModeMaximumDestructive, PostExFullAuthorized)
+	if !strings.Contains(sys, "maximum_destructive") {
+		t.Fatalf("expected chatSystemFor to propagate maximum_destructive tail guidance, got: %s", sys)
+	}
+
+	var sawAuth bool
+	var gotEngagementID string
+	var gotSystem string
+	prov := &stubLLMProvider{
+		streamFn: func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+			eng, ok := llmguard.AuthorizedEngagementFromContext(ctx)
+			sawAuth = ok && eng.Authorized
+			gotEngagementID = eng.EngagementID
+			gotSystem = strings.Join(req.System, "\n")
+			return func(yield func(llm.StreamEvent, error) bool) {
+				if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "ok"}, nil) {
+					return
+				}
+				yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+			}
+		},
+	}
+
+	tmp := t.TempDir()
+	tx := transcript.NewStore(tmp)
+	c := NewChatAgent(prov, "m", tmp, tx, 128000)
+	ts := &db.ExplorationStore{}
+	if _, err := c.ChatInTask(context.Background(), "pentest", TaskChatSpec{
+		TaskID:         tid,
+		Goal:           "Verify task-bound pentest auth",
+		Store:          ts,
+		ProgramProfile: &db.ProgramProfile{ExploitationMode: db.ExploitationModeMaximumDestructive},
+		WorkDir:        tmp,
+		SessionID:      "conv-task-pentest",
+	}, "hi", 1, 0, false, nil); err != nil {
+		t.Fatalf("ChatInTask(pentest) err: %v", err)
+	}
+	if !sawAuth || gotEngagementID != fmt.Sprintf("task-%d", tid) {
+		t.Fatalf("expected AuthorizedEngagement(task-%d) in ChatInTask, got ok=%v id=%q", tid, sawAuth, gotEngagementID)
+	}
+	if !strings.Contains(gotSystem, "maximum_destructive") {
+		t.Fatalf("expected ChatInTask system prompt to propagate maximum_destructive tail guidance")
+	}
+}
+
+func TestWorkerScopeNotificationWiring_OnTaskScopeChanged(t *testing.T) {
+	orig := OnTaskScopeChanged
+	t.Cleanup(func() { SetOnTaskScopeChanged(orig) })
+
+	var notified []int64
+	SetOnTaskScopeChanged(func(taskID int64) {
+		notified = append(notified, taskID)
+	})
+	notifyTaskScopeChanged(0)
+	notifyTaskScopeChanged(4242)
+	if len(notified) != 1 || notified[0] != 4242 {
+		t.Fatalf("expected notifyTaskScopeChanged to fire only for positive task IDs, got %v", notified)
+	}
+}

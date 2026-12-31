@@ -105,7 +105,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates tzdata gnupg bubblewrap ripgrep curl wget vim git jq unzip xz-utils \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap tcpdump \
       socat proxychains4 openssh-client awscli imagemagick poppler-utils \
-      build-essential gcc g++ clang llvm make cmake patch pkg-config \
+      build-essential gcc g++ clang lld llvm make cmake patch pkg-config \
       gdb lldb python3-dev python-is-python3 default-jdk maven \
       ruby-full ruby-dev libpcap-dev libxml2-dev libxslt1-dev zlib1g-dev libssl-dev \
       libcurl4-openssl-dev libreadline-dev default-libmysqlclient-dev \
@@ -184,6 +184,7 @@ RUN mkdir -p /opt/uv-tools; \
       impacket \
       frida-tools \
       objection \
+      mitmproxy \
       "git+https://github.com/laramies/theHarvester.git" \
       "git+https://github.com/Tib3rius/AutoRecon.git" \
       "git+https://github.com/epsylon/xsser.git" \

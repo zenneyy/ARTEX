@@ -641,9 +641,19 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 			}
 
 			marker := MintValidationMarker(t.taskID, "povverify")
-			if ledger, _ := ToolOutputsFromContext(ctx); ledger != nil {
+			ledger, _ := ToolOutputsFromContext(ctx)
+			if ledger != nil {
 				ledger.Add(transcript.String() + marker)
 			}
+			var assetIDs []int64
+			seenAsset := map[int64]bool{}
+			addAssetID := func(id int64) {
+				if id > 0 && !seenAsset[id] {
+					seenAsset[id] = true
+					assetIDs = append(assetIDs, id)
+				}
+			}
+			chainVulnClass := strings.TrimSpace(in.Title)
 			if pg := t.PrimitiveGraph(); pg != nil {
 				if !pg.HasStore() && t.ps != nil && t.taskID > 0 {
 					pg.AttachStore(t.taskID, t.ps)
@@ -651,11 +661,20 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 				for _, st := range in.Steps {
 					if pid := strings.TrimSpace(st.PrimitiveID); pid != "" {
 						pg.UpdateConfidence(pid, "verified")
+						if p, ok := pg.Get(pid); ok {
+							addAssetID(p.AssetID)
+						}
 					}
 				}
 				if gid := strings.TrimSpace(in.ChainGoalPrimitiveID); gid != "" {
 					pg.UpdateConfidence(gid, "verified")
 					pg.UpdateState(gid, "consumed")
+					if gp, ok := pg.Get(gid); ok {
+						addAssetID(gp.AssetID)
+						if gp.Class != "" {
+							chainVulnClass = string(gp.Class)
+						}
+					}
 				}
 			}
 			if gid := strings.TrimSpace(in.ChainGoalPrimitiveID); gid != "" {
@@ -664,8 +683,13 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 			if rt := t.CRSRuntime(); rt != nil {
 				rt.EmitEvent("crs_chain_pov_verified", in.Title, marker)
 			}
+			variantCount := 0
+			variantNote := ""
+			if len(assetIDs) > 0 && t.ts != nil && t.as != nil && t.taskID > 0 {
+				variantCount, variantNote = DispatchVariantIntentsWithLedger(t, chainVulnClass, "high", marker+"\n"+transcript.String(), 0, 0, assetIDs, ledger)
+			}
 
-			return jsonResult(map[string]any{
+			resp := map[string]any{
 				"verified":          true,
 				"title":             in.Title,
 				"exploitation_mode": t.EffectiveExploitationMode(),
@@ -674,7 +698,12 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 				"step_results":      stepResults,
 				"transcript":        transcript.String(),
 				"guidance":          "多跳利用链验证通过！请将 proof_marker 与关键实测输出附入 report_finding.evidence 以完成可核验上报与 playbook 沉淀。",
-			})
+			}
+			if variantCount > 0 {
+				resp["variant_intents_dispatched"] = variantCount
+				resp["variant_note"] = variantNote
+			}
+			return jsonResult(resp)
 		},
 	)
 }

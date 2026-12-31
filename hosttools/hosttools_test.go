@@ -176,6 +176,48 @@ func TestCatalogScriptFixes(t *testing.T) {
 	}
 }
 
+func TestDetectBinCandidates_LLDAndMitmproxy(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	InvalidateProbeCache()
+
+	lldTool, ok := Lookup("lld")
+	if !ok {
+		t.Fatal("missing lld")
+	}
+	if lldTool.AvailableInPath() {
+		t.Fatal("expected lld absent in empty PATH")
+	}
+
+	ldName := "ld.lld"
+	if runtime.GOOS == "windows" {
+		ldName = "ld.lld.exe"
+	}
+	if err := os.WriteFile(filepath.Join(dir, ldName), []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	InvalidateProbeCache()
+	if !lldTool.AvailableInPath() {
+		t.Fatalf("expected lld to be detected via %s in PATH", ldName)
+	}
+
+	mitmTool, ok := Lookup("mitmproxy")
+	if !ok {
+		t.Fatal("missing mitmproxy")
+	}
+	dumpName := "mitmdump"
+	if runtime.GOOS == "windows" {
+		dumpName = "mitmdump.exe"
+	}
+	if err := os.WriteFile(filepath.Join(dir, dumpName), []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	InvalidateProbeCache()
+	if !mitmTool.AvailableInPath() {
+		t.Fatalf("expected mitmproxy to be detected via %s in PATH", dumpName)
+	}
+}
+
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
 		if !strings.Contains(s, sub) {

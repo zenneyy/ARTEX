@@ -68,9 +68,10 @@ type PatchReceipt struct {
 	CompilationOutput     string            `json:"compilation_output,omitempty"`
 	TestOutput            string            `json:"test_output,omitempty"`
 	PoVOutput             string            `json:"pov_output,omitempty"`
-	BenchmarkOutput       string            `json:"benchmark_output,omitempty"`
-	Benchmark             *BenchmarkReceipt `json:"benchmark,omitempty"`
-	VerifiedAt            string            `json:"verified_at"`
+	BenchmarkOutput       string              `json:"benchmark_output,omitempty"`
+	Benchmark             *BenchmarkReceipt   `json:"benchmark,omitempty"`
+	DiffFuzz              *DifferentialReport `json:"diff_fuzz,omitempty"`
+	VerifiedAt            string              `json:"verified_at"`
 }
 
 // LLMRepairRequest provides AST/crash/compiler/CPG/diff context for LLM-guided patch synthesis fallback.
@@ -579,6 +580,9 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 					MaxInputs:       maxIn,
 					OutDir:          filepath.Join(outDir, fmt.Sprintf("diff_iter_%d", iter)),
 				})
+				if diffRep != nil {
+					receipt.DiffFuzz = diffRep
+				}
 				if derr != nil || diffRep == nil {
 					lastRepairFeedback = fmt.Sprintf("DIFFERENTIAL_FUZZ_EXEC_ERROR: %v", derr)
 					_ = e.sandboxMgr.DestroySandbox(sbx.ID())

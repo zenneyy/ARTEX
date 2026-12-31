@@ -3313,12 +3313,17 @@ func (t *ToolSet) buildPrimitiveFromFinding(vulnClass, name, summary, evidence, 
 		}
 	}
 	populateHTTPContextHintsFromText(summary+"\n"+evidence, ctxMap)
+	var requires []Requirement
+	if conf != "verified" {
+		requires = inferConditionalPrimitiveRequires(pClass, name+"\n"+summary)
+	}
 	prim := Primitive{
 		Class:      pClass,
 		Name:       name,
 		Confidence: conf,
 		SourceNode: findingNodeID,
 		AssetID:    assetID,
+		Requires:   requires,
 		Context:    ctxMap,
 	}
 	inferDefaultPrimitiveYields(&prim)

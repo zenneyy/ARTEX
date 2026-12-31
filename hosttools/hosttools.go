@@ -142,6 +142,7 @@ type Tool struct {
 	Script string `json:"-"`
 
 	// Detect 指定非 PATH 工具的可用性探测方式：
+	//   bin:name            PATH 中存在可执行文件 name 即可用
 	//   path:/opt/xxx       文件存在即可用
 	//   dir:/opt/SecLists   目录存在即可用
 	//   python:module       python3 能 import 该模块即可用（纯库）
@@ -437,7 +438,7 @@ python3 -m pip install $PIP_BREAK "git+https://github.com/Pennyw0rth/NetExec.git
 
 	// ── CRS 二进制/符号执行/AST/无头浏览器工具链（与 hostFixSystem 对齐） ──
 	{Name: "clang", Purpose: "C/C++ 插桩与 libFuzzer 编译", Kind: KindApt, Category: CatCode, Apt: "clang", Dnf: "clang"},
-	{Name: "lld", Purpose: "LLVM 高速链接器", Kind: KindApt, Category: CatCode, Apt: "lld", Dnf: "lld"},
+	{Name: "lld", Purpose: "LLVM 高速链接器", Kind: KindApt, Category: CatCode, Apt: "lld", Dnf: "lld", Detect: "any:bin:lld,bin:ld.lld,bin:lld-link"},
 	{Name: "gdb", Purpose: "Linux 二进制崩溃调试", Kind: KindApt, Category: CatExploit, Apt: "gdb", Dnf: "gdb"},
 	{Name: "lldb", Purpose: "LLVM 崩溃寄存器调试", Kind: KindApt, Category: CatExploit, Apt: "lldb", Dnf: "lldb"},
 	{Name: "radare2", Purpose: "二进制逆向反汇编(r2)", Kind: KindApt, Category: CatExploit, Apt: "radare2", Dnf: "radare2"},
@@ -465,7 +466,7 @@ curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -o "$TMPD/jazzer.tar.gz
 rm -rf /opt/jazzer && mkdir -p /opt/jazzer && tar -xzf "$TMPD/jazzer.tar.gz" -C /opt/jazzer
 ln -sf /opt/jazzer/jazzer /usr/local/bin/jazzer
 `},
-	{Name: "mitmproxy", Purpose: "HTTPS 拦截与流量重放代理", Kind: KindPip, Category: CatWeb, Pip: "mitmproxy"},
+	{Name: "mitmproxy", Purpose: "HTTPS 拦截与流量重放代理", Kind: KindPip, Category: CatWeb, Pip: "mitmproxy", Detect: "any:bin:mitmproxy,bin:mitmdump,python:mitmproxy"},
 
 	// ── 中间件协议专项 (2026-10-22 调研新增) ──────────────────────────
 	//
@@ -626,14 +627,20 @@ func cachedLookPath(bin string) bool {
 	return ok
 }
 
-// detectOne 判断单个探测表达式（path:/dir:/python:）。
+// detectOne 判断单个探测表达式（bin:/path:/dir:/python:）。
 func detectOne(detect string) bool {
-	if fn := getRemoteDetectFunc(); fn != nil {
-		return cachedRemoteProbe("detect:"+detect, func() bool { return fn(detect) })
-	}
 	kind, target, ok := strings.Cut(detect, ":")
 	if !ok || target == "" {
 		return false
+	}
+	if kind == "bin" {
+		if fn := getRemoteWhichFunc(); fn != nil {
+			return cachedRemoteProbe("which:"+target, func() bool { return fn(target) })
+		}
+		return cachedLookPath(target)
+	}
+	if fn := getRemoteDetectFunc(); fn != nil {
+		return cachedRemoteProbe("detect:"+detect, func() bool { return fn(detect) })
 	}
 	switch kind {
 	case "path", "dir":

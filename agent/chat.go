@@ -103,6 +103,13 @@ func chatSystemWith(agentKey, dataDir, workDir string, pp ProfilePrompt) string 
 	return out
 }
 
+func chatSystemFor(taskID int64, agentKey, dataDir, workDir string, pp ProfilePrompt, mode string, posture PostExPosture) string {
+	out, _ := RuntimeSystem(agentKey, DefaultPromptFor(agentKey),
+		chatVars{DataDir: dataDir, WorkDir: workDir, Now: nowStr()}, pp,
+		ChatTailOptionsForTask(taskID, mode, posture, workDir))
+	return out
+}
+
 // chatVars carries the runtime variables a custom agent's prompt may reference.
 // DataDir (server data root), WorkDir (session working directory), and Now
 // (server wall-clock, refreshed each turn) are universal.

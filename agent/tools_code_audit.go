@@ -910,7 +910,7 @@ func (t *ToolSet) taintSpec() actool.CoreTool {
 				return actool.Errorf(fmt.Sprintf("写入规则失败：%v", err)), nil
 			}
 			candRoutes := extractCandidateRoutesFromTexts(sources, sinks)
-			forwarded := forwardStaticSinksToFuzzers(t, "taint_spec", sources, sinks, candRoutes)
+			forwarded := forwardStaticSinksToFuzzersWithLang(t, "taint_spec", lang, sources, sinks, candRoutes)
 			emitStaticFindingsToCRS(t, "taint_spec", lang, ruleID, "", 0, strings.Join(sources, "; "), strings.Join(sinks, "; "), candRoutes, "", false, a.Message)
 			outMap := map[string]any{
 				"rule_id":     ruleID,
@@ -1505,7 +1505,8 @@ func (t *ToolSet) patchVariants() actool.CoreTool {
 				sinkLines = append(sinkLines, pl.Text)
 			}
 			candRoutes := extractCandidateRoutesFromTexts(varPatterns, sinkLines)
-			forwarded := forwardStaticSinksToFuzzers(t, "patch_variants", varPatterns, sinkLines, candRoutes)
+			patchLang := inferPatchVariantLang(parsed.Files)
+			forwarded := forwardStaticSinksToFuzzersWithLang(t, "patch_variants", patchLang, varPatterns, sinkLines, candRoutes)
 			for i, cp := range copyPaste {
 				if i >= 12 {
 					break
@@ -1907,6 +1908,30 @@ func traceKey(p codeTracePath) string {
 
 var reAuditParamName = regexp.MustCompile(`(?i)(?:getParameter|getHeader|args\.get|form\.get|\$_(?:GET|POST|REQUEST|COOKIE)|(?:req|request)\.(?:query|body|params))\[?["'\.]?([A-Za-z0-9_.-]{1,40})`)
 
+func inferPatchVariantLang(files []string) string {
+	var unique []string
+	seen := map[string]bool{}
+	for _, f := range files {
+		l := codeLangByExt[strings.ToLower(filepath.Ext(strings.TrimSpace(f)))]
+		if l != "" && !seen[l] {
+			seen[l] = true
+			unique = append(unique, l)
+		}
+	}
+	if len(unique) == 1 {
+		return unique[0]
+	}
+	if len(unique) > 1 {
+		for _, l := range unique {
+			if !isNativeBinaryLang(l) {
+				return ""
+			}
+		}
+		return unique[0]
+	}
+	return ""
+}
+
 func emitStaticFindingsToCRS(
 	t *ToolSet,
 	sourceTool, lang, ruleID, file string,
@@ -1920,7 +1945,7 @@ func emitStaticFindingsToCRS(
 	if t == nil {
 		return nil
 	}
-	plane, sinkClass, httpTmpl := classifyStaticSink(sinkExpr + " " + ruleID + " " + summary)
+	plane, sinkClass, httpTmpl := classifyStaticSink(sinkExpr+" "+ruleID+" "+summary, lang)
 	if sinkClass == "GENERIC_SINK" {
 		lowRule := strings.ToLower(ruleID + " " + summary + " " + sinkExpr)
 		switch {
@@ -1936,6 +1961,10 @@ func emitStaticFindingsToCRS(
 			plane, sinkClass, httpTmpl = "http", "TRAVERSAL", "../../../../../../etc/passwd"
 		case strings.Contains(lowRule, "deser") || strings.Contains(lowRule, "xxe"):
 			plane, sinkClass, httpTmpl = "http", "DESER_XXE", "<!DOCTYPE x [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><x>&xxe;</x>"
+		}
+		if isNativeBinaryLang(lang) {
+			plane = "binary"
+			httpTmpl = ""
 		}
 	}
 	param := "input"
@@ -2028,5 +2057,5 @@ func emitStaticFindingsToCRS(
 		},
 	}, false)
 
-	return forwardStaticSinksToFuzzers(t, sourceTool, []string{sourceExpr}, []string{sinkExpr}, routes)
+	return forwardStaticSinksToFuzzersWithLang(t, sourceTool, lang, []string{sourceExpr}, []string{sinkExpr}, routes)
 }

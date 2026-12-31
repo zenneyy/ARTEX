@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmguard"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -138,7 +140,17 @@ func (c *ChatAgent) ChatInTask(ctx context.Context, agentKey string, spec TaskCh
 			base = append(base, tsx.viewImage())
 		}
 		tools, def, cleanup = AugmentTools(ctx, agentKey, base)
-		sysPrompt = chatSystemWith(agentKey, c.workDir, spec.WorkDir, ProfilePromptFrom(ctx)) + StealthPromptBlock(EffectiveCapabilityProfile(spec.TaskID))
+		engID := "chat-" + agentKey
+		if spec.TaskID > 0 {
+			engID = fmt.Sprintf("task-%d", spec.TaskID)
+		} else if s := strings.TrimSpace(spec.SessionID); s != "" {
+			engID = s
+		}
+		ctx = llmguard.WithAuthorizedEngagement(ctx, llmguard.AuthorizedEngagement{
+			Authorized:   true,
+			EngagementID: engID,
+		})
+		sysPrompt = chatSystemFor(spec.TaskID, agentKey, c.workDir, spec.WorkDir, ProfilePromptFrom(ctx), tsx.EffectiveExploitationMode(), tsx.ResolvePostExPosture()) + StealthPromptBlock(EffectiveCapabilityProfile(spec.TaskID))
 		if spec.TaskID > 0 {
 			sysPrompt += fmt.Sprintf("\n\n**已关联任务上下文 (#%d)**\n- 任务目标：%s\n- 当前交互会话直接共享该任务的资产库、探索图、ProgramProfile（ExploitationMode=%s）、CRS 运行时与 TaskBlackboard 失败记忆/已验证绕过策略；发现的新漏洞、事实或绕过经验可直接持久化到本任务。",
 				spec.TaskID, spec.Goal, tsx.EffectiveExploitationMode())

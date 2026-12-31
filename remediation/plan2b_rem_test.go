@@ -211,3 +211,111 @@ func TestPlan2B_VFSMaterializeHardlinksUnmodifiedAndIsolatesStaged(t *testing.T)
 		t.Fatalf("deleted file on physical disk should remain intact: %v", err)
 	}
 }
+
+func TestPlan2B_PatchReceiptDiffFuzzPopulated(t *testing.T) {
+	tmpDir := t.TempDir()
+	skillRoot := filepath.Join(tmpDir, "skills")
+	remScripts := filepath.Join(skillRoot, "remediation", "scripts")
+	fuzzScripts := filepath.Join(skillRoot, "fuzz-brain", "scripts")
+	if err := os.MkdirAll(remScripts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(fuzzScripts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeSynth := `import json
+print(json.dumps({
+    "status": "success",
+    "unified_diff": "--- a/target.c\n+++ b/target.c\n@@ -1,1 +1,1 @@\n-int f() { return 0; }\n+int f() { return 1; }\n",
+    "patch_file": "",
+    "patched_hash": "hash1"
+}))
+`
+	if err := os.WriteFile(filepath.Join(remScripts, "patch_synthesizer.py"), []byte(fakeSynth), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeDiffFuzz := `import json, sys
+if any("out_fail" in a for a in sys.argv):
+    print(json.dumps({
+        "status": "success",
+        "mode": "stdin",
+        "total_inputs_tested": 16,
+        "regression_detected": False,
+        "incomplete_fix_detected": True,
+        "divergence_count": 2,
+        "incomplete_fix_seeds": ["seed_a.bin"],
+        "divergence_details": ["pov triggered crash"],
+        "execution_time_sec": 0.12
+    }))
+else:
+    print(json.dumps({
+        "status": "success",
+        "mode": "stdin",
+        "total_inputs_tested": 24,
+        "regression_detected": False,
+        "incomplete_fix_detected": False,
+        "divergence_count": 0,
+        "execution_time_sec": 0.08
+    }))
+`
+	if err := os.WriteFile(filepath.Join(fuzzScripts, "differential_fuzzer.py"), []byte(fakeDiffFuzz), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_SKILL_DIR", skillRoot)
+
+	srcFile := filepath.Join(tmpDir, "target.c")
+	if err := os.WriteFile(srcFile, []byte("int f() { return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Non-ELF/PE sentinel avoids triggering BenchmarkGate while still giving RunDifferentialFuzz a target path.
+	binFile := filepath.Join(tmpDir, "target_artifact")
+	if err := os.WriteFile(binFile, []byte("ARTEX_TEST_TARGET"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewRemediationEngine(nil)
+	outPass := filepath.Join(tmpDir, "out_pass")
+	receiptPass, err := eng.VerifyDualCriteria(context.Background(), PatchRequest{
+		SourceFile:          srcFile,
+		TargetBinary:        binFile,
+		VulnClass:           "custom",
+		FaultLine:           1,
+		EnableDiffFuzz:      true,
+		MaxRepairIterations: 1,
+		OutDir:              outPass,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDualCriteria pass case failed: %v", err)
+	}
+	if !receiptPass.DualVerified {
+		t.Fatalf("expected DualVerified=true, got receipt=%+v", receiptPass)
+	}
+	if receiptPass.DiffFuzz == nil {
+		t.Fatalf("expected receipt.DiffFuzz populated, got nil")
+	}
+	if receiptPass.DiffFuzz.TotalInputsTested != 24 || receiptPass.DiffFuzz.DivergenceCount != 0 || receiptPass.DiffFuzz.IncompleteFixDetected {
+		t.Fatalf("unexpected DiffFuzz report: %+v", receiptPass.DiffFuzz)
+	}
+
+	outFail := filepath.Join(tmpDir, "out_fail")
+	receiptFail, err := eng.VerifyDualCriteria(context.Background(), PatchRequest{
+		SourceFile:          srcFile,
+		TargetBinary:        binFile,
+		VulnClass:           "custom",
+		FaultLine:           1,
+		EnableDiffFuzz:      true,
+		MaxRepairIterations: 1,
+		OutDir:              outFail,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDualCriteria counterexample case failed: %v", err)
+	}
+	if receiptFail.DualVerified {
+		t.Fatalf("expected DualVerified=false on diff-fuzz incomplete fix")
+	}
+	if receiptFail.DiffFuzz == nil || !receiptFail.DiffFuzz.IncompleteFixDetected || receiptFail.DiffFuzz.DivergenceCount != 2 {
+		t.Fatalf("expected counterexample DiffFuzz populated on PatchReceipt, got %+v", receiptFail.DiffFuzz)
+	}
+}

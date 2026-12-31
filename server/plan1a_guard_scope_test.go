@@ -233,3 +233,33 @@ func TestMCPGetPresets_GatesMissingHexStrike(t *testing.T) {
 		}
 	}
 }
+
+func TestAndroidDeepLinkURIValidationAndQuoting(t *testing.T) {
+	valid := []string{
+		"myapp://open/profile?id=42",
+		"https://app.example.com/callback?next=home",
+	}
+	for _, u := range valid {
+		if !isSafeAndroidDeepLinkURI(u) {
+			t.Fatalf("expected valid deep link URI %q to be accepted", u)
+		}
+		quoted := quotePOSIXSingleArg(u)
+		if !strings.HasPrefix(quoted, "'") || !strings.HasSuffix(quoted, "'") {
+			t.Fatalf("expected POSIX single-quoted URI, got %q", quoted)
+		}
+	}
+	invalid := []string{
+		"",
+		"myapp://open profile",
+		"myapp://open'id=1",
+		"myapp://open;id=1",
+		"javascript:alert(1)`id`",
+		"/relative/path",
+		"1bad://host",
+	}
+	for _, u := range invalid {
+		if isSafeAndroidDeepLinkURI(u) {
+			t.Fatalf("expected unsafe deep link URI %q to be rejected", u)
+		}
+	}
+}

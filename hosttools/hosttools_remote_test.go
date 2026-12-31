@@ -29,4 +29,16 @@ func TestN10_RemoteWhichAndDetectHooks(t *testing.T) {
 	if !(Tool{Name: "zeep", Detect: "python:remote_only_mod"}).AvailableInPath() {
 		t.Fatal("expected remote detect hook to resolve python module")
 	}
+
+	SetRemoteWhichFunc(func(bin string) bool {
+		return bin == "ld.lld" || bin == "mitmdump"
+	})
+	lldTool, ok := Lookup("lld")
+	if !ok || !lldTool.AvailableInPath() {
+		t.Fatal("expected lld Detect bin:ld.lld to use remote which hook")
+	}
+	mitmTool, ok := Lookup("mitmproxy")
+	if !ok || !mitmTool.AvailableInPath() {
+		t.Fatal("expected mitmproxy Detect bin:mitmdump to use remote which hook")
+	}
 }

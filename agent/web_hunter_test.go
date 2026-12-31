@@ -872,6 +872,11 @@ func TestWebHunter_DiagnosticNoCircuitTripAndOASTFallbackAndDryRunPreflight(t *t
 		t.Fatalf("expected web_burp_verify_issue GET on excluded path to be blocked by preflightProgramHTTP, got: %s", verExcl.Flatten())
 	}
 
+	verSQLiGet, _ := ts.webBurpVerifyIssue().Call(ctx, json.RawMessage(`{"issue_type":"sqli","url":"https://example.com/search?q=1","method":"GET"}`), nil)
+	if !strings.Contains(verSQLiGet.Flatten(), "Dry-Run") && !strings.Contains(verSQLiGet.Flatten(), "dry-run") {
+		t.Fatalf("expected web_burp_verify_issue GET sqli under dryRun to be blocked, got: %s", verSQLiGet.Flatten())
+	}
+
 	contractExcl, _ := ts.apiContract().Call(ctx, json.RawMessage(`{"url":"https://example.com/admin/openapi.json"}`), nil)
 	if !strings.Contains(contractExcl.Flatten(), "excluded") {
 		t.Fatalf("expected api_contract to enforce preflightProgramHTTP excluded rules, got: %s", contractExcl.Flatten())

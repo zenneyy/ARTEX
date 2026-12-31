@@ -64,6 +64,11 @@ func ChatTailOptionsFor(mode string, posture PostExPosture, workDir string) Tail
 	return TailOptions{WorkDir: workDir, ExploitationMode: mode, PostExPosture: posture}
 }
 
+// ChatTailOptionsForTask builds task-, mode-, and posture-aware conversational agent tail options.
+func ChatTailOptionsForTask(taskID int64, mode string, posture PostExPosture, workDir string) TailOptions {
+	return TailOptions{TaskID: taskID, WorkDir: workDir, ExploitationMode: mode, PostExPosture: posture}
+}
+
 // GoalsTailOptions builds the one-shot goals decomposer's tail options. goalScope
 // is true only when a task plus an asset library are in context.
 func GoalsTailOptions(goalScope bool) TailOptions {
