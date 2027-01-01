@@ -2,9 +2,11 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -116,6 +118,13 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 	mode := "watch"
 	streaming := true
 	fps := 2
+	refreshScreenCh := make(chan struct{}, 1)
+	triggerScreenRefresh := func() {
+		select {
+		case refreshScreenCh <- struct{}{}:
+		default:
+		}
+	}
 	var logcatCancel context.CancelFunc
 
 	stopLogcat := func() {
@@ -254,8 +263,8 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 			stateMu.Unlock()
 			if curFPS < 1 {
 				curFPS = 1
-			} else if curFPS > 4 {
-				curFPS = 4
+			} else if curFPS > 15 {
+				curFPS = 15
 			}
 			interval := time.Second / time.Duration(curFPS)
 			if !doStream {
@@ -268,8 +277,11 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 			}
 
 			cfg := agent.CurrentAndroidLabConfig()
-			frameOut, fErr := s.runAndroidLabADB(ctx, cfg, 5*time.Second, "exec-out", "screencap", "-p")
-			if fErr != nil || len(frameOut) < 64 || string(frameOut[:4]) != "\x89PNG" {
+			frameOut, fErr := s.runAndroidLabADBBinary(ctx, cfg, 5*time.Second, "exec-out", "screencap", "-p")
+			if pngIdx := bytes.Index(frameOut, []byte("\x89PNG\r\n\x1a\n")); pngIdx > 0 {
+				frameOut = frameOut[pngIdx:]
+			}
+			if fErr != nil || len(frameOut) < 64 || !bytes.HasPrefix(frameOut, []byte("\x89PNG")) {
 				msg := "Android device screen unavailable (check ADB / run Sync in Android Lab Settings)"
 				if fErr != nil {
 					msg = fErr.Error()
@@ -281,6 +293,7 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 				select {
 				case <-ctx.Done():
 					return
+				case <-refreshScreenCh:
 				case <-time.After(2 * time.Second):
 				}
 				continue
@@ -300,6 +313,7 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 			select {
 			case <-ctx.Done():
 				return
+			case <-refreshScreenCh:
 			case <-time.After(interval):
 			}
 		}
@@ -354,8 +368,8 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 			f := in.FPS
 			if f < 1 {
 				f = 1
-			} else if f > 4 {
-				f = 4
+			} else if f > 15 {
+				f = 15
 			}
 			stateMu.Lock()
 			fps = f
@@ -365,6 +379,9 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 				stateMu.Lock()
 				streaming = *in.Enabled
 				stateMu.Unlock()
+				if *in.Enabled {
+					triggerScreenRefresh()
+				}
 			}
 		case "logcat_start":
 			startLogcat(strings.TrimSpace(in.Package))
@@ -375,7 +392,7 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 			curMode := mode
 			stateMu.Unlock()
 			if curMode != "control" {
-				_ = sendJSON(map[string]any{"type": "error", "error": "switch to Take Control mode before interacting with the AVD"})
+				_ = sendJSON(map[string]any{"type": "error", "error": "switch to Take Control mode before interacting with the Android device"})
 				continue
 			}
 			cfg := agent.CurrentAndroidLabConfig()
@@ -394,11 +411,12 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 			stateMu.Lock()
 			maxW, maxH := dispW, dispH
 			stateMu.Unlock()
+			var inputErr error
 			switch cmd {
 			case "tap":
 				x := clampCoord(in.X, maxW)
 				y := clampCoord(in.Y, maxH)
-				_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "shell", "input", "tap", strconv.Itoa(x), strconv.Itoa(y))
+				inputErr = s.runAndroidInputCmd(ctx, cfg, "tap", strconv.Itoa(x), strconv.Itoa(y))
 			case "swipe":
 				dur := in.DurMs
 				if dur < 50 || dur > 2000 {
@@ -408,20 +426,55 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 				y1 := clampCoord(in.Y, maxH)
 				x2 := clampCoord(in.X2, maxW)
 				y2 := clampCoord(in.Y2, maxH)
-				_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "shell", "input", "swipe",
+				inputErr = s.runAndroidInputCmd(ctx, cfg, "swipe",
 					strconv.Itoa(x1), strconv.Itoa(y1), strconv.Itoa(x2), strconv.Itoa(y2), strconv.Itoa(dur))
 			case "keyevent":
 				kc, ok := allowedAndroidKeyEvents[strings.ToUpper(strings.TrimSpace(in.KeyCode))]
 				if ok {
-					_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "shell", "input", "keyevent", kc)
+					inputErr = s.runAndroidInputCmd(ctx, cfg, "keyevent", kc)
 				}
 			case "text":
 				txt := strings.TrimSpace(in.Text)
 				if txt != "" && len(txt) <= 256 && !strings.ContainsAny(txt, "\r\n\x00'`\";|&$()<>\\*?[]~{}#!") {
 					escaped := strings.ReplaceAll(txt, " ", "%s")
-					_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "shell", "input", "text", escaped)
+					inputErr = s.runAndroidInputCmd(ctx, cfg, "text", escaped)
 				}
+			}
+			if inputErr != nil {
+				_ = sendJSON(map[string]any{"type": "error", "error": inputErr.Error()})
+			} else {
+				triggerScreenRefresh()
 			}
 		}
 	}
+}
+
+func (s *Server) runAndroidInputCmd(ctx context.Context, cfg agent.AndroidLabConfig, inputArgs ...string) error {
+	adbArgs := append([]string{"shell", "input"}, inputArgs...)
+	out, err := s.runAndroidLabADB(ctx, cfg, 4*time.Second, adbArgs...)
+	txt := strings.TrimSpace(string(out))
+	isPermDenied := strings.Contains(txt, "SecurityException") ||
+		strings.Contains(txt, "Permission denial") ||
+		strings.Contains(txt, "INJECT_EVENTS")
+	if err == nil && !isPermDenied {
+		return nil
+	}
+	quotedArgs := make([]string, 0, len(inputArgs)+1)
+	quotedArgs = append(quotedArgs, "input")
+	for _, a := range inputArgs {
+		quotedArgs = append(quotedArgs, quotePOSIXSingleArg(a))
+	}
+	suCmd := fmt.Sprintf("su -c %s", quotePOSIXSingleArg(strings.Join(quotedArgs, " ")))
+	suOut, suErr := s.runAndroidLabADB(ctx, cfg, 4*time.Second, "shell", suCmd)
+	suTxt := strings.TrimSpace(string(suOut))
+	if suErr == nil && !strings.Contains(suTxt, "SecurityException") && !strings.Contains(suTxt, "Permission denial") {
+		return nil
+	}
+	if isPermDenied {
+		return fmt.Errorf("input %s blocked by OEM INJECT_EVENTS policy (enable 'Disable permission monitoring' in Developer Options or verify Magisk root)", strings.Join(inputArgs, " "))
+	}
+	if suErr != nil {
+		return fmt.Errorf("input %s failed: %s (%v)", strings.Join(inputArgs, " "), suTxt, suErr)
+	}
+	return fmt.Errorf("input %s failed: %s (%v)", strings.Join(inputArgs, " "), txt, err)
 }

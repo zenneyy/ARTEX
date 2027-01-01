@@ -222,6 +222,25 @@ func (s *Server) runAndroidLabADB(ctx context.Context, cfg agent.AndroidLabConfi
 	})
 }
 
+func (s *Server) runAndroidLabADBBinary(ctx context.Context, cfg agent.AndroidLabConfig, timeout time.Duration, args ...string) ([]byte, error) {
+	cfg = agent.NormalizeAndroidLabConfig(cfg)
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	fullArgs := make([]string, 0, len(args)+2)
+	if cfg.Serial != "" {
+		fullArgs = append(fullArgs, "-s", cfg.Serial)
+	}
+	fullArgs = append(fullArgs, args...)
+	return sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+		Program:      "adb",
+		Args:         fullArgs,
+		Env:          agent.AndroidLabExecEnv(cfg),
+		Timeout:      timeout,
+		BinaryOutput: true,
+	})
+}
+
 func runADBOnSocket(ctx context.Context, adbSocket string, timeout time.Duration, args ...string) ([]byte, error) {
 	if timeout <= 0 {
 		timeout = 4 * time.Second
@@ -1558,6 +1577,23 @@ func (s *Server) androidLabPlaygroundRun(w http.ResponseWriter, r *http.Request)
 		} else {
 			cmdStr = "adb shell monkey -p com.android.vending -c android.intent.category.LAUNCHER 1"
 			out, err = s.runAndroidLabADB(ctx, cfg, 10*time.Second, "shell", "monkey", "-p", "com.android.vending", "-c", "android.intent.category.LAUNCHER", "1")
+			lowOut := strings.ToLower(string(out))
+			if err != nil || strings.Contains(lowOut, "monkey aborted") || strings.Contains(lowOut, "no activities found") {
+				// OEM ROMs (ColorOS/Realme/MIUI) sometimes block monkey or resolve Play Store better via resolved launcher activity.
+				fbCmd := `su -c 'act=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.android.vending 2>/dev/null | tail -n1); if [ -n "$act" ] && [ "$act" != "No activity found" ]; then am start -n "$act"; else am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.android.vending; fi'`
+				fbOut, fbErr := s.runAndroidLabADB(ctx, cfg, 10*time.Second, "shell", fbCmd)
+				if fbErr == nil && !strings.Contains(string(fbOut), "Error:") {
+					out, err = fbOut, nil
+					cmdStr = "adb shell su -c 'am start ... com.android.vending'"
+				} else if err == nil {
+					if fbErr != nil {
+						err = fbErr
+						out = fbOut
+					} else {
+						err = fmt.Errorf("failed to launch Play Store: %s", strings.TrimSpace(string(out)))
+					}
+				}
+			}
 			title = "Opened Google Play Store"
 			what = "Launched Google Play Store so you can sign into your test Google account via Take Control and save clean_rooted_base."
 		}

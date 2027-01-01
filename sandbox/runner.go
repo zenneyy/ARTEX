@@ -20,8 +20,8 @@ import (
 )
 
 const (
-	defaultMaxBGJobs  = 256
-	bgJobEvictMaxAge  = 1 * time.Hour
+	defaultMaxBGJobs = 256
+	bgJobEvictMaxAge = 1 * time.Hour
 )
 
 // ExecRequest describes a command or shell execution routed through the unified Runner.
@@ -36,15 +36,19 @@ type ExecRequest struct {
 	Timeout        time.Duration `json:"timeout,omitempty"`
 	MaxOutputBytes int           `json:"max_output_bytes,omitempty"`
 	DenyNetwork    bool          `json:"deny_network,omitempty"`
+	// BinaryOutput keeps stdout separate from stderr and populates ExecResult.OutputBytes
+	// so raw binary payloads (such as PNG screencaps) cross JSON RPC without UTF-8 replacement.
+	BinaryOutput bool `json:"binary_output,omitempty"`
 }
 
 // ExecResult contains combined process output and exit telemetry.
 type ExecResult struct {
-	ExitCode   int           `json:"exit_code"`
-	Output     string        `json:"output"`
-	DurationMs int64         `json:"duration_ms"`
-	TimedOut   bool          `json:"timed_out"`
-	Error      string        `json:"error,omitempty"`
+	ExitCode    int    `json:"exit_code"`
+	Output      string `json:"output"`
+	OutputBytes []byte `json:"output_bytes,omitempty"`
+	DurationMs  int64  `json:"duration_ms"`
+	TimedOut    bool   `json:"timed_out"`
+	Error       string `json:"error,omitempty"`
 }
 
 // BackgroundJobStatus reports live or finished status for a runner-managed background job.
@@ -492,8 +496,14 @@ func (l *LocalRunner) Exec(ctx context.Context, req ExecRequest) (*ExecResult, e
 	}
 
 	outBuf := newCappedBuffer(req.MaxOutputBytes)
+	var errBuf *cappedBuffer
 	cmd.Stdout = outBuf
-	cmd.Stderr = outBuf
+	if req.BinaryOutput {
+		errBuf = newCappedBuffer(64 << 10)
+		cmd.Stderr = errBuf
+	} else {
+		cmd.Stderr = outBuf
+	}
 
 	start := time.Now()
 	var runErr error
@@ -519,6 +529,25 @@ func (l *LocalRunner) Exec(ctx context.Context, req ExecRequest) (*ExecResult, e
 			exitCode = -1
 			errMsg = runErr.Error()
 		}
+	}
+
+	if req.BinaryOutput {
+		rawOut := outBuf.Bytes()
+		errStr := ""
+		if errBuf != nil {
+			errStr = errBuf.String()
+		}
+		if len(rawOut) == 0 && errStr != "" {
+			errMsg = strings.TrimSpace(errStr)
+		}
+		return &ExecResult{
+			ExitCode:    exitCode,
+			Output:      errStr,
+			OutputBytes: rawOut,
+			DurationMs:  dur.Milliseconds(),
+			TimedOut:    timedOut,
+			Error:       errMsg,
+		}, nil
 	}
 
 	return &ExecResult{

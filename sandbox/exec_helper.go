@@ -34,6 +34,9 @@ func runExecWithRunner(ctx context.Context, runner Runner, req ExecRequest) ([]b
 		return nil, err
 	}
 	out := []byte(res.Output)
+	if len(res.OutputBytes) > 0 {
+		out = res.OutputBytes
+	}
 	if res.TimedOut {
 		return out, fmt.Errorf("command timed out after %dms: %w", res.DurationMs, context.DeadlineExceeded)
 	}
