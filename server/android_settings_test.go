@@ -1,10 +1,15 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/jpeg"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -534,5 +539,70 @@ func TestAndroidLabPutSettingsAtomicValidation(t *testing.T) {
 	}
 	if m.pg.GetBool(settingAndroidLabEnabled, false) {
 		t.Fatal("putAndroidLabSettings must not partially persist enabled=true when later validation fails")
+	}
+}
+
+func TestAndroidLiveScreenStreamHelpers(t *testing.T) {
+	if got := parseAndroidRefreshHz("mDisplayInfo=DisplayDeviceInfo{720 x 1600, modeId 1, renderFrameRate 60.000004, supportedModes}"); got != 60 {
+		t.Fatalf("expected 60Hz, got %d", got)
+	}
+	if got := parseAndroidRefreshHz("fps=120.0"); got != 120 {
+		t.Fatalf("expected 120Hz, got %d", got)
+	}
+	if got := parseAndroidRefreshHz("unrelated output"); got != 60 {
+		t.Fatalf("expected default 60Hz fallback, got %d", got)
+	}
+
+	// Build two back-to-back real JPEG frames, inserting an APP0 segment containing a decoy 0xFF 0xD9 inside the first frame.
+	makeJPEG := func(w, h int) []byte {
+		img := image.NewRGBA(image.Rect(0, 0, w, h))
+		img.Pix[0], img.Pix[1], img.Pix[2], img.Pix[3] = 200, 40, 20, 255
+		var b bytes.Buffer
+		if err := jpeg.Encode(&b, img, &jpeg.Options{Quality: 75}); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	f1 := makeJPEG(64, 64)
+	decoyApp := []byte{0xFF, 0xE1, 0x00, 0x06, 0x01, 0x02, 0xFF, 0xD9}
+	f1WithDecoy := append(append([]byte(nil), f1[:2]...), decoyApp...)
+	f1WithDecoy = append(f1WithDecoy, f1[2:]...)
+	f2 := makeJPEG(48, 48)
+
+	var stream bytes.Buffer
+	stream.Write([]byte("junk-prefix"))
+	stream.Write(f1WithDecoy)
+	stream.Write(f2)
+
+	br := bufio.NewReader(&stream)
+	got1, err := readNextJPEGFrame(br)
+	if err != nil || !bytes.Equal(got1, f1WithDecoy) {
+		t.Fatalf("first JPEG mismatch: err=%v len=%d want=%d", err, len(got1), len(f1WithDecoy))
+	}
+	got2, err := readNextJPEGFrame(br)
+	if err != nil || !bytes.Equal(got2, f2) {
+		t.Fatalf("second JPEG mismatch: err=%v len=%d want=%d", err, len(got2), len(f2))
+	}
+	if _, err := readNextJPEGFrame(br); err != io.EOF {
+		t.Fatalf("expected io.EOF after second frame, got %v", err)
+	}
+
+	// Verify raw screencap header parsing + scaled JPEG encoding.
+	w, h := 1080, 240
+	raw := make([]byte, 16+w*h*4)
+	binary.LittleEndian.PutUint32(raw[0:4], uint32(w))
+	binary.LittleEndian.PutUint32(raw[4:8], uint32(h))
+	binary.LittleEndian.PutUint32(raw[8:12], 1)
+	rw, rh, hdrLen, pixBytes, ok := parseRawScreencapHeader(raw)
+	if !ok || rw != w || rh != h || hdrLen != 16 || pixBytes != w*h*4 {
+		t.Fatalf("unexpected raw header parse: rw=%d rh=%d hdr=%d pix=%d ok=%v", rw, rh, hdrLen, pixBytes, ok)
+	}
+	jpg, err := encodeRawScreencapToJPEG(raw[hdrLen:hdrLen+pixBytes], rw, rh, streamScaledMaxWidth, 75)
+	if err != nil {
+		t.Fatalf("encodeRawScreencapToJPEG err=%v", err)
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(jpg))
+	if err != nil || cfg.Width != streamScaledMaxWidth {
+		t.Fatalf("expected scaled width %d JPEG, got cfg=%+v err=%v", streamScaledMaxWidth, cfg, err)
 	}
 }

@@ -118,7 +118,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       binwalk checksec xxd libimage-exiftool-perl foremost steghide outguess \
       smbclient ldap-utils dnsenum dnsrecon fierce \
       libswitch-perl libwww-perl libtimedate-perl \
-      testssl.sh sshuttle apktool aapt adb; do \
+      testssl.sh sshuttle apktool aapt adb ffmpeg; do \
       DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$pkg" \
         || echo "Note: apt skipped $pkg"; \
     done \

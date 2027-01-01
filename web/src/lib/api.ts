@@ -604,6 +604,10 @@ export function openAuthenticatedAndroidLabWS(
       mode?: string;
       width?: number;
       height?: number;
+      fps?: number;
+      max_fps?: number;
+      refresh_hz?: number;
+      stream_mode?: string;
       connected?: boolean;
       error?: string;
       config?: import("./types").AndroidLabConfig;

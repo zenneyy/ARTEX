@@ -67,7 +67,7 @@ const DEFAULT_PHASES = [
   "Crash/JNI",
   "Playground",
 ];
-const FPS_PRESETS = ["1", "2", "4", "8", "12", "15"] as const;
+const FPS_PRESETS = ["1", "2", "4", "8", "15", "30", "60"] as const;
 
 function statusVariant(status: string): "default" | "secondary" | "destructive" | "outline" {
   switch (status) {
@@ -89,8 +89,9 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
   const [screenConnected, setScreenConnected] = React.useState(false);
   const [screenError, setScreenError] = React.useState("");
   const [mode, setMode] = React.useState<AndroidControlMode>("watch");
-  const [fps, setFps] = React.useState("2");
+  const [fps, setFps] = React.useState("60");
   const [customFps, setCustomFps] = React.useState("");
+  const [streamInfo, setStreamInfo] = React.useState<{ mode?: string; refreshHz?: number }>({});
   const [visible, setVisible] = React.useState(true);
   const [config, setConfig] = React.useState<AndroidLabConfig | null>(null);
   const [events, setEvents] = React.useState<AndroidLiveEvent[]>([]);
@@ -110,6 +111,9 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
   const wsRef = React.useRef<WebSocket | null>(null);
   const frameSizeRef = React.useRef({ width: 1080, height: 2400 });
+  const deviceSizeKnownRef = React.useRef(false);
+  const decodingFrameRef = React.useRef(false);
+  const pendingFrameRef = React.useRef<Blob | null>(null);
   const dragStartRef = React.useRef<{ x: number; y: number } | null>(null);
   const logcatSeqRef = React.useRef(0);
 
@@ -135,29 +139,49 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
         if (disposed) return;
         setScreenConnected(true);
         setScreenError("");
-        void createImageBitmap(blob)
-          .then((bmp) => {
-            if (disposed) {
+        // Latest-frame-wins queue so 30-60 FPS streams never build up decode backlog.
+        if (decodingFrameRef.current) {
+          pendingFrameRef.current = blob;
+          return;
+        }
+        const decodeNext = (nextBlob: Blob) => {
+          decodingFrameRef.current = true;
+          void createImageBitmap(nextBlob)
+            .then((bmp) => {
+              if (disposed) {
+                bmp.close();
+                return;
+              }
+              if (!deviceSizeKnownRef.current) {
+                frameSizeRef.current = { width: bmp.width, height: bmp.height };
+              }
+              const canvas = canvasRef.current;
+              if (canvas) {
+                if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+                  canvas.width = bmp.width;
+                  canvas.height = bmp.height;
+                }
+                const ctx = canvas.getContext("2d");
+                if (ctx) {
+                  ctx.drawImage(bmp, 0, 0);
+                }
+              }
               bmp.close();
-              return;
-            }
-            frameSizeRef.current = { width: bmp.width, height: bmp.height };
-            const canvas = canvasRef.current;
-            if (canvas) {
-              if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-                canvas.width = bmp.width;
-                canvas.height = bmp.height;
+            })
+            .catch(() => {
+              /* ignore corrupted frame */
+            })
+            .finally(() => {
+              const queued = pendingFrameRef.current;
+              pendingFrameRef.current = null;
+              if (queued && !disposed) {
+                decodeNext(queued);
+              } else {
+                decodingFrameRef.current = false;
               }
-              const ctx = canvas.getContext("2d");
-              if (ctx) {
-                ctx.drawImage(bmp, 0, 0);
-              }
-            }
-            bmp.close();
-          })
-          .catch(() => {
-            /* ignore corrupted frame */
-          });
+            });
+        };
+        decodeNext(blob);
       },
       onMessage: (msg) => {
         if (disposed) return;
@@ -165,6 +189,13 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
           setMode(normalizeAndroidControlMode(msg.mode));
           if (msg.width && msg.height) {
             frameSizeRef.current = { width: msg.width, height: msg.height };
+            deviceSizeKnownRef.current = true;
+          }
+          if (typeof msg.fps === "number" && msg.fps >= 1) {
+            setFps(String(msg.fps));
+          }
+          if (typeof msg.refresh_hz === "number" || msg.stream_mode) {
+            setStreamInfo({ mode: msg.stream_mode, refreshHz: msg.refresh_hz });
           }
           if (msg.config) setConfig(msg.config);
           if (Array.isArray(msg.events)) setEvents(msg.events);
@@ -178,6 +209,12 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
         } else if (msg.type === "screen_status") {
           setScreenConnected(Boolean(msg.connected));
           setScreenError(msg.error || "");
+          if (msg.stream_mode || typeof msg.refresh_hz === "number") {
+            setStreamInfo((prev) => ({
+              mode: msg.stream_mode ?? prev.mode,
+              refreshHz: msg.refresh_hz ?? prev.refreshHz,
+            }));
+          }
         } else if (msg.type === "surface" && msg.surface) {
           setSurface(msg.surface);
           const surfacePkg = msg.surface.package;
@@ -399,8 +436,17 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                   {config.device_kind === "physical" ? "真机" : "AVD"} · {config.serial}
                 </Badge>
               )}
-              <Badge variant={screenConnected ? "secondary" : "outline"} className="text-[10px]">
+              <Badge
+                variant={screenConnected ? "secondary" : "outline"}
+                className="text-[10px]"
+                title={
+                  streamInfo.refreshHz
+                    ? `屏幕硬件刷新率 ${streamInfo.refreshHz}Hz${streamInfo.mode ? ` · 通道 ${streamInfo.mode}` : ""}`
+                    : undefined
+                }
+              >
                 {screenStatusText}
+                {streamInfo.mode && screenConnected ? ` · ${streamInfo.mode}` : ""}
               </Badge>
               <Badge variant={mode === "control" ? "destructive" : "outline"} className="text-[10px]">
                 {mode === "control" ? "接管控制" : "实时观摩"}
@@ -451,12 +497,12 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
               <Input
                 type="number"
                 min={1}
-                max={30}
+                max={60}
                 value={customFps}
                 onChange={(e) => {
                   setCustomFps(e.target.value);
                   const n = Number(e.target.value);
-                  if (Number.isFinite(n) && n >= 1 && n <= 30) {
+                  if (Number.isFinite(n) && n >= 1 && n <= 60) {
                     sendWS({ cmd: "set_fps", fps: Math.round(n) });
                   }
                 }}
